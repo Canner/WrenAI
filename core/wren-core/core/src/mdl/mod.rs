@@ -4044,6 +4044,84 @@ mod test {
     }
 
     #[tokio::test]
+    async fn test_clac_numeric_threshold_compares_values() -> Result<()> {
+        let ctx = create_wren_ctx(None, None);
+        let sql = "SELECT c_name FROM customer";
+        let manifest = |operator: ColumnLevelOperator| {
+            ManifestBuilder::new()
+                .catalog("wren")
+                .schema("test")
+                .model(
+                    ModelBuilder::new("customer")
+                        .table_reference("customer")
+                        .column(ColumnBuilder::new("c_custkey", "int").build())
+                        .column(
+                            ColumnBuilder::new("c_name", "string")
+                                .column_level_access_control(
+                                    "cls rule",
+                                    vec![SessionProperty::new_required("session_level")],
+                                    operator,
+                                    "1",
+                                )
+                                .build(),
+                        )
+                        .build(),
+                )
+                .build()
+        };
+        let transform = |operator: ColumnLevelOperator, value: &str| {
+            let headers = Arc::new(build_headers(&[(
+                "session_level".to_string(),
+                Some(value.to_string()),
+            )]));
+            let ctx = &ctx;
+            async move {
+                let analyzed_mdl = Arc::new(AnalyzedWrenMDL::analyze(
+                    manifest(operator),
+                    headers.clone(),
+                    Mode::Unparse,
+                )?);
+                transform_sql_with_ctx(ctx, analyzed_mdl, &[], headers, sql).await
+            }
+        };
+
+        // `1.0` is numerically equal to the threshold `1`.
+        for operator in [
+            ColumnLevelOperator::Equals,
+            ColumnLevelOperator::GreaterThanOrEquals,
+            ColumnLevelOperator::LessThanOrEquals,
+        ] {
+            assert_eq!(
+                transform(operator, "1.0").await?,
+                "SELECT customer.c_name FROM (SELECT customer.c_name FROM (SELECT __source.c_name AS c_name FROM customer AS __source) AS customer) AS customer"
+            );
+        }
+        for operator in [
+            ColumnLevelOperator::NotEquals,
+            ColumnLevelOperator::GreaterThan,
+            ColumnLevelOperator::LessThan,
+        ] {
+            assert!(transform(operator, "1.0").await.is_err());
+        }
+
+        // A non-numeric value does not satisfy a numeric comparison.
+        match transform(ColumnLevelOperator::GreaterThan, "admin").await {
+            Err(e) => {
+                assert_snapshot!(
+                    e.to_string(),
+                    @r#"
+                ModelAnalyzeRule
+                caused by
+                External error: Permission Denied: Access denied to column "customer"."c_name": violates access control rule "cls rule"
+                "#
+                )
+            }
+            Ok(sql) => panic!("Expected error, but got SQL: {sql}"),
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_clac_with_optional_properties() -> Result<()> {
         let ctx = create_wren_ctx(None, None);
 

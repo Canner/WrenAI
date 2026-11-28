@@ -18,6 +18,7 @@
  */
 use crate::mdl::manifest::{ColumnLevelAccessControl, NormalizedExpr, NormalizedExprType};
 use crate::mdl::ColumnLevelOperator;
+use std::cmp::Ordering;
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 
@@ -62,7 +63,13 @@ impl NormalizedExpr {
         if self.data_type != other.data_type {
             return false;
         }
-        self.value == other.value
+        match self.data_type {
+            NormalizedExprType::String => self.value == other.value,
+            NormalizedExprType::Numeric => match self.numeric_cmp(other) {
+                Some(ordering) => ordering == Ordering::Equal,
+                None => self.value == other.value,
+            },
+        }
     }
 
     fn neq(&self, other: &Self) -> bool {
@@ -75,9 +82,7 @@ impl NormalizedExpr {
         }
         match self.data_type {
             NormalizedExprType::String => self.value > other.value,
-            NormalizedExprType::Numeric => {
-                self.value.parse::<f64>().unwrap() > other.value.parse::<f64>().unwrap()
-            }
+            NormalizedExprType::Numeric => self.numeric_cmp(other) == Some(Ordering::Greater),
         }
     }
 
@@ -87,10 +92,16 @@ impl NormalizedExpr {
         }
         match self.data_type {
             NormalizedExprType::String => self.value < other.value,
-            NormalizedExprType::Numeric => {
-                self.value.parse::<f64>().unwrap() < other.value.parse::<f64>().unwrap()
-            }
+            NormalizedExprType::Numeric => self.numeric_cmp(other) == Some(Ordering::Less),
         }
+    }
+
+    /// Compare two numeric values by their parsed value, so `1.0` equals `1`.
+    /// Returns `None` if either side is not a number.
+    fn numeric_cmp(&self, other: &Self) -> Option<Ordering> {
+        let lhs = self.value.parse::<f64>().ok()?;
+        let rhs = other.value.parse::<f64>().ok()?;
+        lhs.partial_cmp(&rhs)
     }
 
     fn gte(&self, other: &Self) -> bool {
