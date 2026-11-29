@@ -27,15 +27,10 @@ def _load_model_module():
     wren_pkg.__path__ = []
     model_pkg = types.ModuleType("wren.model")
     model_pkg.__path__ = [str(_MODEL_DIR)]
-    loaded_names = []
+    target = "wren.model._connection_key_test"
     with patch.dict(sys.modules, {"wren": wren_pkg, "wren.model": model_pkg}):
         _load_module("wren.model.error", _MODEL_DIR / "error.py")
-        loaded_names.append("wren.model.error")
-        target = "wren.model._connection_key_test"
         module = _load_module(target, _MODEL_DIR / "__init__.py")
-        loaded_names.append(target)
-    for name in loaded_names:
-        sys.modules.pop(name, None)
     return module
 
 
