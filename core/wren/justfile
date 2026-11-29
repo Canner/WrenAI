@@ -80,6 +80,9 @@ test-mysql:
 test-starrocks:
     uv run --no-sync pytest tests/connectors/test_starrocks.py -v -m starrocks
 
+test-pinot:
+    uv run --no-sync pytest tests/connectors/test_pinot.py -v -m pinot
+
 test-snowflake:
     uv run --no-sync pytest tests/connectors/test_snowflake.py -v -m snowflake
 

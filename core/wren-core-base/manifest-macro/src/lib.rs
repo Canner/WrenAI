@@ -95,6 +95,8 @@ pub fn data_source(python_binding: proc_macro::TokenStream) -> proc_macro::Token
             Doris,
             #[serde(alias = "starrocks")]
             StarRocks,
+            #[serde(alias = "pinot")]
+            Pinot,
             #[serde(alias = "postgres")]
             Postgres,
             #[serde(alias = "snowflake")]

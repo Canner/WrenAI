@@ -24,6 +24,7 @@ from wren.model import (
     MSSqlConnectionInfo,
     MySqlConnectionInfo,
     OracleConnectionInfo,
+    PinotConnectionInfo,
     PostgresConnectionInfo,
     RedshiftConnectionInfo,
     RedshiftIAMConnectionInfo,
@@ -49,6 +50,7 @@ class DataSource(StrEnum):
     doris = auto()
     starrocks = auto()
     oracle = auto()
+    pinot = auto()
     postgres = auto()
     redshift = auto()
     snowflake = auto()
@@ -136,6 +138,8 @@ class DataSource(StrEnum):
                 return StarRocksConnectionInfo.model_validate(data)
             case DataSource.oracle:
                 return OracleConnectionInfo.model_validate(data)
+            case DataSource.pinot:
+                return PinotConnectionInfo.model_validate(data)
             case DataSource.postgres:
                 return PostgresConnectionInfo.model_validate(data)
             case DataSource.redshift:

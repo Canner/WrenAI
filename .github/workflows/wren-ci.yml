@@ -114,6 +114,10 @@ jobs:
             extra: mysql
             test_file: tests/connectors/test_starrocks.py
             marker: starrocks
+          - datasource: pinot
+            extra: pinot
+            test_file: tests/connectors/test_pinot.py
+            marker: pinot
     defaults:
       run:
         working-directory: core/wren
