@@ -44,8 +44,12 @@ class NestedSecretConnectionInfo(BaseConnectionInfo):
 
 
 def _assert_no_secret(key: str, secret: str) -> None:
-    if secret in key:
-        raise AssertionError("plaintext secret leaked into connection key")
+    prefix = secret[: max(8, len(secret) // 2)]
+    assert len(prefix) >= 8
+    if secret in key or prefix in key:
+        raise AssertionError(
+            "plaintext secret or a distinctive prefix leaked into connection key"
+        )
 
 
 def _postgres(password: str) -> PostgresConnectionInfo:
