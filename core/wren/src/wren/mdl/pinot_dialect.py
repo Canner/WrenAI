@@ -51,6 +51,108 @@ def _json_extract_scalar(args: list) -> exp.Expr:
     return exp.JSONExtractScalar(this=seq_get(args, 0), expression=seq_get(args, 1))
 
 
+def _concat(args: list) -> exp.Expr:
+    # Pinot's CONCAT is not standard SQL's: CONCAT(a, b) joins two strings and
+    # CONCAT(a, b, separator) joins two strings with a separator. It accepts
+    # no other arity.
+    if len(args) == 3:
+        return exp.ConcatWs(expressions=[args[2], args[0], args[1]])
+    return exp.Concat(expressions=args)
+
+
+def _concat_sql(self: generator.Generator, expression: exp.Concat) -> str:
+    # Standard CONCAT(a, b, c) becomes CONCAT(CONCAT(a, b), c): a third
+    # argument would be read as a separator, and Pinot rejects more than three.
+    values = expression.expressions
+    if len(values) == 1:
+        return self.sql(values[0])
+    result = self.func("CONCAT", values[0], values[1])
+    for value in values[2:]:
+        result = f"CONCAT({result}, {self.sql(value)})"
+    return result
+
+
+def _concat_ws_sql(self: generator.Generator, expression: exp.ConcatWs) -> str:
+    # CONCAT_WS(sep, a, b, c) becomes CONCAT(CONCAT(a, b, sep), c, sep): Pinot's
+    # CONCAT_WS, like its three-argument CONCAT, joins only two values.
+    separator, *values = expression.expressions
+    if not values:
+        return "''"
+    if len(values) == 1:
+        return self.sql(values[0])
+    sep = self.sql(separator)
+    result = self.func("CONCAT", values[0], values[1], separator)
+    for value in values[2:]:
+        result = f"CONCAT({result}, {self.sql(value)}, {sep})"
+    return result
+
+
+def _int(value: exp.Expr | None) -> int | None:
+    """Return an integer literal's value, or None for anything else."""
+    if isinstance(value, exp.Neg) and isinstance(value.this, exp.Literal):
+        inner = _int(value.this)
+        return -inner if inner is not None else None
+    if isinstance(value, exp.Literal) and value.is_int:
+        return int(value.name)
+    return None
+
+
+def _substr(args: list) -> exp.Expr:
+    # Pinot's SUBSTR(s, start, end) is 0-based with an exclusive end, and an end
+    # of -1 means the end of the string. Standard SUBSTRING(s, start, length) is
+    # 1-based. Integer literals are converted; anything else keeps Pinot's call.
+    start, end = _int(seq_get(args, 1)), _int(seq_get(args, 2))
+    if len(args) in (2, 3) and start is not None and start >= 0:
+        if len(args) == 2 or end == -1:
+            return exp.Substring(this=args[0], start=exp.Literal.number(start + 1))
+        if end is not None and end >= start:
+            return exp.Substring(
+                this=args[0],
+                start=exp.Literal.number(start + 1),
+                length=exp.Literal.number(end - start),
+            )
+    return exp.Anonymous(this="SUBSTR", expressions=args)
+
+
+def _substring_sql(self: generator.Generator, expression: exp.Substring) -> str:
+    # Pinot's SUBSTRING is the standard 1-based (start, length) form.
+    return self.func(
+        "SUBSTRING",
+        expression.this,
+        expression.args.get("start"),
+        expression.args.get("length"),
+    )
+
+
+def _strpos(args: list) -> exp.Expr:
+    # Pinot's STRPOS(s, sub) is 0-based and returns -1 when sub is absent;
+    # the standard position is 1-based with 0 for absent, so Pinot's value is
+    # the standard one minus 1. A third argument is an occurrence number, which
+    # has no standard equivalent, so that call is kept as written.
+    if len(args) == 2:
+        return exp.Sub(
+            this=exp.StrPosition(this=args[0], substr=args[1]),
+            expression=exp.Literal.number(1),
+        )
+    return exp.Anonymous(this="STRPOS", expressions=args)
+
+
+def _strpos_sql(self: generator.Generator, expression: exp.StrPosition) -> str:
+    if expression.args.get("position") or expression.args.get("occurrence"):
+        self.unsupported("Pinot's STRPOS takes no start position")
+    return f"{self.func('STRPOS', expression.this, expression.args.get('substr'))} + 1"
+
+
+def _sub_sql(self: generator.Generator, expression: exp.Sub) -> str:
+    # STRPOS parsed from Pinot is StrPosition - 1; write it back as Pinot's
+    # STRPOS rather than (STRPOS(...) + 1) - 1.
+    position = expression.this
+    if isinstance(position, exp.StrPosition) and _int(expression.expression) == 1:
+        if not position.args.get("position") and not position.args.get("occurrence"):
+            return self.func("STRPOS", position.this, position.args.get("substr"))
+    return self.binary(expression, "-")
+
+
 def _scale(value: exp.Expr, factor: float) -> exp.Expr:
     """Multiply a percentile by factor, folding it when it is a literal."""
     if value.is_number:
@@ -98,6 +200,9 @@ class Pinot(Trino):
     class Parser(Trino.Parser):
         FUNCTIONS = {
             **Trino.Parser.FUNCTIONS,
+            "CONCAT": _concat,
+            "STRPOS": _strpos,
+            "SUBSTR": _substr,
             "DATEDIFF": _date_diff,
             "TIMESTAMPDIFF": _timestamp_diff,
             "JSON_EXTRACT_SCALAR": _json_extract_scalar,
@@ -134,6 +239,8 @@ class Pinot(Trino):
             **Trino.Generator.TRANSFORMS,
             exp.ApproxDistinct: lambda self, e: self.func("DISTINCTCOUNTHLL", e.this),
             exp.ApproxQuantile: _percentile,
+            exp.Concat: _concat_sql,
+            exp.ConcatWs: _concat_ws_sql,
             exp.CurrentTimestamp: lambda self, e: "NOW()",
             exp.DateDiff: lambda self, e: self.func(
                 "DATEDIFF", exp.Literal.string(_unit_name(e.unit)), e.expression, e.this
@@ -150,11 +257,10 @@ class Pinot(Trino):
             exp.StartsWith: lambda self, e: self.func(
                 "STARTSWITH", e.this, e.expression
             ),
-            # Pinot documents SUBSTR; Trino's generator writes SUBSTRING on some
-            # sqlglot versions and SUBSTR on others.
-            exp.Substring: lambda self, e: self.func(
-                "SUBSTR", e.this, e.args.get("start"), e.args.get("length")
-            ),
+            exp.Substring: _substring_sql,
+            exp.StrPosition: _strpos_sql,
+            exp.Sub: _sub_sql,
+            exp.DPipe: lambda self, e: self.binary(e, "||"),
             exp.Stddev: lambda self, e: self.func("STDDEV_SAMP", e.this),
             exp.StddevSamp: lambda self, e: self.func("STDDEV_SAMP", e.this),
             exp.StddevPop: lambda self, e: self.func("STDDEV_POP", e.this),

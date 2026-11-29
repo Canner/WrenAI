@@ -224,8 +224,22 @@ class TestPinot(WrenQueryTestSuite):
     ) -> None:
         sql = 'SELECT approx_distinct(o_custkey) AS n FROM "orders"'
         assert "DISTINCTCOUNTHLL" in engine.dry_plan(sql).upper()
-        # HyperLogLog is approximate; 1500 distinct customers within 5%.
-        assert abs(engine.query(sql)["n"][0].as_py() - _CUSTOMER_COUNT) < 75
+        # HyperLogLog is approximate, and Pinot's default precision (log2m=8)
+        # has a standard error of about 6.5%; allow three times that.
+        n = engine.query(sql)["n"][0].as_py()
+        assert abs(n - _CUSTOMER_COUNT) < 0.2 * _CUSTOMER_COUNT
+
+    def test_pinot_concat_separator_survives_the_rewrite(
+        self, engine: WrenEngine
+    ) -> None:
+        # Queries are written in the data source's dialect, and Pinot's CONCAT
+        # takes a separator as its third argument. The MDL calculated field
+        # (test_calculated_field) covers the standard CONCAT from Wren's dialect.
+        sql = (
+            "SELECT concat(cast(o_orderkey as varchar), cast(o_custkey as varchar), '_')"
+            ' AS k FROM "orders" WHERE o_orderkey = 2'
+        )
+        assert engine.query(sql)["k"][0].as_py() == "2_2"
 
     def test_ingestion_statement_is_refused(self, engine: WrenEngine) -> None:
         with pytest.raises(WrenError):
