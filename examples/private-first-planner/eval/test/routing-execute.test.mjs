@@ -128,3 +128,78 @@ test('every multi-column shape states its column order', () => {
   assert.match(scalarCompare, /Required shape: Exactly one row\. Columns in this order: 1\) the metric value, 2\) the comparison period's metric value\./);
   assert.doesNotMatch(stepQuestion(fullStep({ metric, period: ['2025-01-01', '2026-01-01'] }, 0), vocabulary), /Columns in this order/);
 });
+
+const bindingsJson = JSON.parse(await readFile(new URL('../routing/fixtures/filter-bindings.json', import.meta.url), 'utf8'));
+const admitBindings = value => execute.admitFilterBindings(value, vocabulary);
+const north = 'region=north', overridden = bindingsJson.bindings[0].overrides.default;
+
+test('filter bindings are admitted only in their exact shape, once per filter value, for advertised filter values', () => {
+  assert.equal(admitBindings(bindingsJson).bindings.length, 1);
+  const one = bindingsJson.bindings[0], { overrides, ...plainBinding } = one;
+  assert.equal(admitBindings({ bindings: [plainBinding] }).bindings.length, 1);
+  for (const bad of [
+    {}, { bindings: [] , extra: 1 }, { bindings: {} },
+    { bindings: [{ ...one, note: 'x' }] },
+    { bindings: [{ ...one, overrides: { ...overrides, why: 'x' } }] },
+    { bindings: [{ ...one, overrides: { ...overrides, mode: 'ignore' } }] },
+    { bindings: [{ ...one, overrides: { mode: 'invert' } }] },
+    { bindings: [{ ...one, constraint: '' }] },
+    { bindings: [{ ...one, constraint: 'two\nlines' }] },
+    { bindings: [one, one] },
+    { bindings: [{ ...one, value: 'east' }] },
+    { bindings: [{ ...one, filter: 'country' }] },
+  ]) assert.throws(() => admitBindings(bad), undefined, JSON.stringify(bad));
+});
+
+test('an overriding filter is stated as an explicit override and its default is not also prescribed', () => {
+  const bindings = admitBindings(bindingsJson);
+  const question = stepQuestion(fullStep({ metric, filters: [north], period: ['2025-01-01', '2026-01-01'] }, 0), vocabulary, bindings);
+  assert.match(question, /^Filters: Only rows from the north region\.$/m);
+  assert.match(question, new RegExp(`^Override: "Only rows from the north region" inverts the declared default ${overridden}\\. Do not apply ${overridden};`, 'm'));
+  assert.match(question, new RegExp(`^Use the project definition of the metric and its other declared defaults; do not apply ${overridden}, which this request overrides\\.`, 'm'));
+  assert.doesNotMatch(question, /declared defaults of the metric/);
+  assert.doesNotMatch(question, /region=north/);
+  const lines = question.split('\n');
+  assert.ok(lines.findIndex(l => l.startsWith('Override:')) > lines.findIndex(l => l.startsWith('Metric:')));
+});
+
+test('a non-overriding bound filter is rendered as its constraint and keeps every declared default', () => {
+  const bindings = admitBindings({ bindings: [{ filter: 'region', value: 'south', constraint: 'Only rows from the south region.' }] });
+  const question = stepQuestion(fullStep({ metric, filters: ['region=south'] }, 0), vocabulary, bindings);
+  assert.match(question, /^Filters: Only rows from the south region\.$/m);
+  assert.doesNotMatch(question, /Override:/);
+  assert.match(question, /Use the project definition and declared defaults of the metric\./);
+});
+
+test('a filter value without a binding is not rendered as a bare token', () => {
+  const bindings = admitBindings(bindingsJson);
+  assert.throws(() => stepQuestion(fullStep({ metric, filters: ['region=south'] }, 0), vocabulary, bindings));
+  assert.throws(() => stepQuestion(fullStep({ metric, filters: [north] }, 0), vocabulary));
+});
+
+test('a step without filters renders the same text with or without bindings', () => {
+  const step = fullStep({ metric: 'orders_count', grain: 'month', dimensions: ['channel'], compare: 'year_over_year', period: ['2025-01-01', '2026-01-01'] }, 0);
+  const text = "Metric: orders_count (Orders). Count of orders placed in the period.\nPeriod: 2025-01-01 inclusive to 2026-01-01 exclusive, UTC.\nGrain: one value per calendar month.\nBreak down by: channel (Marketing channel).\nFilters: none beyond the project declared defaults.\nComparison: year_over_year; also return the comparison period's value.\nRequired shape: One row per calendar month (UTC, native date of the bucket start) and channel (Marketing channel), with one numeric column for the metric. Columns in this order: 1) the calendar month bucket start date, 2) channel (Marketing channel), 3) the metric value, 4) the comparison period's metric value.\nUse the project definition and declared defaults of the metric. Execute only this retrieval step.";
+  assert.equal(stepQuestion(step, vocabulary), text);
+  assert.equal(stepQuestion(step, vocabulary, admitBindings(bindingsJson)), text);
+});
+
+test('the scope check flags a default reported as applied when the request overrides it, and never reports an unconfirmed filter as ok', () => {
+  const { checkScope } = execute, bindings = admitBindings(bindingsJson);
+  const step = fullStep({ metric, filters: [north] }, 0);
+  const evidence = result => ({ checks_summary: 'all_satisfied', checks: { [overridden]: result, 'other-default': { applicable: true, result: 'satisfied' } },
+    observed: { filters: [{ column: 'sales.region', operator: '=' }] } });
+  assert.deepEqual(checkScope(step, bindings, evidence({ applicable: true, result: 'satisfied' })), { outcome: 'mismatch',
+    filters: [{ filter: north, outcome: 'mismatch', default: overridden, reason: `the request inverts ${overridden}, but evidence reports ${overridden} applied and satisfied` }] });
+  assert.equal(checkScope(step, bindings, evidence({ applicable: false, result: 'not_applicable' })).outcome, 'unverifiable');
+  assert.equal(checkScope(step, bindings, evidence({ applicable: true, result: 'violated' })).outcome, 'unverifiable');
+  assert.equal(checkScope(step, bindings, { checks: {} }).outcome, 'unverifiable');
+  assert.equal(checkScope(step, bindings, null).outcome, 'unverifiable');
+  assert.equal(checkScope(fullStep({ metric, filters: ['region=south'] }, 0), bindings, evidence({ applicable: true, result: 'satisfied' })).filters[0].reason, 'no binding for this filter value');
+  assert.deepEqual(checkScope(fullStep({ metric }, 0), bindings, evidence({ applicable: true, result: 'satisfied' })), { outcome: 'ok', filters: [] });
+});
+
+test('a plan with a step whose applied scope contradicts its filters is not a match', () => {
+  assert.equal(execute.scorePlan(['match', 'scope_mismatch']).outcome, 'scope_mismatch');
+  assert.equal(execute.scorePlan(['scope_mismatch']).passed, false);
+});
