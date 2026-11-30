@@ -172,7 +172,10 @@ class PinotConnectionInfo(BaseConnectionInfo):
         default=True,
         description="Run queries on Pinot's multi-stage engine, which supports joins",
     )
-    kwargs: dict[str, str] | None = Field(default=None)
+    query_options: dict[str, str] | None = Field(
+        default=None,
+        description="Extra Pinot query options sent with every query, e.g. timeoutMs",
+    )
 
 
 class PostgresConnectionInfo(BaseConnectionInfo):

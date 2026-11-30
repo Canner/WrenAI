@@ -1,18 +1,23 @@
-"""Native Apache Pinot connector built on ``pinotdb``, Pinot's DB-API client.
+"""Apache Pinot connector over the broker's HTTP SQL endpoint.
 
-Queries go to a Pinot broker's SQL endpoint. They run on Pinot's multi-stage
-engine by default, which supports joins, subqueries and window functions and
-does not apply the single-stage engine's implicit ``LIMIT 10``.
+Queries are posted to the broker's ``/query/sql`` endpoint with ``httpx``.
+They run on Pinot's multi-stage engine by default, which supports joins,
+subqueries and window functions and, unlike the single-stage engine, does not
+add ``LIMIT 10`` to a query without a limit.
 
-``pinotdb`` reports each result column's Pinot type in ``cursor.schema``
-(``INT``, ``LONG``, ``TIMESTAMP``, ``STRING_ARRAY`` ...), which is mapped to an
-Arrow type here.
+Every query also sets ``enableNullHandling=true``, so ``IS NULL`` and
+``COUNT(col)`` follow SQL semantics for columns whose segments record nulls
+(``nullHandlingEnabled`` in the table config, or column-based null handling in
+the schema). Pinot stores a default value in place of a null when a column does
+not record nulls, and no query option can recover it.
+
+The response names each column's Pinot type (``INT``, ``LONG``, ``TIMESTAMP``,
+``STRING_ARRAY`` ...), which is mapped to an Arrow type here.
 """
 
 from __future__ import annotations
 
-import contextlib
-import re
+import datetime as dt
 
 import pyarrow as pa
 from loguru import logger
@@ -41,10 +46,9 @@ _PINOT_TYPE_TO_ARROW: dict[str, pa.DataType] = {
 # to the SQL being wrong.
 _TIMEOUT_CODES = frozenset({240, 250, 400})
 _UNAVAILABLE_CODES = frozenset({210, 211, 305, 420, 425, 427, 510})
-_ERROR_CODE_RE = re.compile(r"'errorCode':\s*(\d+)")
 
-# pinotdb's own default (10 seconds) is shorter than Pinot's default query
-# timeout, so a slow but valid query would fail on the client first.
+# Longer than Pinot's default query timeout (10 seconds), so that a slow query
+# fails with Pinot's own timeout error rather than on the client first.
 _DEFAULT_TIMEOUT_S = 60.0
 
 
@@ -60,117 +64,132 @@ def _arrow_type(pinot_type: str | None) -> pa.DataType:
 def _cell(value, arrow_type: pa.DataType):
     if value is None:
         return None
+    if pa.types.is_list(arrow_type):
+        return [_cell(v, arrow_type.value_type) for v in value]
+    if pa.types.is_timestamp(arrow_type) and isinstance(value, str):
+        # Pinot writes TIMESTAMP as "2014-01-01 00:00:00.0".
+        return dt.datetime.fromisoformat(value)
     if pa.types.is_string(arrow_type) and not isinstance(value, str):
         return str(value)
-    if (
-        pa.types.is_string(arrow_type)
-        and len(value) >= 2
-        and value[0] == value[-1] == '"'
-    ):
-        # BIG_DECIMAL values arrive JSON-quoted.
-        return value[1:-1]
     return value
 
 
-def _build_arrow_table(cursor) -> pa.Table:
-    rows = cursor.fetchall()
-    names = [column[0] for column in cursor.description or []]
-    schema = {field["name"]: field["type"] for field in (cursor.schema or [])}
+def _build_arrow_table(result_table: dict) -> pa.Table:
+    data_schema = result_table.get("dataSchema") or {}
+    names = data_schema.get("columnNames") or []
+    types = data_schema.get("columnDataTypes") or []
+    rows = result_table.get("rows") or []
     columns = []
     fields = []
     for index, name in enumerate(names):
-        arrow_type = _arrow_type(schema.get(name))
-        values = [_cell(row[index], arrow_type) for row in rows]
+        arrow_type = _arrow_type(types[index] if index < len(types) else None)
+        raw = [row[index] for row in rows]
         try:
-            columns.append(pa.array(values, type=arrow_type))
-        except (pa.ArrowInvalid, pa.ArrowTypeError):
+            columns.append(
+                pa.array([_cell(v, arrow_type) for v in raw], type=arrow_type)
+            )
+        except (pa.ArrowInvalid, pa.ArrowTypeError, ValueError):
             logger.warning(
                 f"Pinot column {name!r} did not fit {arrow_type}; using string"
             )
             arrow_type = pa.string()
-            columns.append(pa.array([None if v is None else str(v) for v in values]))
+            columns.append(pa.array([None if v is None else str(v) for v in raw]))
         fields.append(pa.field(name, arrow_type))
     return pa.Table.from_arrays(columns, schema=pa.schema(fields))
 
 
-def _error_code(error: Exception) -> int | None:
-    match = _ERROR_CODE_RE.search(str(error))
-    return int(match.group(1)) if match else None
-
-
-def _import_pinotdb():
+def _import_httpx():
     try:
-        import pinotdb  # noqa: PLC0415
-        import pinotdb.exceptions  # noqa: PLC0415
+        import httpx  # noqa: PLC0415
     except ImportError as e:
         raise ImportError(
-            "pinotdb is required for the Pinot connector. "
+            "httpx is required for the Pinot connector. "
             "Install with: pip install 'wrenai[pinot]'"
         ) from e
-    return pinotdb
+    return httpx
 
 
-def _build_connect_kwargs(connection_info) -> dict:
+def _query_options(connection_info) -> str:
+    options = {
+        "useMultistageEngine": str(connection_info.use_multistage_engine).lower(),
+        "enableNullHandling": "true",
+    }
+    options.update(connection_info.query_options or {})
+    return ";".join(f"{key}={value}" for key, value in options.items())
+
+
+def _build_client_kwargs(connection_info) -> dict:
+    scheme = "https" if connection_info.secure else "http"
     kwargs: dict = {
-        "host": connection_info.host,
-        "port": int(connection_info.port),
-        "path": "/query/sql",
-        "scheme": "https" if connection_info.secure else "http",
-        "use_multistage_engine": connection_info.use_multistage_engine,
+        "base_url": f"{scheme}://{connection_info.host}:{int(connection_info.port)}",
         "timeout": _DEFAULT_TIMEOUT_S,
+        "headers": {"Content-Type": "application/json"},
     }
     if connection_info.user:
-        kwargs["username"] = connection_info.user
-    if connection_info.password:
-        kwargs["password"] = connection_info.password.get_secret_value()
+        password = connection_info.password
+        kwargs["auth"] = (
+            connection_info.user,
+            password.get_secret_value() if password else "",
+        )
     if connection_info.database and connection_info.database != "default":
         # Pinot 1.1+ selects a logical database with the ``database`` header.
-        kwargs["extra_request_headers"] = f"database={connection_info.database}"
-    kwargs.update(connection_info.kwargs or {})
+        kwargs["headers"]["database"] = connection_info.database
     return kwargs
 
 
 class PinotConnector(ConnectorABC):
-    """Queries an Apache Pinot broker through pinotdb."""
+    """Queries an Apache Pinot broker over HTTP."""
 
     def __init__(self, connection_info):
-        pinotdb = _import_pinotdb()
-        self._errors = (pinotdb.exceptions.Error,)
+        httpx = _import_httpx()
+        self._httpx = httpx
         self._multistage = connection_info.use_multistage_engine
-        self.connection = pinotdb.connect(**_build_connect_kwargs(connection_info))
+        self._options = _query_options(connection_info)
+        self.connection = httpx.Client(**_build_client_kwargs(connection_info))
         self._closed = False
 
-    def _raise(self, error: Exception, sql: str, phase: ErrorPhase):
-        code = _error_code(error)
+    def _error(self, code: int | None, message: str, sql: str, phase: ErrorPhase):
         if code in _TIMEOUT_CODES:
-            raise TimeoutError(str(error)) from error
+            return TimeoutError(message)
         error_code = (
             ErrorCode.GET_CONNECTION_ERROR
             if code in _UNAVAILABLE_CODES
             else ErrorCode.INVALID_SQL
         )
-        raise WrenError(
-            error_code, str(error), phase=phase, metadata={DIALECT_SQL: sql}
-        ) from error
+        return WrenError(error_code, message, phase=phase, metadata={DIALECT_SQL: sql})
 
-    def _execute(self, sql: str, phase: ErrorPhase):
-        import httpx  # noqa: PLC0415 - installed with pinotdb
-
+    def _execute(self, sql: str, phase: ErrorPhase) -> pa.Table:
+        httpx = self._httpx
         try:
-            with contextlib.closing(self.connection.cursor()) as cursor:
-                cursor.execute(sql)
-                return _build_arrow_table(cursor)
+            response = self.connection.post(
+                "/query/sql", json={"sql": sql, "queryOptions": self._options}
+            )
+            response.raise_for_status()
+            data = response.json()
         except httpx.TimeoutException as e:
             raise TimeoutError(str(e)) from e
-        except httpx.TransportError as e:
+        except httpx.HTTPStatusError as e:
+            status = e.response.status_code
+            raise WrenError(
+                ErrorCode.GET_CONNECTION_ERROR,
+                f"The Pinot broker returned HTTP {status}",
+                phase=phase,
+                metadata={DIALECT_SQL: sql},
+            ) from e
+        except (httpx.TransportError, ValueError) as e:
             raise WrenError(
                 ErrorCode.GET_CONNECTION_ERROR,
                 f"Could not reach the Pinot broker: {e}",
                 phase=phase,
                 metadata={DIALECT_SQL: sql},
             ) from e
-        except self._errors as e:
-            self._raise(e, sql, phase)
+        exceptions = data.get("exceptions") or []
+        if exceptions:
+            first = exceptions[0]
+            raise self._error(
+                first.get("errorCode"), first.get("message", str(first)), sql, phase
+            )
+        return _build_arrow_table(data.get("resultTable") or {})
 
     def query(self, sql: str, limit: int | None = None) -> pa.Table:
         limit = coerce_limit(limit)

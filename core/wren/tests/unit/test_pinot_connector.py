@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 
+import httpx
 import pyarrow as pa
 import pytest
 import sqlglot
@@ -76,17 +78,52 @@ def test_dialect_round_trips_pinot_datediff() -> None:
     assert sqlglot.transpile(sql, read="pinot", write="pinot")[0] == sql
 
 
-def test_read_only_policy_refuses_pinot_ingestion() -> None:
-    """Pinot's broker accepts INSERT INTO ... FROM FILE; Wren must refuse it."""
+@pytest.mark.parametrize(
+    "sql,expected",
+    [
+        # User SQL is read with standard meanings; only the output is Pinot's.
+        ("SELECT CONCAT(a, b, c) FROM t", "SELECT CONCAT(CONCAT(a, b), c) FROM t"),
+        ("SELECT STRPOS(s, 'x') FROM t", "SELECT STRPOS(s, 'x') + 1 FROM t"),
+        ("SELECT SUBSTR(s, 2, 3) FROM t", "SELECT SUBSTRING(s, 2, 3) FROM t"),
+    ],
+)
+def test_parser_reads_standard_semantics(sql: str, expected: str) -> None:
+    assert sqlglot.transpile(sql, read="pinot", write="pinot")[0] == expected
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # Pinot's broker accepts ingestion and SET statements.
+        "INSERT INTO t FROM FILE 's3://bucket/path'",
+        "SET useMultistageEngine = true",
+        "SET timeoutMs = 1; SELECT a FROM t",
+        # Statements the dialect does not parse become Commands and are refused.
+        "SHOW TABLES",
+        "EXPLAIN PLAN FOR SELECT a FROM t",
+        "REFRESH t",
+        "FOOBAR something",
+        "DESCRIBE t",
+        "DELETE FROM t",
+        "DROP TABLE t",
+    ],
+)
+def test_read_only_policy_refuses_non_queries(sql: str) -> None:
     with pytest.raises(NotReadOnlyError):
-        check_read_only_query("INSERT INTO t FROM FILE 's3://bucket/path'", "pinot")
+        check_read_only_query(sql, "pinot")
 
 
-# --- connection kwargs -------------------------------------------------------
+def test_read_only_policy_refuses_pinot_option_clause() -> None:
+    # The single-stage engine's OPTION(...) clause does not parse at all.
+    with pytest.raises(sqlglot.errors.ParseError):
+        check_read_only_query("SELECT a FROM t OPTION(timeoutMs=1)", "pinot")
 
 
-def test_connect_kwargs() -> None:
-    kwargs = pinot_connector._build_connect_kwargs(
+# --- client settings ---------------------------------------------------------
+
+
+def test_client_kwargs() -> None:
+    kwargs = pinot_connector._build_client_kwargs(
         _info(
             port="8000",
             user="admin",
@@ -96,81 +133,75 @@ def test_connect_kwargs() -> None:
         )
     )
     assert kwargs == {
-        "host": "broker",
-        "port": 8000,
-        "path": "/query/sql",
-        "scheme": "https",
-        "use_multistage_engine": True,
+        "base_url": "https://broker:8000",
         "timeout": pinot_connector._DEFAULT_TIMEOUT_S,
-        "username": "admin",
-        "password": "secret",
-        "extra_request_headers": "database=analytics",
+        "headers": {"Content-Type": "application/json", "database": "analytics"},
+        "auth": ("admin", "secret"),
     }
 
 
 def test_default_database_sends_no_header() -> None:
-    kwargs = pinot_connector._build_connect_kwargs(_info(database="default"))
-    assert "extra_request_headers" not in kwargs
+    kwargs = pinot_connector._build_client_kwargs(_info(database="default"))
+    assert "database" not in kwargs["headers"]
+    assert "auth" not in kwargs
 
 
-def test_kwargs_override_defaults() -> None:
-    kwargs = pinot_connector._build_connect_kwargs(_info(kwargs={"timeout": "5"}))
-    assert kwargs["timeout"] == "5"
+def test_query_options_enable_null_handling() -> None:
+    assert pinot_connector._query_options(_info()) == (
+        "useMultistageEngine=true;enableNullHandling=true"
+    )
+    assert (
+        pinot_connector._query_options(
+            _info(use_multistage_engine=False, query_options={"timeoutMs": "5000"})
+        )
+        == "useMultistageEngine=false;enableNullHandling=true;timeoutMs=5000"
+    )
 
 
 # --- result conversion -------------------------------------------------------
 
 
-class _FakeCursor:
-    def __init__(self, description, schema, rows, error: Exception | None = None):
-        self.description = description
-        self.schema = schema
-        self._rows = rows
-        self._error = error
-        self.executed: list[str] = []
-
-    def execute(self, sql):
-        self.executed.append(sql)
-        if self._error:
-            raise self._error
-
-    def fetchall(self):
-        return self._rows
-
-    def close(self):
-        pass
+def _result(names, types, rows) -> dict:
+    return {
+        "resultTable": {
+            "dataSchema": {"columnNames": names, "columnDataTypes": types},
+            "rows": rows,
+        },
+        "exceptions": [],
+    }
 
 
 def test_arrow_types_follow_pinot_schema() -> None:
-    cursor = _FakeCursor(
-        description=[
-            (name, None) for name in ("i", "l", "d", "b", "ts", "s", "mv", "bd")
+    # Values as the broker writes them in its JSON response.
+    data = _result(
+        ["i", "l", "d", "b", "ts", "s", "mv", "bd", "tsa"],
+        [
+            "INT",
+            "LONG",
+            "DOUBLE",
+            "BOOLEAN",
+            "TIMESTAMP",
+            "STRING",
+            "STRING_ARRAY",
+            "BIG_DECIMAL",
+            "TIMESTAMP_ARRAY",
         ],
-        schema=[
-            {"name": "i", "type": "INT"},
-            {"name": "l", "type": "LONG"},
-            {"name": "d", "type": "DOUBLE"},
-            {"name": "b", "type": "BOOLEAN"},
-            {"name": "ts", "type": "TIMESTAMP"},
-            {"name": "s", "type": "STRING"},
-            {"name": "mv", "type": "STRING_ARRAY"},
-            {"name": "bd", "type": "BIG_DECIMAL"},
-        ],
-        rows=[
+        [
             [
                 1,
                 9007199254740993,
                 1.5,
                 True,
-                dt.datetime(2014, 1, 1),
+                "2014-01-01 00:00:00.0",
                 "a",
                 ["x", "y"],
-                '"1.50"',
+                "1.50",
+                ["2014-01-01 12:30:45.123"],
             ],
-            [None, None, None, None, None, None, None, None],
+            [None] * 9,
         ],
     )
-    table = pinot_connector._build_arrow_table(cursor)
+    table = pinot_connector._build_arrow_table(data["resultTable"])
     assert table.schema == pa.schema(
         [
             ("i", pa.int32()),
@@ -181,6 +212,7 @@ def test_arrow_types_follow_pinot_schema() -> None:
             ("s", pa.string()),
             ("mv", pa.list_(pa.string())),
             ("bd", pa.string()),
+            ("tsa", pa.list_(pa.timestamp("ms"))),
         ]
     )
     assert table.to_pylist()[0] == {
@@ -192,14 +224,14 @@ def test_arrow_types_follow_pinot_schema() -> None:
         "s": "a",
         "mv": ["x", "y"],
         "bd": "1.50",
+        "tsa": [dt.datetime(2014, 1, 1, 12, 30, 45, 123000)],
     }
+    assert table.to_pylist()[1] == dict.fromkeys(table.column_names)
 
 
 def test_unknown_type_falls_back_to_string() -> None:
-    cursor = _FakeCursor(
-        [("x", None)], [{"name": "x", "type": "SOMETHING_NEW"}], [[42]]
-    )
-    table = pinot_connector._build_arrow_table(cursor)
+    data = _result(["x"], ["SOMETHING_NEW"], [[42]])
+    table = pinot_connector._build_arrow_table(data["resultTable"])
     assert table.schema.field("x").type == pa.string()
     assert table.column("x").to_pylist() == ["42"]
 
@@ -207,75 +239,129 @@ def test_unknown_type_falls_back_to_string() -> None:
 # --- query / dry run / errors ------------------------------------------------
 
 
-class _FakeConnection:
-    def __init__(self, cursor):
-        self._cursor = cursor
+def _connector(
+    handler, multistage: bool = True
+) -> tuple[pinot_connector.PinotConnector, list[dict]]:
+    """A connector whose broker is ``handler``; returns it and the posted bodies."""
+    sent: list[dict] = []
 
-    def cursor(self):
-        return self._cursor
+    def record(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return handler(request)
 
-    def close(self):
-        pass
-
-
-def _connector(cursor, multistage: bool = True) -> pinot_connector.PinotConnector:
     connector = object.__new__(pinot_connector.PinotConnector)
-    pinotdb = pytest.importorskip("pinotdb")
-    connector._errors = (pinotdb.exceptions.Error,)
+    connector._httpx = httpx
     connector._multistage = multistage
-    connector.connection = _FakeConnection(cursor)
+    connector._options = pinot_connector._query_options(
+        _info(use_multistage_engine=multistage)
+    )
+    connector.connection = httpx.Client(
+        base_url="http://broker:8099", transport=httpx.MockTransport(record)
+    )
     connector._closed = False
     connector.dialect = "pinot"
-    return connector
+    return connector, sent
 
 
-def _empty_cursor(error: Exception | None = None) -> _FakeCursor:
-    return _FakeCursor([("n", None)], [{"name": "n", "type": "LONG"}], [[1]], error)
-
-
-def test_limit_wraps_on_multistage_engine() -> None:
-    cursor = _empty_cursor()
-    _connector(cursor).query("SELECT n FROM t;", limit=5)
-    assert cursor.executed == ["SELECT * FROM (\nSELECT n FROM t\n) AS _sub LIMIT 5"]
-
-
-def test_limit_is_appended_on_single_stage_engine() -> None:
-    cursor = _empty_cursor()
-    _connector(cursor, multistage=False).query("SELECT n FROM t LIMIT 100", limit=5)
-    assert cursor.executed == ["SELECT n FROM t LIMIT 5"]
-
-    cursor = _empty_cursor()
-    _connector(cursor, multistage=False).query("SELECT n FROM t LIMIT 2", limit=5)
-    assert cursor.executed == ["SELECT n FROM t LIMIT 2"]
-
-
-def test_dry_run_uses_explain() -> None:
-    cursor = _empty_cursor()
-    _connector(cursor).dry_run("SELECT n FROM t;")
-    assert cursor.executed == ["EXPLAIN PLAN FOR SELECT n FROM t"]
+def _ok(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, json=_result(["n"], ["LONG"], [[1]]))
 
 
 def _pinot_error(code: int):
-    pinotdb = pytest.importorskip("pinotdb")
-    return pinotdb.exceptions.DatabaseError(
-        f"{{'errorCode': {code}, 'message': 'boom'}}"
-    )
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, json={"exceptions": [{"errorCode": code, "message": "boom"}]}
+        )
+
+    return handler
+
+
+def test_query_posts_sql_with_options() -> None:
+    connector, sent = _connector(_ok)
+    table = connector.query("SELECT n FROM t;")
+    assert table.column("n").to_pylist() == [1]
+    assert sent == [
+        {
+            "sql": "SELECT n FROM t",
+            "queryOptions": "useMultistageEngine=true;enableNullHandling=true",
+        }
+    ]
+
+
+def test_limit_wraps_on_multistage_engine() -> None:
+    connector, sent = _connector(_ok)
+    connector.query("SELECT n FROM t;", limit=5)
+    assert sent[0]["sql"] == "SELECT * FROM (\nSELECT n FROM t\n) AS _sub LIMIT 5"
+
+
+def test_limit_is_appended_on_single_stage_engine() -> None:
+    connector, sent = _connector(_ok, multistage=False)
+    connector.query("SELECT n FROM t LIMIT 100", limit=5)
+    connector.query("SELECT n FROM t LIMIT 2", limit=5)
+    assert [body["sql"] for body in sent] == [
+        "SELECT n FROM t LIMIT 5",
+        "SELECT n FROM t LIMIT 2",
+    ]
+
+
+def test_dry_run_uses_explain() -> None:
+    connector, sent = _connector(_ok)
+    connector.dry_run("SELECT n FROM t;")
+    assert sent[0]["sql"] == "EXPLAIN PLAN FOR SELECT n FROM t"
 
 
 def test_sql_errors_are_invalid_sql() -> None:
+    connector, _ = _connector(_pinot_error(710))
     with pytest.raises(WrenError) as exc:
-        _connector(_empty_cursor(_pinot_error(710))).query("SELECT nope FROM t")
+        connector.query("SELECT nope FROM t")
     assert exc.value.error_code == ErrorCode.INVALID_SQL
     assert exc.value.phase == ErrorPhase.SQL_EXECUTION
+    assert "boom" in str(exc.value)
 
 
 def test_unavailable_cluster_is_a_connection_error() -> None:
+    connector, _ = _connector(_pinot_error(425))
     with pytest.raises(WrenError) as exc:
-        _connector(_empty_cursor(_pinot_error(425))).dry_run("SELECT n FROM t")
+        connector.dry_run("SELECT n FROM t")
     assert exc.value.error_code == ErrorCode.GET_CONNECTION_ERROR
     assert exc.value.phase == ErrorPhase.SQL_DRY_RUN
 
 
 def test_pinot_timeout_raises_timeout_error() -> None:
+    connector, _ = _connector(_pinot_error(250))
     with pytest.raises(TimeoutError):
-        _connector(_empty_cursor(_pinot_error(250))).query("SELECT n FROM t")
+        connector.query("SELECT n FROM t")
+
+
+def test_http_error_is_a_connection_error() -> None:
+    connector, _ = _connector(lambda request: httpx.Response(401, text="no"))
+    with pytest.raises(WrenError) as exc:
+        connector.query("SELECT n FROM t")
+    assert exc.value.error_code == ErrorCode.GET_CONNECTION_ERROR
+    assert "401" in str(exc.value)
+
+
+def test_unreachable_broker_is_a_connection_error() -> None:
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused", request=request)
+
+    connector, _ = _connector(refuse)
+    with pytest.raises(WrenError) as exc:
+        connector.query("SELECT n FROM t")
+    assert exc.value.error_code == ErrorCode.GET_CONNECTION_ERROR
+
+
+def test_client_timeout_raises_timeout_error() -> None:
+    def slow(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("slow", request=request)
+
+    connector, _ = _connector(slow)
+    with pytest.raises(TimeoutError):
+        connector.query("SELECT n FROM t")
+
+
+def test_close_is_idempotent() -> None:
+    connector, _ = _connector(_ok)
+    connector.close()
+    connector.close()
+    assert connector.connection is None

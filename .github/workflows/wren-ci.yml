@@ -114,10 +114,6 @@ jobs:
             extra: mysql
             test_file: tests/connectors/test_starrocks.py
             marker: starrocks
-          - datasource: pinot
-            extra: pinot
-            test_file: tests/connectors/test_pinot.py
-            marker: pinot
     defaults:
       run:
         working-directory: core/wren
@@ -156,6 +152,47 @@ jobs:
           uv pip install --reinstall --no-index --find-links ../wren-core-py/target/wheels/ wren-core-py
       - name: Run ${{ matrix.datasource }} tests
         run: uv run --no-sync pytest ${{ matrix.test_file }} -v -m ${{ matrix.marker }}
+
+  test-pinot:
+    # Its own job, outside the connector matrix: Pinot's QuickStart container
+    # (controller, broker, server and minion in one JVM) is heavier than the
+    # other databases, and a failure here must not cancel the matrix jobs.
+    name: pinot tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: core/wren
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            ./core/wren-core-py/target/
+          key: ${{ runner.os }}-cargo-wren-${{ hashFiles('**/Cargo.lock') }}
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Build wren-core-py wheel
+        working-directory: core/wren-core-py
+        run: |
+          uv sync --locked --no-install-project
+          uv run --no-sync maturin build
+      - name: Install dependencies
+        run: |
+          uv sync --locked --extra pinot
+          uv pip install --reinstall --no-index --find-links ../wren-core-py/target/wheels/ wren-core-py
+      - name: Run pinot tests
+        run: uv run --no-sync pytest tests/connectors/test_pinot.py -v -m pinot
 
   test-ui:
     name: ui tests

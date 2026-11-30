@@ -1,9 +1,10 @@
 """sqlglot dialect for Apache Pinot.
 
-The same dialect is published as the ``sqlglot-pinot`` package
-(https://github.com/hashroute3/sqlglot-pinot, Apache-2.0), where it is tested
-against live Pinot 1.4, 1.5 and 1.6 clusters. It is kept in-tree here so Wren
-does not take on another dependency; changes should go to both.
+Its generator follows the ``sqlglot-pinot`` package
+(https://github.com/hashroute3/sqlglot-pinot, Apache-2.0), where Pinot's
+function semantics are tested against live Pinot 1.4, 1.5 and 1.6 clusters.
+Unlike that package, this parser reads SQL with standard meanings (see
+``Pinot``), because Wren parses user SQL with the target dialect.
 
 Importing this module registers the dialect with sqlglot under ``pinot``.
 """
@@ -51,15 +52,6 @@ def _json_extract_scalar(args: list) -> exp.Expr:
     return exp.JSONExtractScalar(this=seq_get(args, 0), expression=seq_get(args, 1))
 
 
-def _concat(args: list) -> exp.Expr:
-    # Pinot's CONCAT is not standard SQL's: CONCAT(a, b) joins two strings and
-    # CONCAT(a, b, separator) joins two strings with a separator. It accepts
-    # no other arity.
-    if len(args) == 3:
-        return exp.ConcatWs(expressions=[args[2], args[0], args[1]])
-    return exp.Concat(expressions=args)
-
-
 def _concat_sql(self: generator.Generator, expression: exp.Concat) -> str:
     # Standard CONCAT(a, b, c) becomes CONCAT(CONCAT(a, b), c): a third
     # argument would be read as a separator, and Pinot rejects more than three.
@@ -97,23 +89,6 @@ def _int(value: exp.Expr | None) -> int | None:
     return None
 
 
-def _substr(args: list) -> exp.Expr:
-    # Pinot's SUBSTR(s, start, end) is 0-based with an exclusive end, and an end
-    # of -1 means the end of the string. Standard SUBSTRING(s, start, length) is
-    # 1-based. Integer literals are converted; anything else keeps Pinot's call.
-    start, end = _int(seq_get(args, 1)), _int(seq_get(args, 2))
-    if len(args) in (2, 3) and start is not None and start >= 0:
-        if len(args) == 2 or end == -1:
-            return exp.Substring(this=args[0], start=exp.Literal.number(start + 1))
-        if end is not None and end >= start:
-            return exp.Substring(
-                this=args[0],
-                start=exp.Literal.number(start + 1),
-                length=exp.Literal.number(end - start),
-            )
-    return exp.Anonymous(this="SUBSTR", expressions=args)
-
-
 def _substring_sql(self: generator.Generator, expression: exp.Substring) -> str:
     # Pinot's SUBSTRING is the standard 1-based (start, length) form.
     return self.func(
@@ -124,19 +99,6 @@ def _substring_sql(self: generator.Generator, expression: exp.Substring) -> str:
     )
 
 
-def _strpos(args: list) -> exp.Expr:
-    # Pinot's STRPOS(s, sub) is 0-based and returns -1 when sub is absent;
-    # the standard position is 1-based with 0 for absent, so Pinot's value is
-    # the standard one minus 1. A third argument is an occurrence number, which
-    # has no standard equivalent, so that call is kept as written.
-    if len(args) == 2:
-        return exp.Sub(
-            this=exp.StrPosition(this=args[0], substr=args[1]),
-            expression=exp.Literal.number(1),
-        )
-    return exp.Anonymous(this="STRPOS", expressions=args)
-
-
 def _strpos_sql(self: generator.Generator, expression: exp.StrPosition) -> str:
     if expression.args.get("position") or expression.args.get("occurrence"):
         self.unsupported("Pinot's STRPOS takes no start position")
@@ -144,8 +106,8 @@ def _strpos_sql(self: generator.Generator, expression: exp.StrPosition) -> str:
 
 
 def _sub_sql(self: generator.Generator, expression: exp.Sub) -> str:
-    # STRPOS parsed from Pinot is StrPosition - 1; write it back as Pinot's
-    # STRPOS rather than (STRPOS(...) + 1) - 1.
+    # A standard position minus 1 is exactly Pinot's 0-based STRPOS (including
+    # -1 for absent), so write STRPOS(...) rather than (STRPOS(...) + 1) - 1.
     position = expression.this
     if isinstance(position, exp.StrPosition) and _int(expression.expression) == 1:
         if not position.args.get("position") and not position.args.get("occurrence"):
@@ -180,8 +142,14 @@ class Pinot(Trino):
 
     Pinot quotes identifiers with double quotes and strings with single quotes,
     like Trino, and accepts most of the SQL Trino's generator writes. This
-    dialect starts from Trino and changes what Pinot spells differently, so that
-    Pinot SQL round-trips unchanged and SQL from other dialects runs on Pinot.
+    dialect starts from Trino and changes what Pinot spells differently.
+
+    Only the generator writes Pinot's forms. User SQL is parsed with this
+    dialect too, and is read with standard (Trino) meanings: CONCAT(a, b, c)
+    joins three strings, STRPOS is 1-based and SUBSTR(s, start, length) is
+    1-based, even though Pinot's own functions of those names differ. The
+    parser adds only Pinot names that have no conflicting standard meaning
+    (DATEDIFF(unit, start, end), NOW, DISTINCTCOUNTHLL, PERCENTILETDIGEST ...).
     """
 
     # Pinot's function names are case-insensitive, and its documentation uses
@@ -200,9 +168,6 @@ class Pinot(Trino):
     class Parser(Trino.Parser):
         FUNCTIONS = {
             **Trino.Parser.FUNCTIONS,
-            "CONCAT": _concat,
-            "STRPOS": _strpos,
-            "SUBSTR": _substr,
             "DATEDIFF": _date_diff,
             "TIMESTAMPDIFF": _timestamp_diff,
             "JSON_EXTRACT_SCALAR": _json_extract_scalar,

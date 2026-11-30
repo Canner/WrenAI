@@ -7,8 +7,10 @@ the controller's ``ingestFromFile`` endpoint (no network downloads).
 
 The Pinot-specific tests at the bottom guard the reason Pinot has its own
 dialect: SQL must be written the way Pinot spells it (``STDDEV_SAMP``,
-``DISTINCTCOUNTHLL``, three-argument ``DATEDIFF``), and Pinot's broker also
-accepts ``INSERT INTO ... FROM FILE``, which Wren must refuse.
+``DISTINCTCOUNTHLL``, three-argument ``DATEDIFF``) and keep its standard
+meaning (``CONCAT``, ``STRPOS``), and Pinot's broker also accepts
+``INSERT INTO ... FROM FILE``, which Wren must refuse. A small ``nullable``
+table, queried through the connector directly, checks NULL semantics.
 """
 
 from __future__ import annotations
@@ -66,6 +68,18 @@ _CUSTOMER_SCHEMA = {
 }
 
 
+# Records nulls in its segments, so IS NULL and COUNT(col) see them.
+_NULLABLE_SCHEMA = {
+    "schemaName": "nullable",
+    "enableColumnBasedNullHandling": True,
+    "dimensionFieldSpecs": [
+        {"name": "k", "dataType": "INT"},
+        {"name": "v", "dataType": "INT"},
+    ],
+}
+_NULLABLE_ROWS = [{"k": 1, "v": 10}, {"k": 2, "v": None}, {"k": 3, "v": None}]
+
+
 def _table_config(name: str) -> dict:
     return {
         "tableName": name,
@@ -118,18 +132,19 @@ def _post_json(url: str, body: dict) -> dict:
         return json.load(response)
 
 
-def _ingest_csv(controller: str, table: str, csv_text: str) -> None:
+def _ingest(controller: str, table: str, text: str, input_format: str = "csv") -> None:
     boundary = "wren-pinot-test"
     body = (
         f"--{boundary}\r\n"
-        f'Content-Disposition: form-data; name="file"; filename="{table}.csv"\r\n'
-        "Content-Type: text/csv\r\n\r\n"
-        f"{csv_text}\r\n--{boundary}--\r\n"
+        f'Content-Disposition: form-data; name="file"; '
+        f'filename="{table}.{input_format}"\r\n'
+        "Content-Type: text/plain\r\n\r\n"
+        f"{text}\r\n--{boundary}--\r\n"
     ).encode()
     query = urllib.parse.urlencode(
         {
             "tableNameWithType": f"{table}_OFFLINE",
-            "batchConfigMapStr": json.dumps({"inputFormat": "csv"}),
+            "batchConfigMapStr": json.dumps({"inputFormat": input_format}),
         }
     )
     request = urllib.request.Request(
@@ -178,10 +193,15 @@ def _load_tpch(controller: str, broker: str) -> None:
         name = schema["schemaName"]
         _post_json(f"{controller}/schemas", schema)
         _post_json(f"{controller}/tables", _table_config(name))
-        _ingest_csv(controller, name, rows)
+        _ingest(controller, name, rows)
         _wait_for(
             lambda name=name, count=count: _broker_count(broker, name) == count, name
         )
+    _post_json(f"{controller}/schemas", _NULLABLE_SCHEMA)
+    _post_json(f"{controller}/tables", _table_config("nullable"))
+    rows = "\n".join(json.dumps(row) for row in _NULLABLE_ROWS)
+    _ingest(controller, "nullable", rows, input_format="json")
+    _wait_for(lambda: _broker_count(broker, "nullable") == 3, "nullable")
 
 
 @pytest.fixture(scope="module")
@@ -229,18 +249,47 @@ class TestPinot(WrenQueryTestSuite):
         n = engine.query(sql)["n"][0].as_py()
         assert abs(n - _CUSTOMER_COUNT) < 0.2 * _CUSTOMER_COUNT
 
-    def test_pinot_concat_separator_survives_the_rewrite(
+    def test_concat_and_strpos_keep_their_standard_meaning(
         self, engine: WrenEngine
     ) -> None:
-        # Queries are written in the data source's dialect, and Pinot's CONCAT
-        # takes a separator as its third argument. The MDL calculated field
-        # (test_calculated_field) covers the standard CONCAT from Wren's dialect.
+        # User SQL is parsed with standard meanings: three-argument CONCAT
+        # joins three strings (Pinot's own CONCAT would read the third as a
+        # separator), and STRPOS is 1-based with 0 for absent (Pinot's is
+        # 0-based with -1).
         sql = (
-            "SELECT concat(cast(o_orderkey as varchar), cast(o_custkey as varchar), '_')"
-            ' AS k FROM "orders" WHERE o_orderkey = 2'
+            "SELECT concat(cast(o_orderkey as varchar), '-', cast(o_custkey as varchar))"
+            " AS k, strpos(o_orderstatus, 'O') AS p, strpos(o_orderstatus, 'Z') AS z"
+            ' FROM "orders" WHERE o_orderkey = 3'
         )
-        assert engine.query(sql)["k"][0].as_py() == "2_2"
+        row = engine.query(sql).to_pylist()[0]
+        assert row == {"k": "3-3", "p": 1, "z": 0}
+
+    def test_query_without_limit_returns_every_row(self, engine: WrenEngine) -> None:
+        # The single-stage engine would add LIMIT 10; the multi-stage one,
+        # used by default, must not.
+        result = engine.query('SELECT o_orderkey FROM "orders"', limit=None)
+        assert result.num_rows == _ORDER_COUNT
 
     def test_ingestion_statement_is_refused(self, engine: WrenEngine) -> None:
         with pytest.raises(WrenError):
             engine.query("INSERT INTO \"orders\" FROM FILE 'file:///tmp/nothing'")
+
+
+def test_null_handling(_pinot_endpoint) -> None:
+    from wren.connector.pinot import PinotConnector  # noqa: PLC0415
+    from wren.model import PinotConnectionInfo  # noqa: PLC0415
+
+    host, port = _pinot_endpoint
+    connector = PinotConnector(
+        PinotConnectionInfo.model_validate({"host": host, "port": str(port)})
+    )
+    try:
+        table = connector.query(
+            "SELECT COUNT(*) AS n, COUNT(v) AS nv,"
+            " SUM(CASE WHEN v IS NULL THEN 1 ELSE 0 END) AS nulls FROM nullable"
+        )
+        assert table.to_pylist() == [{"n": 3, "nv": 1, "nulls": 2}]
+        values = connector.query("SELECT k, v FROM nullable ORDER BY k")
+        assert values.column("v").to_pylist() == [10, None, None]
+    finally:
+        connector.close()
