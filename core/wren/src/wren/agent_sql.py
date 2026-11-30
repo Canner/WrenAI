@@ -551,7 +551,10 @@ class AdHocSQL:
                         a.type == b.type
                         and a.type.this != exp.DataType.Type.UNKNOWN
                         and a.type.this not in exp.DataType.TEXT_TYPES
-                        and a.type.this not in imprecise_types
+                        and (
+                            a.type.this not in imprecise_types
+                            or all(self._has_exact_key_type(scope, c) for c in (a, b))
+                        )
                     )
                     integer_widths = {exp.DataType.Type.INT, exp.DataType.Type.BIGINT}
                     model_integer = (
@@ -604,13 +607,39 @@ class AdHocSQL:
         return False
 
     @staticmethod
+    def _has_exact_key_type(scope, column):
+        """Trace a join column to a declared model type or an explicit cast.
+
+        SQLGlot can label a computed expression such as COALESCE with its decimal
+        input type even when DuckDB widens the result to floating point.
+        """
+        while isinstance(source := scope.sources.get(column.table), Scope):
+            if not isinstance(source.expression, exp.Select):
+                return False
+            value = next(
+                (
+                    p.unalias().unnest()
+                    for p in source.expression.selects
+                    if p.alias_or_name.lower() == column.name.lower()
+                ),
+                None,
+            )
+            if isinstance(value, exp.Cast):
+                return True
+            if not isinstance(value, exp.Column):
+                return False
+            scope, column = source, value
+        return isinstance(source, exp.Table)
+
+    @staticmethod
     def _unproven_key_types(scopes):
         """Track output types that cannot justify an equality-preserving join.
 
         SQLGlot can lose coercion for unequal-width UNION BY NAME and nested set
         operations with different output names. Trust those only when every branch
         supplying the column has the same type, and propagate uncertainty to consumers.
-        Repeated output names also differ: DuckDB binds the first, SQLGlot the last.
+        DuckDB suffixes repeated output names in projection order. A generated name
+        can shadow a later explicit alias that SQLGlot uses to infer the type.
         """
         unproven, contributed = {}, {}
         for scope in scopes:
@@ -646,12 +675,18 @@ class AdHocSQL:
                     if len(types) > 1 and ((by_name and unequal_width) or nested):
                         unknown.add(name.lower())
             else:
+                used_names = set()
                 for p in select.selects:
                     name = p.alias_or_name.lower()
-                    if name in contributed[scope]:
-                        unknown.add(name)
-                    else:
-                        contributed[scope][name] = {p.type}
+                    bound_name = name
+                    suffix = 1
+                    while bound_name in used_names:
+                        bound_name = f"{name}_{suffix}"
+                        suffix += 1
+                    used_names.add(bound_name)
+                    if bound_name != name:
+                        unknown.update((name, bound_name))
+                    contributed[scope].setdefault(name, {p.type})
                     if any(
                         c.name.lower() in unproven.get(scope.sources.get(c.table), ())
                         for c in p.find_all(exp.Column)

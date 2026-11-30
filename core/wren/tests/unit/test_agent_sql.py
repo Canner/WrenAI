@@ -1583,6 +1583,8 @@ def test_derived_sources_bound_view_aggregation(cte, source_sql, join, duplicate
         ("VARCHAR", "INT", True),
         ("BIGINT", "DOUBLE", True),
         ("DECIMAL(18,2)", "DECIMAL(18,1)", True),
+        ("DECIMAL(38,0)", "DECIMAL(38,0)", False),
+        ("UBIGINT", "UBIGINT", False),
         ("UNKNOWN", "UNKNOWN", True),
     ],
 )
@@ -1649,23 +1651,29 @@ def test_integer_width_comparisons_bound_only_model_primary_keys(
 
 
 @pytest.mark.parametrize(
-    ("view_type", "key_type"), [("INTEGER", "BIGINT"), ("BIGINT", "INTEGER")]
+    ("view_type", "key_type"),
+    [
+        ("INTEGER", "BIGINT"),
+        ("BIGINT", "INTEGER"),
+        ("DECIMAL(38,0)", "DECIMAL(38,0)"),
+        ("UBIGINT", "UBIGINT"),
+    ],
 )
-def test_integer_model_key_preserves_aggregation_evidence(adhoc, view_type, key_type):
+def test_numeric_model_key_preserves_aggregation_evidence(adhoc, view_type, key_type):
     s = adhoc(
         files={
-            "models/integer_customers/metadata.yml": yaml.safe_dump(
+            "models/numeric_customers/metadata.yml": yaml.safe_dump(
                 {
-                    "name": "integer_customers",
+                    "name": "numeric_customers",
                     "primary_key": "id",
                     "columns": [{"name": "id", "type": key_type}],
                 }
             ),
-            "models/integer_customers/ref_sql.sql": (
+            "models/numeric_customers/ref_sql.sql": (
                 f"SELECT CAST(id AS {key_type}) AS id FROM synthetic.main.raw_customers"
             ),
-            "views/integer_customer_value/metadata.yml": "name: integer_customer_value\n",
-            "views/integer_customer_value/sql.yml": yaml.safe_dump(
+            "views/numeric_customer_value/metadata.yml": "name: numeric_customer_value\n",
+            "views/numeric_customer_value/sql.yml": yaml.safe_dump(
                 {
                     "statement": (
                         f"SELECT CAST(id AS {view_type}) AS id, id AS value "
@@ -1675,12 +1683,12 @@ def test_integer_model_key_preserves_aggregation_evidence(adhoc, view_type, key_
             ),
         }
     )
-    _, baseline = run(s, "SELECT SUM(value) FROM integer_customer_value")
+    _, baseline = run(s, "SELECT SUM(value) FROM numeric_customer_value")
     assert baseline["result"]["rows"] == [{"c1": 6}]
     answers, result = run(
         s,
-        "SELECT SUM(v.value) FROM integer_customer_value v "
-        "JOIN integer_customers x ON v.id=x.id",
+        "SELECT SUM(v.value) FROM numeric_customer_value v "
+        "JOIN numeric_customers x ON v.id=x.id",
     )
     assert answers[0].get("evidence")
     assert result["result"]["rows"] == baseline["result"]["rows"]
@@ -1990,8 +1998,49 @@ def test_numeric_key_widening_cannot_prove_aggregation_unique(
         ("UINTEGER", "FLOAT", 2**24),
     ],
 )
-def test_widened_numeric_annotations_do_not_establish_unique_keys(
-    kind, float_type, key
+@pytest.mark.parametrize(
+    ("projection", "total"),
+    [
+        ("SELECT id AS k FROM selected_key", 10),
+        ("SELECT COALESCE(id, CAST(0 AS {float_type})) AS k FROM selected_key", 20),
+        (
+            "SELECT id AS k FROM selected_key UNION ALL "
+            "SELECT COALESCE(id, CAST(0 AS {float_type})) FROM selected_key WHERE FALSE",
+            20,
+        ),
+        (
+            "SELECT tag_1 AS k FROM (SELECT id AS tag, "
+            "COALESCE(id, CAST(0 AS {float_type})) AS tag, id AS tag_1 FROM selected_key) t",
+            20,
+        ),
+        (
+            "SELECT tag_1_1 AS k FROM (SELECT id AS tag, id AS tag, "
+            "COALESCE(id, CAST(0 AS {float_type})) AS tag_1, id AS tag_1_1 FROM selected_key) t",
+            20,
+        ),
+        (
+            "SELECT tag_1 AS k FROM (SELECT id AS tag_1, id AS tag, "
+            "COALESCE(id, CAST(0 AS {float_type})) AS tag FROM selected_key) t",
+            10,
+        ),
+        (
+            "SELECT key_1 AS k FROM (SELECT id AS tag, "
+            "COALESCE(id, CAST(0 AS {float_type})) AS tag, id AS key_1 FROM selected_key) t",
+            10,
+        ),
+    ],
+    ids=[
+        "declared",
+        "coalesce",
+        "union",
+        "suffix-collision",
+        "nested-suffix-collision",
+        "suffix-declared-first",
+        "unrelated-suffix",
+    ],
+)
+def test_numeric_join_evidence_through_projections(
+    kind, float_type, key, projection, total
 ):
     import duckdb  # noqa: PLC0415
 
@@ -2000,20 +2049,21 @@ def test_widened_numeric_annotations_do_not_establish_unique_keys(
     query.schema = schema
     query.primary_keys = {}
     sql = (
+        f"WITH selected_key AS (SELECT id FROM keys WHERE id={key}) "
         "SELECT SUM(v.value) FROM "
-        f"(SELECT COALESCE(id, CAST(0 AS {float_type})) AS id, 10 AS value "
-        f"FROM keys WHERE id={key}) v "
+        f"(SELECT (s.k) AS id, 10 AS value FROM ({projection.format(float_type=float_type)}) s) v "
         "JOIN (SELECT DISTINCT id FROM keys) x ON v.id=x.id"
     )
     with duckdb.connect() as db:
         db.execute(f"CREATE TABLE keys(id {kind})")
         db.execute(f"INSERT INTO keys VALUES ({key}), ({key + 1})")
         assert db.execute("SELECT COUNT(DISTINCT id) FROM keys").fetchone() == (2,)
-        assert db.execute(sql).fetchone() == (20,)
+        assert db.execute(sql).fetchone() == (total,)
     tree = sqlglot.parse_one(sql, dialect="duckdb")
     tree.find(exp.Subquery).meta[VIEW_MARK] = "key_value"
     qualified = qualify(tree, dialect="duckdb", schema=schema, identify=True)
-    assert query._duplicate_aggregation(list(traverse_scope(qualified))) is True
+    duplicated = query._duplicate_aggregation(list(traverse_scope(qualified)))
+    assert duplicated is (total == 20)
 
 
 @pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "passthrough"])
