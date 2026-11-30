@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { stepQuestion, scoreAnswer } from '../routing/execute.mjs';
+import * as execute from '../routing/execute.mjs';
+const { stepQuestion, scoreAnswer } = execute;
 import { fullStep } from '../routing/score.mjs';
 import { admitVocabulary } from '../../planner/plan2.mjs';
 
@@ -49,17 +50,10 @@ test('a scalar answer is scored on its value within the tolerance', () => {
   assert.equal(scoreAnswer({ kind: 'text', text: '100.5' }, expected).passed, false);
 });
 
-test('mean reduction accepts a series only when asked and only with one number per row', () => {
-  const expected = { match: 'scalar', rows: [[20]] }, series = table(['month', 'v'], [['2025-01-01', 10], ['2025-02-01', 30]]);
-  assert.equal(scoreAnswer(series, expected).passed, false);
-  assert.equal(scoreAnswer(series, expected, { reduce: 'mean' }).passed, true);
-  assert.equal(scoreAnswer(table(['v', 'w'], [[10, 1], [30, 1]]), expected, { reduce: 'mean' }).passed, false);
-  assert.equal(scoreAnswer(table(['v'], [[20]]), expected, { reduce: 'mean' }).passed, true);
-});
-
-test('set answers ignore order and column names; ordered answers do not ignore order', () => {
+test('set answers ignore row order and column names but not column positions; ordered answers do not ignore order', () => {
   const rows = [['Google', 5], ['Email', 3]];
-  assert.equal(scoreAnswer(table(['x', 'y'], [[3, 'email'], [5, 'google']]), { match: 'set', rows }).passed, true);
+  assert.equal(scoreAnswer(table(['x', 'y'], [['email', 3], ['google', 5]]), { match: 'set', rows }).passed, true);
+  assert.equal(scoreAnswer(table(['x', 'y'], [[3, 'email'], [5, 'google']]), { match: 'set', rows }).passed, false);
   assert.equal(scoreAnswer(table(['x', 'y'], [['Email', 3], ['Google', 5]]), { match: 'ordered', rows }).passed, false);
   assert.equal(scoreAnswer(table(['x', 'y'], [['Google', 5], ['Email', 3]]), { match: 'ordered', rows }).passed, true);
   assert.equal(scoreAnswer(table(['x', 'y'], [['Google', 5], ['Email', 4]]), { match: 'set', rows }).passed, false);
@@ -83,4 +77,54 @@ test('a ratio is accepted at a declared alternative scale, with the tolerance sc
   assert.equal(scoreAnswer(table(['m', 'v'], [['2025-01-01', 0.015], ['2025-02-01', 2.5]]), { match: 'ordered', rows, scales: [1, 0.01] }).passed, false);
   assert.equal(scoreAnswer(table(['m', 'v'], [['2025-01-01', 0.0159], ['2025-02-01', 0.025]]), { match: 'ordered', rows, tolerance: { numeric: 0.05 }, scales: [1, 0.01] }).passed, false);
   assert.equal(scoreAnswer(table(['m', 'v'], [['2025-01-01', 0.0154], ['2025-02-01', 0.025]]), { match: 'ordered', rows, tolerance: { numeric: 0.05 }, scales: [1, 0.01] }).passed, true);
+});
+
+test('a scalar passes only as exactly one row and one column', () => {
+  const expected = { match: 'scalar', rows: [[100.5]], tolerance: { numeric: 0.01 } };
+  assert.equal(scoreAnswer(table(['a', 'b'], [[7, 100.5]]), expected).passed, false);
+  assert.equal(scoreAnswer(table(['a', 'b'], [[100.5, 7]]), expected).passed, false);
+  assert.equal(scoreAnswer(table(['a'], [[100.5], [3]]), expected).passed, false);
+  assert.equal(scoreAnswer(table(['a'], [[100.5]]), expected).passed, true);
+});
+
+test('table cells are matched by column position, and the column count must equal the expected width', () => {
+  const rows = [['2025-01-01', 120, 100], ['2025-04-01', 130, 90]];
+  assert.equal(scoreAnswer(table(['q', 'cur', 'prev'], [['2025-01-01', 120, 100], ['2025-04-01', 130, 90]]), { match: 'ordered', rows }).passed, true);
+  assert.equal(scoreAnswer(table(['q', 'cur', 'prev'], [['2025-01-01', 100, 120], ['2025-04-01', 90, 130]]), { match: 'ordered', rows }).passed, false);
+  assert.equal(scoreAnswer(table(['q', 'cur', 'prev'], [['2025-04-01', 90, 130], ['2025-01-01', 100, 120]]), { match: 'set', rows }).passed, false);
+  assert.equal(scoreAnswer(table(['q', 'cur', 'prev', 'n'], [['2025-01-01', 120, 100, 1], ['2025-04-01', 130, 90, 1]]), { match: 'ordered', rows }).passed, false);
+  assert.equal(scoreAnswer(table(['v', 'q'], [[5, 'Google'], [3, 'Email']]), { match: 'ordered', rows: [['Google', 5], ['Email', 3]] }).passed, false);
+});
+
+test('mean reduction never passes a series; it only reports whether the evaluator-computed mean would match', () => {
+  const expected = { match: 'scalar', rows: [[20]] }, series = table(['month', 'v'], [['2025-01-01', 10], ['2025-02-01', 30]]);
+  assert.deepEqual(scoreAnswer(series, expected, { reduce: 'mean' }), { passed: false, checks: { table: true, value: false, shape: false, evaluator_derived_would_match: true } });
+  assert.equal(scoreAnswer(table(['v'], [[10], [31]]), expected, { reduce: 'mean' }).checks.evaluator_derived_would_match, false);
+  assert.equal(scoreAnswer(table(['v', 'w'], [[10, 1], [30, 1]]), expected, { reduce: 'mean' }).checks.evaluator_derived_would_match, false);
+  assert.equal(scoreAnswer(series, expected).passed, false);
+  assert.equal(scoreAnswer(table(['v'], [[20]]), expected, { reduce: 'mean' }).passed, true);
+});
+
+test('a plan matches only when every step matches; an unexecuted step leaves it incomplete', () => {
+  const { scorePlan } = execute;
+  assert.deepEqual(scorePlan(['match', 'match']), { outcome: 'match', passed: true, matched: 2, steps: 2 });
+  assert.equal(scorePlan(['match', 'wrong']).outcome, 'wrong_answer');
+  assert.equal(scorePlan(['match', 'wrong']).passed, false);
+  assert.equal(scorePlan(['match', 'not_executed']).outcome, 'incomplete');
+  assert.equal(scorePlan(['match', 'not_executed']).passed, false);
+  assert.equal(scorePlan(['not_executed']).outcome, 'not_executed');
+  assert.equal(scorePlan([]).passed, false);
+  assert.equal(scorePlan(['match', 'worker_failed']).outcome, 'worker_failed');
+  assert.equal(scorePlan(['wrong', 'missing']).outcome, 'missing');
+  assert.throws(() => scorePlan(['pass']));
+});
+
+test('every multi-column shape states its column order', () => {
+  const series = stepQuestion(fullStep({ metric, grain: 'month', dimensions: [dimension], period: ['2025-01-01', '2026-01-01'] }, 0), vocabulary);
+  assert.match(series, new RegExp(`Columns in this order: 1\\) the calendar month bucket start date, 2\\) ${dimension} .*, 3\\) the metric value\\.`));
+  const compare = stepQuestion(fullStep({ metric, grain: 'quarter', compare: 'year_over_year', period: ['2025-01-01', '2026-01-01'] }, 0), vocabulary);
+  assert.match(compare, /Columns in this order: 1\) the calendar quarter bucket start date, 2\) the metric value, 3\) the comparison period's metric value\./);
+  const scalarCompare = stepQuestion(fullStep({ metric, compare: 'year_over_year', period: ['2025-01-01', '2026-01-01'] }, 0), vocabulary);
+  assert.match(scalarCompare, /Required shape: Exactly one row\. Columns in this order: 1\) the metric value, 2\) the comparison period's metric value\./);
+  assert.doesNotMatch(stepQuestion(fullStep({ metric, period: ['2025-01-01', '2026-01-01'] }, 0), vocabulary), /Columns in this order/);
 });
