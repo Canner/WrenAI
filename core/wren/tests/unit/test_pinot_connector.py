@@ -85,6 +85,11 @@ def test_dialect_round_trips_pinot_datediff() -> None:
         ("SELECT CONCAT(a, b, c) FROM t", "SELECT CONCAT(CONCAT(a, b), c) FROM t"),
         ("SELECT STRPOS(s, 'x') FROM t", "SELECT STRPOS(s, 'x') + 1 FROM t"),
         ("SELECT SUBSTR(s, 2, 3) FROM t", "SELECT SUBSTRING(s, 2, 3) FROM t"),
+        # The translated STRPOS keeps its value inside other operators.
+        ("SELECT 2 * STRPOS(s, 'b') FROM t", "SELECT 2 * (STRPOS(s, 'b') + 1) FROM t"),
+        ("SELECT -STRPOS(s, 'b') FROM t", "SELECT -(STRPOS(s, 'b') + 1) FROM t"),
+        ("SELECT STRPOS(s, 'b') - 1 FROM t", "SELECT STRPOS(s, 'b') FROM t"),
+        ("SELECT STRPOS(s, 'b') - 2 FROM t", "SELECT (STRPOS(s, 'b') + 1) - 2 FROM t"),
     ],
 )
 def test_parser_reads_standard_semantics(sql: str, expected: str) -> None:
@@ -147,15 +152,38 @@ def test_default_database_sends_no_header() -> None:
 
 
 def test_query_options_enable_null_handling() -> None:
-    assert pinot_connector._query_options(_info()) == (
-        "useMultistageEngine=true;enableNullHandling=true"
-    )
-    assert (
-        pinot_connector._query_options(
-            _info(use_multistage_engine=False, query_options={"timeoutMs": "5000"})
-        )
-        == "useMultistageEngine=false;enableNullHandling=true;timeoutMs=5000"
-    )
+    assert pinot_connector._query_options(_info()) == {
+        "useMultistageEngine": "true",
+        "enableNullHandling": "true",
+    }
+    assert pinot_connector._query_options(
+        _info(use_multistage_engine=False, query_options={"timeoutMs": "5000"})
+    ) == {
+        "useMultistageEngine": "false",
+        "enableNullHandling": "true",
+        "timeoutMs": "5000",
+    }
+
+
+@pytest.mark.parametrize(
+    "info,multistage",
+    [
+        ({}, True),
+        ({"use_multistage_engine": False}, False),
+        # An override in query_options decides the engine, and so the limit path.
+        ({"query_options": {"useMultistageEngine": "false"}}, False),
+        (
+            {
+                "use_multistage_engine": False,
+                "query_options": {"useMultistageEngine": "TRUE"},
+            },
+            True,
+        ),
+    ],
+)
+def test_engine_follows_effective_query_options(info: dict, multistage: bool) -> None:
+    options = pinot_connector._query_options(_info(**info))
+    assert pinot_connector._uses_multistage_engine(options) is multistage
 
 
 # --- result conversion -------------------------------------------------------
@@ -249,12 +277,11 @@ def _connector(
         sent.append(json.loads(request.content))
         return handler(request)
 
+    options = pinot_connector._query_options(_info(use_multistage_engine=multistage))
     connector = object.__new__(pinot_connector.PinotConnector)
     connector._httpx = httpx
-    connector._multistage = multistage
-    connector._options = pinot_connector._query_options(
-        _info(use_multistage_engine=multistage)
-    )
+    connector._multistage = pinot_connector._uses_multistage_engine(options)
+    connector._options = ";".join(f"{k}={v}" for k, v in options.items())
     connector.connection = httpx.Client(
         base_url="http://broker:8099", transport=httpx.MockTransport(record)
     )
@@ -294,14 +321,29 @@ def test_limit_wraps_on_multistage_engine() -> None:
     assert sent[0]["sql"] == "SELECT * FROM (\nSELECT n FROM t\n) AS _sub LIMIT 5"
 
 
-def test_limit_is_appended_on_single_stage_engine() -> None:
-    connector, sent = _connector(_ok, multistage=False)
-    connector.query("SELECT n FROM t LIMIT 100", limit=5)
-    connector.query("SELECT n FROM t LIMIT 2", limit=5)
-    assert [body["sql"] for body in sent] == [
-        "SELECT n FROM t LIMIT 5",
-        "SELECT n FROM t LIMIT 2",
-    ]
+def _rows(count: int):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, json=_result(["n"], ["LONG"], [[i] for i in range(count)])
+        )
+
+    return handler
+
+
+def test_limit_on_single_stage_engine_edits_sql_as_text() -> None:
+    # Already-generated Pinot SQL must not be parsed and regenerated: that
+    # would translate STRPOS a second time (STRPOS(...) + 1 + 1).
+    connector, sent = _connector(_rows(3), multistage=False)
+    table = connector.query("SELECT STRPOS(s, 'b') + 1 AS p FROM t", limit=5)
+    assert sent[0]["sql"] == "SELECT STRPOS(s, 'b') + 1 AS p FROM t\nLIMIT 5"
+    assert table.num_rows == 3
+
+
+def test_single_stage_engine_keeps_the_query_limit_and_cuts_the_result() -> None:
+    connector, sent = _connector(_rows(100), multistage=False)
+    table = connector.query("SELECT n FROM t LIMIT 100", limit=5)
+    assert sent[0]["sql"] == "SELECT n FROM t LIMIT 100"
+    assert table.column("n").to_pylist() == [0, 1, 2, 3, 4]
 
 
 def test_dry_run_uses_explain() -> None:
@@ -319,8 +361,11 @@ def test_sql_errors_are_invalid_sql() -> None:
     assert "boom" in str(exc.value)
 
 
-def test_unavailable_cluster_is_a_connection_error() -> None:
-    connector, _ = _connector(_pinot_error(425))
+@pytest.mark.parametrize("code", [230, 235, 410, 425])
+def test_unavailable_cluster_is_a_connection_error(code: int) -> None:
+    # 230 ServerTableMissing, 235 ServerSegmentMissing,
+    # 410 BrokerResourceMissing, 425 BrokerRequestSend
+    connector, _ = _connector(_pinot_error(code))
     with pytest.raises(WrenError) as exc:
         connector.dry_run("SELECT n FROM t")
     assert exc.value.error_code == ErrorCode.GET_CONNECTION_ERROR

@@ -45,7 +45,7 @@ _PINOT_TYPE_TO_ARROW: dict[str, pa.DataType] = {
 # the cluster could not serve it (servers or segments unavailable), as opposed
 # to the SQL being wrong.
 _TIMEOUT_CODES = frozenset({240, 250, 400})
-_UNAVAILABLE_CODES = frozenset({210, 211, 305, 420, 425, 427, 510})
+_UNAVAILABLE_CODES = frozenset({210, 211, 230, 235, 305, 410, 420, 425, 427, 510})
 
 # Longer than Pinot's default query timeout (10 seconds), so that a slow query
 # fails with Pinot's own timeout error rather than on the client first.
@@ -109,13 +109,18 @@ def _import_httpx():
     return httpx
 
 
-def _query_options(connection_info) -> str:
+def _query_options(connection_info) -> dict[str, str]:
     options = {
         "useMultistageEngine": str(connection_info.use_multistage_engine).lower(),
         "enableNullHandling": "true",
     }
     options.update(connection_info.query_options or {})
-    return ";".join(f"{key}={value}" for key, value in options.items())
+    return options
+
+
+def _uses_multistage_engine(options: dict[str, str]) -> bool:
+    """The engine the broker will use, after any ``query_options`` override."""
+    return options.get("useMultistageEngine", "true").strip().lower() == "true"
 
 
 def _build_client_kwargs(connection_info) -> dict:
@@ -143,8 +148,9 @@ class PinotConnector(ConnectorABC):
     def __init__(self, connection_info):
         httpx = _import_httpx()
         self._httpx = httpx
-        self._multistage = connection_info.use_multistage_engine
-        self._options = _query_options(connection_info)
+        options = _query_options(connection_info)
+        self._multistage = _uses_multistage_engine(options)
+        self._options = ";".join(f"{key}={value}" for key, value in options.items())
         self.connection = httpx.Client(**_build_client_kwargs(connection_info))
         self._closed = False
 
@@ -194,15 +200,19 @@ class PinotConnector(ConnectorABC):
     def query(self, sql: str, limit: int | None = None) -> pa.Table:
         limit = coerce_limit(limit)
         sql = self._strip(sql)
-        if limit is not None:
-            # Multiline wrap so a trailing ``-- comment`` cannot swallow the
-            # closing ``) AS _sub LIMIT n``. Subqueries need the multi-stage
-            # engine; the single-stage engine gets the limit appended instead.
-            if self._multistage:
-                sql = f"SELECT * FROM (\n{sql}\n) AS _sub LIMIT {limit}"
-            else:
-                sql = _with_limit(sql, limit, self.dialect)
-        return self._execute(sql, ErrorPhase.SQL_EXECUTION)
+        if limit is None:
+            return self._execute(sql, ErrorPhase.SQL_EXECUTION)
+        # The SQL is already in Pinot's form, so it is edited as text: parsing
+        # and regenerating it would translate its functions a second time.
+        # Multiline so a trailing ``-- comment`` cannot swallow the limit.
+        if self._multistage:
+            sql = f"SELECT * FROM (\n{sql}\n) AS _sub LIMIT {limit}"
+            return self._execute(sql, ErrorPhase.SQL_EXECUTION)
+        # The single-stage engine has no subqueries. Append a limit when the
+        # query has none; otherwise keep its own and cut the result to size.
+        if not _has_limit(sql, self.dialect):
+            sql = f"{sql}\nLIMIT {limit}"
+        return self._execute(sql, ErrorPhase.SQL_EXECUTION).slice(0, limit)
 
     def dry_run(self, sql: str) -> None:
         # EXPLAIN validates and plans the query without reading any data.
@@ -220,16 +230,11 @@ class PinotConnector(ConnectorABC):
             self.connection = None
 
 
-def _with_limit(sql: str, limit: int, dialect: str | None) -> str:
-    """Cap an outer query at ``limit`` rows without wrapping it in a subquery."""
+def _has_limit(sql: str, dialect: str | None) -> bool:
+    """Whether the outer query has its own LIMIT (the SQL is only read)."""
     import sqlglot  # noqa: PLC0415
-    from sqlglot import exp  # noqa: PLC0415
 
-    statement = sqlglot.parse_one(sql, dialect=dialect)
-    existing = statement.args.get("limit")
-    if isinstance(existing, exp.Limit) and existing.expression.is_int:
-        limit = min(limit, int(existing.expression.name))
-    return statement.limit(limit).sql(dialect=dialect)
+    return sqlglot.parse_one(sql, dialect=dialect).args.get("limit") is not None
 
 
 def create_connector(connection_info) -> PinotConnector:

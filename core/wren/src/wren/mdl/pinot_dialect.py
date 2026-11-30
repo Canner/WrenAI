@@ -102,7 +102,11 @@ def _substring_sql(self: generator.Generator, expression: exp.Substring) -> str:
 def _strpos_sql(self: generator.Generator, expression: exp.StrPosition) -> str:
     if expression.args.get("position") or expression.args.get("occurrence"):
         self.unsupported("Pinot's STRPOS takes no start position")
-    return f"{self.func('STRPOS', expression.this, expression.args.get('substr'))} + 1"
+    sql = f"{self.func('STRPOS', expression.this, expression.args.get('substr'))} + 1"
+    # Inside another operator, 2 * STRPOS(s, x) + 1 would bind the + 1 last.
+    if isinstance(expression.parent, (exp.Binary, exp.Unary)):
+        return f"({sql})"
+    return sql
 
 
 def _sub_sql(self: generator.Generator, expression: exp.Sub) -> str:
