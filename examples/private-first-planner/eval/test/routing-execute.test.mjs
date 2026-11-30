@@ -184,19 +184,66 @@ test('a step without filters renders the same text with or without bindings', ()
   assert.equal(stepQuestion(step, vocabulary, admitBindings(bindingsJson)), text);
 });
 
-test('the scope check flags a default reported as applied when the request overrides it, and never reports an unconfirmed filter as ok', () => {
+test('evidence alone never yields a scope mismatch: identical evidence comes from opposite executed predicates', () => {
   const { checkScope } = execute, bindings = admitBindings(bindingsJson);
   const step = fullStep({ metric, filters: [north] }, 0);
-  const evidence = result => ({ checks_summary: 'all_satisfied', checks: { [overridden]: result, 'other-default': { applicable: true, result: 'satisfied' } },
-    observed: { filters: [{ column: 'sales.region', operator: '=' }] } });
-  assert.deepEqual(checkScope(step, bindings, evidence({ applicable: true, result: 'satisfied' })), { outcome: 'mismatch',
-    filters: [{ filter: north, outcome: 'mismatch', default: overridden, reason: `the request inverts ${overridden}, but evidence reports ${overridden} applied and satisfied` }] });
-  assert.equal(checkScope(step, bindings, evidence({ applicable: false, result: 'not_applicable' })).outcome, 'unverifiable');
-  assert.equal(checkScope(step, bindings, evidence({ applicable: true, result: 'violated' })).outcome, 'unverifiable');
-  assert.equal(checkScope(step, bindings, { checks: {} }).outcome, 'unverifiable');
-  assert.equal(checkScope(step, bindings, null).outcome, 'unverifiable');
-  assert.equal(checkScope(fullStep({ metric, filters: ['region=south'] }, 0), bindings, evidence({ applicable: true, result: 'satisfied' })).filters[0].reason, 'no binding for this filter value');
-  assert.deepEqual(checkScope(fullStep({ metric }, 0), bindings, evidence({ applicable: true, result: 'satisfied' })), { outcome: 'ok', filters: [] });
+  const evidence = { checks_summary: 'all_satisfied', checks: { [overridden]: { applicable: true, result: 'satisfied' } },
+    observed: { filters: [{ column: 'sales.in_north', operator: '=' }] } };
+  const sql = value => `SELECT COUNT(*) AS "n" FROM "sales" AS "s" WHERE "s"."placed_at" >= '2025-01-01' AND "s"."in_north" = ${value}`;
+  assert.equal(checkScope(step, bindings, null, evidence).outcome, 'unverifiable');
+  assert.match(checkScope(step, bindings, null, evidence).filters[0].reason, /does not distinguish the default applied from the default overridden/);
+  assert.equal(checkScope(step, bindings, sql('TRUE'), evidence).outcome, 'ok');
+  assert.equal(checkScope(step, bindings, sql('FALSE'), evidence).outcome, 'mismatch');
+  assert.equal(checkScope(fullStep({ metric }, 0), bindings, sql('FALSE'), evidence).outcome, 'ok');
+});
+
+test('the executed-SQL check is ok only on the required predicate and mismatch only on its explicit opposite', () => {
+  const { checkScope } = execute, bindings = admitBindings(bindingsJson);
+  const step = fullStep({ metric, filters: [north] }, 0), outcome = sql => checkScope(step, bindings, sql).outcome;
+  const base = 'SELECT COUNT(*) AS "n" FROM "orders" AS "o" JOIN "sales" AS "sales" ON "o"."id" = "sales"."order_id" WHERE "o"."placed_at" < \'2026-01-01\'';
+  assert.equal(outcome(`${base} AND "sales"."in_north" = TRUE`), 'ok');
+  assert.equal(outcome(`${base} AND "sales"."in_north" = TRUE GROUP BY "o"."id"`), 'ok');
+  assert.equal(outcome(`${base} AND "sales"."in_north" = FALSE`), 'mismatch');
+  assert.deepEqual(checkScope(step, bindings, `${base} AND "sales"."in_north" = FALSE`).filters[0],
+    { filter: north, outcome: 'mismatch', predicate: { column: 'sales.in_north', equals: true }, reason: 'executed SQL applies sales.in_north = false, the opposite of the request' });
+  // Column absent, model absent, both predicates, or a form the matcher does not recognise: unverifiable.
+  for (const sql of [base, base.replace(/"sales"/g, '"other"') + ' AND "other"."in_north" = TRUE',
+    `${base} AND "sales"."in_north" = TRUE AND "sales"."in_north" = FALSE`,
+    `${base} AND "sales"."in_north" IS TRUE`, `${base} AND "sales"."in_north" <> FALSE`, `${base} AND "sales"."in_north"`,
+    `${base} AND "sales"."in_north" = 1`, `${base} AND "in_north" = TRUE`, `${base} AND sales.in_north = TRUE`,
+    `${base} AND NOT "sales"."in_north" = FALSE`, `${base} OR "sales"."in_north" = TRUE`,
+    `${base} AND "o"."id" IN (SELECT "id" FROM "sales" AS "x" WHERE "x"."in_north" = TRUE)`,
+    'SELECT COUNT(*) AS "n" FROM "orders" AS "o" JOIN "sales" AS "sales" ON "o"."id" = "sales"."order_id" AND "sales"."in_north" = TRUE',
+    'SELECT COUNT(*) FROM "main"."sales" AS "s" WHERE "s"."in_north" = TRUE', 'not sql at all'])
+    assert.equal(outcome(sql), 'unverifiable', sql);
+  assert.equal(checkScope(step, bindings, 42).outcome, 'unverifiable');
+});
+
+test('a filter applied through a semi-join subquery is deliberately left unverifiable', () => {
+  // Not recognised by design: a predicate inside a subquery does not in general restrict the outer rows the same
+  // way as a top-level conjunct (under NOT IN it selects the opposite rows), so its form proves nothing on its own.
+  const { checkScope } = execute, bindings = admitBindings(bindingsJson), step = fullStep({ metric, filters: [north] }, 0);
+  const semiJoin = value => `SELECT COUNT(*) AS "n" FROM "orders" AS "o" WHERE "o"."placed_at" < '2026-01-01' AND "o"."sale_id" IN (SELECT "sales"."id" AS "id" FROM "sales" AS "sales" WHERE "sales"."in_north" = ${value})`;
+  assert.equal(checkScope(step, bindings, semiJoin('FALSE')).outcome, 'unverifiable');
+  assert.equal(checkScope(step, bindings, semiJoin('TRUE')).outcome, 'unverifiable');
+  assert.match(checkScope(step, bindings, semiJoin('FALSE')).filters[0].reason, /not a single plain-AND query/);
+});
+
+test('a filter without a binding or without a declared predicate is unverifiable, and the step is ok only if every filter is', () => {
+  const { checkScope } = execute, bindings = admitBindings(bindingsJson);
+  const sql = 'SELECT COUNT(*) AS "n" FROM "sales" AS "s" WHERE "s"."in_north" = TRUE';
+  assert.equal(checkScope(fullStep({ metric, filters: ['region=south'] }, 0), bindings, sql).filters[0].reason, 'no binding for this filter value');
+  const { predicate, ...noPredicate } = bindingsJson.bindings[0];
+  assert.match(checkScope(fullStep({ metric, filters: [north] }, 0), admitBindings({ bindings: [noPredicate] }), sql).filters[0].reason, /declares no predicate/);
+  assert.equal(checkScope(fullStep({ metric, filters: [north, 'region=south'] }, 0), bindings, sql).outcome, 'unverifiable');
+});
+
+test('a declared predicate is admitted only as a model.column name and a boolean', () => {
+  const one = bindingsJson.bindings[0];
+  assert.equal(admitBindings({ bindings: [{ ...one, predicate: { column: 'sales.in_north', equals: false } }] }).bindings[0].predicate.equals, false);
+  for (const predicate of [{ column: 'sales.in_north' }, { column: 'sales.in_north', equals: 'true' }, { column: 'in_north', equals: true },
+    { column: 'a.b.c', equals: true }, { column: 'Sales.in_north', equals: true }, { column: 'sales.in_north', equals: true, op: '=' }, []])
+    assert.throws(() => admitBindings({ bindings: [{ ...one, predicate }] }), undefined, JSON.stringify(predicate));
 });
 
 test('a plan with a step whose applied scope contradicts its filters is not a match', () => {

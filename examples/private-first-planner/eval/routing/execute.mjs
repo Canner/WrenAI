@@ -11,7 +11,8 @@ const exact = (value, keys) => requireThat(plain(value) && Object.keys(value).le
 
 // Evaluator-side meaning of each planner filter value. The planner vocabulary names a filter value only; a binding
 // states the constraint the data worker receives and, when the value overrides a declared project default, which
-// default (by the id the worker's evidence reports) and whether it inverts or suspends it. Bindings never reach the
+// default (by the id the worker's evidence reports) and whether it inverts or suspends it, and optionally the boolean
+// predicate the filter requires in executed SQL (see checkScope). Bindings never reach the
 // planner. A filter value without a binding cannot be rendered.
 export const overrideModes = Object.freeze(['invert', 'suspend']);
 export function admitFilterBindings(value, vocabulary = null) {
@@ -19,11 +20,16 @@ export function admitFilterBindings(value, vocabulary = null) {
   const seen = new Set();
   for (const binding of value.bindings) {
     requireThat(plain(binding));
-    exact(binding, Object.hasOwn(binding, 'overrides') ? ['filter', 'value', 'constraint', 'overrides'] : ['filter', 'value', 'constraint']);
+    exact(binding, ['filter', 'value', 'constraint', ...['overrides', 'predicate'].filter(k => Object.hasOwn(binding, k))]);
     requireThat(isId(binding.filter) && isId(binding.value) && isText(binding.constraint));
     if (binding.overrides) {
       exact(binding.overrides, ['default', 'mode']);
       requireThat(isDefaultId(binding.overrides.default) && overrideModes.includes(binding.overrides.mode));
+    }
+    if (Object.hasOwn(binding, 'predicate')) {
+      exact(binding.predicate, ['column', 'equals']);
+      const [model, column, ...rest] = typeof binding.predicate.column === 'string' ? binding.predicate.column.split('.') : [];
+      requireThat(isId(model) && isId(column) && rest.length === 0 && typeof binding.predicate.equals === 'boolean');
     }
     const key = `${binding.filter}=${binding.value}`; requireThat(!seen.has(key)); seen.add(key);
     if (vocabulary) requireThat(vocabulary.filters.some(f => f.id === binding.filter && f.values.includes(binding.value)));
@@ -134,24 +140,51 @@ export function scorePlan(steps) {
   return { outcome, passed: outcome === 'match', matched: steps.filter(s => s === 'match').length, steps: steps.length };
 }
 
-// Whether a completed result's applied scope can contradict the requested filters, judged from the worker's evidence
-// only. Evidence names the declared defaults it checked and whether each was satisfied; it carries no filter values.
-// So the one contradiction it can show is a requested filter that overrides default D while the evidence reports D as
-// applicable and satisfied, i.e. applied as declared: `mismatch`. Nothing in evidence confirms that a filter was
-// applied, so every other requested filter, bound or not, is `unverifiable`, never `ok`. Only a step with no filters
-// is `ok`.
+// Whether a completed result's applied scope contradicts the requested filters. Evidence alone cannot tell: a default
+// that a request overrides is reported `applicable` and `satisfied` both when the worker applied it and when the
+// worker overrode it (the default's own exemptions report satisfied too), so evidence never yields `mismatch`.
+// The discriminating input is the executed SQL that produced the returned result. A binding may declare the
+// predicate its filter requires, `{column: 'model.column', equals: true|false}`; then, per filter:
+//   ok           the required predicate is a top-level WHERE conjunct of the executed SQL;
+//   mismatch     the explicit opposite predicate is a top-level WHERE conjunct, and the required one is not;
+//   unverifiable anything else: no binding, no declared predicate, no SQL, the column absent, or a form not recognised.
+// The step is `mismatch` if any filter is, `ok` if every filter is (or it has none), and `unverifiable` otherwise.
 export const scopeOutcomes = Object.freeze(['ok', 'mismatch', 'unverifiable']);
-export function checkScope(step, bindings, evidence) {
+export function checkScope(step, bindings, executedSql, evidence = null) {
   const checks = plain(evidence) && plain(evidence.checks) ? evidence.checks : null;
   const filters = step.filters.map(filter => {
     const binding = bindingOf(bindings, filter);
     if (!binding) return { filter, outcome: 'unverifiable', reason: 'no binding for this filter value' };
-    if (!binding.overrides) return { filter, outcome: 'unverifiable', reason: 'evidence carries no filter values' };
-    const id = binding.overrides.default, check = checks?.[id];
-    if (check?.applicable === true && check.result === 'satisfied')
-      return { filter, outcome: 'mismatch', default: id, reason: `the request ${binding.overrides.mode}s ${id}, but evidence reports ${id} applied and satisfied` };
-    return { filter, outcome: 'unverifiable', default: id, reason: check ? `evidence reports ${id} as ${check.applicable === true ? check.result : 'not applicable'}` : `evidence does not report ${id}` };
+    const id = binding.overrides?.default ?? null, check = id ? checks?.[id] : null;
+    const evidenceNote = check?.applicable === true && check.result === 'satisfied'
+      ? `; evidence reports ${id} satisfied, which does not distinguish the default applied from the default overridden` : '';
+    if (!binding.predicate) return { filter, outcome: 'unverifiable', reason: `the binding declares no predicate${evidenceNote}` };
+    if (typeof executedSql !== 'string') return { filter, outcome: 'unverifiable', reason: `no executed SQL for the returned result${evidenceNote}` };
+    const found = predicateIn(executedSql, binding.predicate);
+    return { filter, outcome: found.outcome, predicate: binding.predicate, reason: `${found.reason}${found.outcome === 'unverifiable' ? evidenceNote : ''}` };
   });
-  const outcome = filters.some(f => f.outcome === 'mismatch') ? 'mismatch' : filters.length ? 'unverifiable' : 'ok';
+  const outcome = filters.some(f => f.outcome === 'mismatch') ? 'mismatch' : filters.every(f => f.outcome === 'ok') ? 'ok' : 'unverifiable';
   return { outcome, filters };
+}
+
+// A narrow matcher over the service's normalised SQL (double-quoted identifiers, upper-case keywords, `AS` aliases),
+// not a parser. Recognised: one SELECT with one WHERE whose top-level conjuncts are joined by AND, the model introduced
+// as `FROM|JOIN "model" AS "alias"`, and the conjunct `"alias"."column" = TRUE|FALSE` exactly. Anything else is left
+// unverifiable: OR, NOT, CASE, subqueries or CTEs, set operations, unquoted or schema-qualified names, an unqualified
+// column, `IS TRUE`, `<>`, a bare boolean column, `= 1`, and a predicate in an ON clause.
+const quote = name => `"${name}"`;
+function predicateIn(sql, { column, equals }) {
+  const [model, name] = column.split('.');
+  if ((sql.match(/\bSELECT\b/g) ?? []).length !== 1 || /\b(OR|NOT|CASE|WITH|UNION|INTERSECT|EXCEPT)\b/.test(sql))
+    return { outcome: 'unverifiable', reason: 'the executed SQL is not a single plain-AND query the matcher recognises' };
+  const where = sql.split(' WHERE ');
+  if (where.length !== 2) return { outcome: 'unverifiable', reason: 'the executed SQL has no single WHERE clause' };
+  const aliases = [...where[0].matchAll(/\b(?:FROM|JOIN) "([^"]+)" AS "([^"]+)"/g)].filter(m => m[1] === model).map(m => m[2]);
+  if (!aliases.length) return { outcome: 'unverifiable', reason: `${model} is not introduced in a recognised form` };
+  const conjuncts = where[1].split(/ (?:GROUP BY|HAVING|ORDER BY|LIMIT) /)[0].split(' AND ');
+  const has = value => aliases.some(a => conjuncts.includes(`${quote(a)}.${quote(name)} = ${value ? 'TRUE' : 'FALSE'}`));
+  const required = has(equals), opposite = has(!equals);
+  if (required && !opposite) return { outcome: 'ok', reason: `executed SQL applies ${column} = ${equals}` };
+  if (opposite && !required) return { outcome: 'mismatch', reason: `executed SQL applies ${column} = ${!equals}, the opposite of the request` };
+  return { outcome: 'unverifiable', reason: required ? `executed SQL applies both ${column} = true and = false` : `no recognised ${column} predicate in the executed SQL` };
 }
