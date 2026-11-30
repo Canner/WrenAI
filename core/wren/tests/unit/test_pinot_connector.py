@@ -179,6 +179,8 @@ def test_query_options_enable_null_handling() -> None:
             },
             True,
         ),
+        # Option names are case-insensitive in Pinot; one entry is sent.
+        ({"query_options": {"usemultistageengine": "false"}}, False),
         # Whitespace is normalized before sending; Pinot would read " true" as false.
         (
             {
@@ -192,8 +194,11 @@ def test_query_options_enable_null_handling() -> None:
 def test_engine_follows_effective_query_options(info: dict, multistage: bool) -> None:
     options = pinot_connector._query_options(_info(**info))
     assert pinot_connector._uses_multistage_engine(options) is multistage
-    # The broker receives the same decision, as a plain true/false.
+    # The broker receives the same decision, once, as a plain true/false.
     assert options["useMultistageEngine"] == str(multistage).lower()
+    assert [k for k in options if k.lower() == "usemultistageengine"] == [
+        "useMultistageEngine"
+    ]
 
 
 # --- result conversion -------------------------------------------------------

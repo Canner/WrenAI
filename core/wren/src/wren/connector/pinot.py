@@ -114,7 +114,14 @@ def _query_options(connection_info) -> dict[str, str]:
         "useMultistageEngine": str(connection_info.use_multistage_engine).lower(),
         "enableNullHandling": "true",
     }
-    options.update(connection_info.query_options or {})
+    # Pinot matches option names case-insensitively, so a user option replaces
+    # a default of the same name in any case, and is sent under that name.
+    canonical = {key.lower(): key for key in options}
+    for key, value in (connection_info.query_options or {}).items():
+        name = canonical.get(key.lower())
+        if name is None:
+            canonical[key.lower()] = name = key
+        options[name] = value
     # Send the engine choice as a plain true/false, so the broker and the limit
     # path read the same value (Pinot treats anything but "true", in any case,
     # as false, so " true" would select the single-stage engine).
