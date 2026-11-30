@@ -1896,6 +1896,14 @@ def test_projected_view_value_retains_aggregation_provenance(
             id="union-by-name-unrelated-output",
         ),
         pytest.param(
+            "SELECT c.id AS amount, c.id AS other FROM customers c UNION ALL BY NAME "
+            "SELECT c.id AS other, v.usd_value AS amount "
+            "FROM customers c CROSS JOIN usd_line_value v",
+            13968.0,
+            True,
+            id="union-by-name-right-view-value",
+        ),
+        pytest.param(
             "SELECT ((c.id)) AS amount FROM customers c",
             18,
             False,
