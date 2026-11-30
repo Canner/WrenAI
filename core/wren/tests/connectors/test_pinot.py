@@ -184,6 +184,17 @@ def _health(url: str) -> bool:
         return response.status == 200
 
 
+def _create_table(controller: str, name: str) -> None:
+    # The controller and broker report healthy before the server has
+    # registered, and until it has, creating a table fails with HTTP 400
+    # ("No instance found with tag: DefaultTenant_OFFLINE"); retry until the
+    # controller accepts it.
+    _wait_for(
+        lambda: _post_json(f"{controller}/tables", _table_config(name)) is not None,
+        f"server for table {name}",
+    )
+
+
 def _load_tpch(controller: str, broker: str) -> None:
     orders_csv, customer_csv = _make_fixture_csv()
     for schema, rows, count in (
@@ -192,13 +203,13 @@ def _load_tpch(controller: str, broker: str) -> None:
     ):
         name = schema["schemaName"]
         _post_json(f"{controller}/schemas", schema)
-        _post_json(f"{controller}/tables", _table_config(name))
+        _create_table(controller, name)
         _ingest(controller, name, rows)
         _wait_for(
             lambda name=name, count=count: _broker_count(broker, name) == count, name
         )
     _post_json(f"{controller}/schemas", _NULLABLE_SCHEMA)
-    _post_json(f"{controller}/tables", _table_config("nullable"))
+    _create_table(controller, "nullable")
     rows = "\n".join(json.dumps(row) for row in _NULLABLE_ROWS)
     _ingest(controller, "nullable", rows, input_format="json")
     _wait_for(lambda: _broker_count(broker, "nullable") == 3, "nullable")
