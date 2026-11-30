@@ -115,12 +115,17 @@ def _query_options(connection_info) -> dict[str, str]:
         "enableNullHandling": "true",
     }
     options.update(connection_info.query_options or {})
+    # Send the engine choice as a plain true/false, so the broker and the limit
+    # path read the same value (Pinot treats anything but "true", in any case,
+    # as false, so " true" would select the single-stage engine).
+    engine = options["useMultistageEngine"].strip().lower() == "true"
+    options["useMultistageEngine"] = str(engine).lower()
     return options
 
 
 def _uses_multistage_engine(options: dict[str, str]) -> bool:
     """The engine the broker will use, after any ``query_options`` override."""
-    return options.get("useMultistageEngine", "true").strip().lower() == "true"
+    return options["useMultistageEngine"] == "true"
 
 
 def _build_client_kwargs(connection_info) -> dict:

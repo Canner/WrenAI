@@ -154,6 +154,11 @@ class Pinot(Trino):
     1-based, even though Pinot's own functions of those names differ. The
     parser adds only Pinot names that have no conflicting standard meaning
     (DATEDIFF(unit, start, end), NOW, DISTINCTCOUNTHLL, PERCENTILETDIGEST ...).
+
+    Pinot's string functions count UTF-16 code units, not code points:
+    LENGTH, STRPOS and SUBSTRING differ from Trino on text with characters
+    outside the Basic Multilingual Plane, such as emoji. Pinot has no
+    code-point variants to translate to.
     """
 
     # Pinot's function names are case-insensitive, and its documentation uses
