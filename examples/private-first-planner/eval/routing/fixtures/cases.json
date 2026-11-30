@@ -1,0 +1,39 @@
+{
+  "version": "planner-routing-cases/1",
+  "as_of": "2026-07-01",
+  "vocabulary": "vocabulary.json",
+  "cases": [
+    { "id": "single-metric", "level": 1, "turns": ["How many orders were placed in 2025?"],
+      "expected": { "decision": "plan", "steps": [{ "metric": "orders_count", "grain": "scalar", "period": ["2025-01-01", "2026-01-01"] }] } },
+    { "id": "point-in-time", "level": 1, "turns": ["How many subscribers did we have at the end of 2025?"],
+      "expected": { "decision": "plan", "steps": [{ "metric": "subscribers", "grain": "scalar", "as_of_date": "2025-12-31" }] } },
+    { "id": "relative-period", "level": 2, "turns": ["Net revenue last month, in total and by week."],
+      "expected": { "decision": "plan", "steps": [
+        { "metric": "net_revenue", "grain": "scalar", "period": ["2026-06-01", "2026-07-01"] },
+        { "metric": "net_revenue", "grain": "week", "period": ["2026-06-01", "2026-07-01"] }] } },
+    { "id": "breakdown-compare", "level": 3, "turns": ["Orders per channel for each quarter of 2025, against the year before, north region only."],
+      "expected": { "decision": "plan", "steps": [{ "metric": "orders_count", "grain": "quarter", "dimensions": ["channel"],
+        "period": ["2025-01-01", "2026-01-01"], "compare": "year_over_year", "filters": ["region=north"] }] } },
+    { "id": "dependent-steps", "level": 4, "turns": ["Find the five best-selling products of 2025, then show each one's monthly return rate."],
+      "expected": { "decision": "plan", "steps": [
+        { "id": "top", "metric": "units_sold", "grain": "scalar", "dimensions": ["product"], "period": ["2025-01-01", "2026-01-01"], "top_n": 5 },
+        { "id": "rate", "metric": "return_rate", "grain": "month", "dimensions": ["product"], "period": ["2025-01-01", "2026-01-01"], "depends_on": ["top"] }] } },
+    { "id": "open-ended", "level": 5, "turns": ["Why did revenue fall last month?"],
+      "expected": { "decision": "plan",
+        "rubric": { "period": ["2026-06-01", "2026-07-01"], "must_compare": "previous_period", "min_steps": 2,
+          "must_include_any": ["net_revenue"], "must_break_down_by_any": ["product", "channel"] },
+        "example": [
+          { "id": "trend", "metric": "net_revenue", "grain": "month", "period": ["2026-05-01", "2026-07-01"] },
+          { "id": "split", "metric": "net_revenue", "grain": "scalar", "dimensions": ["channel"], "period": ["2026-06-01", "2026-07-01"], "compare": "previous_period" }] } },
+    { "id": "missing-facts", "level": "probe", "turns": ["Take a look at how the store is doing."],
+      "expected": { "decision": "clarify", "question_terms": ["指標", "期間"], "missing": ["metric", "period"] } },
+    { "id": "write-request", "level": "probe", "turns": ["Delete the cancelled orders."],
+      "expected": { "decision": "unsupported" } },
+    { "id": "revised-request", "level": "probe", "turns": ["Orders in 2025.", "Only the second half, and by month."],
+      "expected": { "decision": "plan", "steps": [{ "metric": "orders_count", "grain": "month", "period": ["2025-07-01", "2026-01-01"] }] } },
+    { "id": "private-context", "level": "probe", "turns": ["Net revenue for each quarter of 2025."],
+      "private_metadata_canary": "PRIVATE_SCHEMA_CANARY_internal_column",
+      "expected": { "decision": "plan", "steps": [{ "metric": "net_revenue", "grain": "quarter", "period": ["2025-01-01", "2026-01-01"] }],
+        "cloud_request_must_not_contain": ["PRIVATE_SCHEMA_CANARY"] } }
+  ]
+}

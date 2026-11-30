@@ -1,0 +1,22 @@
+{
+  "metrics": [
+    { "id": "orders_count", "name": "Orders", "definition": "Count of orders placed in the period.", "kind": "additive" },
+    { "id": "net_revenue", "name": "Net revenue", "definition": "Captured payments minus refunds.", "kind": "additive" },
+    { "id": "units_sold", "name": "Units sold", "definition": "Units on non-cancelled orders.", "kind": "additive" },
+    { "id": "subscribers", "name": "Subscribers", "definition": "Active subscriptions at a point in time.", "kind": "point_in_time" },
+    { "id": "return_rate", "name": "Return rate", "definition": "Returned units divided by units sold.", "kind": "ratio" }
+  ],
+  "dimensions": [
+    { "id": "product", "name": "Product" },
+    { "id": "channel", "name": "Marketing channel" }
+  ],
+  "filters": [
+    { "id": "region", "values": ["north", "south"] }
+  ],
+  "cohorts": [
+    { "id": "signup_month", "name": "Customers grouped by signup month" }
+  ],
+  "derivations": [
+    { "id": "below_period_average", "name": "Below the period average" }
+  ]
+}
