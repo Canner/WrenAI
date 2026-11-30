@@ -19,6 +19,7 @@ import base64
 import datetime as _dt
 import json
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -169,14 +170,15 @@ def _broker_count(broker: str, table: str) -> int | None:
 
 def _wait_for(predicate, what: str, timeout: float = 300.0) -> None:
     deadline = time.time() + timeout
+    last_error: Exception | None = None
     while time.time() < deadline:
         try:
             if predicate():
                 return
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as e:  # noqa: BLE001
+            last_error = e
         time.sleep(2)
-    raise RuntimeError(f"Pinot did not become ready: {what}")
+    raise RuntimeError(f"Pinot did not become ready: {what}") from last_error
 
 
 def _health(url: str) -> bool:
@@ -184,15 +186,24 @@ def _health(url: str) -> bool:
         return response.status == 200
 
 
-def _create_table(controller: str, name: str) -> None:
+def _create_table(controller: str, name: str, timeout: float = 300.0) -> None:
     # The controller and broker report healthy before the server has
     # registered, and until it has, creating a table fails with HTTP 400
-    # ("No instance found with tag: DefaultTenant_OFFLINE"); retry until the
-    # controller accepts it.
-    _wait_for(
-        lambda: _post_json(f"{controller}/tables", _table_config(name)) is not None,
-        f"server for table {name}",
-    )
+    # ("No instance found with tag: DefaultTenant_OFFLINE"). Retry only that
+    # error; any other is raised with the controller's message.
+    deadline = time.time() + timeout
+    while True:
+        try:
+            _post_json(f"{controller}/tables", _table_config(name))
+            return
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode(errors="replace")
+            waiting = e.code == 400 and "No instance found" in detail
+            if not waiting or time.time() >= deadline:
+                raise RuntimeError(
+                    f"Could not create Pinot table {name}: HTTP {e.code} {detail}"
+                ) from e
+        time.sleep(2)
 
 
 def _load_tpch(controller: str, broker: str) -> None:
