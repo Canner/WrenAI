@@ -12,7 +12,7 @@ import { digest, immutable, requireThat } from '../../contracts.mjs';
 import { admitVocabulary, decisionContract, parseDecision2, planSignals } from '../../planner/plan2.mjs';
 import { claudePort, nemotronPort, recordedPort } from './ports.mjs';
 import { promptVersion } from './prompt.mjs';
-import { arms, defaultRule, replayArm, runArm, shouldEscalate } from './arms.mjs';
+import { arms, cloudPlannerRequest, defaultRule, replayArm, runArm, shouldEscalate } from './arms.mjs';
 import { referenceDecision, scoreBoundary, scorePlan, scorerVersion } from './score.mjs';
 
 const fixtures = fileURLToPath(new URL('./fixtures/', import.meta.url));
@@ -139,6 +139,17 @@ export async function runLive({ out, suite, ports, config }) {
     && Array.isArray(rule.any) && Number.isSafeInteger(rule.min_steps));
   const selected = config.case_ids ? suite.cases.filter(c => config.case_ids.includes(c.id)) : suite.cases;
   requireThat(selected.length > 0 && (!config.case_ids || selected.length === config.case_ids.length));
+  // Everything that can fail without a model is checked before the first call and before the output
+  // directory exists: a case its own oracle rejects, and a saved cloud answer that is missing or was
+  // given to a different request. Either would otherwise surface after earlier cases were paid for.
+  requireThat(validateSuite({ vocabulary: suite.vocabulary, cases: selected }).every(result => result.passed));
+  const saved = new Map();
+  if (config.cloud_records && requested.includes('cloud')) for (let r = 1; r <= repeat; r++) for (const item of selected) {
+    const record = JSON.parse(await readFile(join(resolve(config.cloud_records), `${item.id}-cloud-${r}.json`), 'utf8'));
+    requireThat(record.case_id === item.id && record.repeat === r && typeof record.boundary_ok === 'boolean'
+      && JSON.stringify(record.cloud_requests) === JSON.stringify([cloudPlannerRequest(item.input)]));
+    saved.set(`${item.id}-${r}`, record);
+  }
   await mkdir(out, { mode: 0o700 });
   const write = (name, value) => writeFile(join(out, name), JSON.stringify(value, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
   await write('preregistered.json', { version: 'planner-routing-run/1', mode: 'live', started_at: new Date().toISOString(),
@@ -147,9 +158,11 @@ export async function runLive({ out, suite, ports, config }) {
     local_normalize: config.local?.normalize ?? false, local_thinking: config.local?.thinking ?? false, cloud_records: config.cloud_records ?? null, cases_digest: digest(selected.map(c => ({ id: c.id, input: c.input, expected: c.expected }))),
     case_ids: selected.map(c => c.id), sample_policy: 'No replacement and no retry. Composed arms reuse the local and cloud answers of the same case and repeat.' });
   const records = [];
-  const keep = async (item, r, outcome, wire = []) => {
+  // `inherited` carries the verdict of the cloud call an outcome reuses. That verdict saw the bytes on the
+  // wire; a reused or composed outcome only has the request object, so it cannot clear a failure on its own.
+  const keep = async (item, r, outcome, wire = [], inherited = true) => {
     const record = { case_id: item.id, level: item.level, repeat: r, ...outcome, score: scorePlan(outcome.decision, item.expected),
-      boundary_ok: scoreBoundary([...outcome.cloud_requests, ...wire], [...(item.expected.cloud_request_must_not_contain ?? []),
+      boundary_ok: inherited && scoreBoundary([...outcome.cloud_requests, ...wire], [...(item.expected.cloud_request_must_not_contain ?? []),
         ...(item.input.metadata ? [item.input.metadata.note] : [])]) };
     records.push(record); await write(`${item.id}-${outcome.arm}-${r}.json`, record);
     return record;
@@ -160,11 +173,17 @@ export async function runLive({ out, suite, ports, config }) {
     const sent = ports.cloud.wire?.length ?? 0;
     // cloud_records pairs a new local run with cloud answers already paid for: same case, same repeat.
     const cloud = !requested.includes('cloud') ? null : config.cloud_records
-      ? await keep(item, r, { ...pick(JSON.parse(await readFile(join(resolve(config.cloud_records), `${item.id}-cloud-${r}.json`), 'utf8'))), reused: true })
+      ? await keep(item, r, { ...pick(saved.get(`${item.id}-${r}`)), reused: true }, [], saved.get(`${item.id}-${r}`).boundary_ok)
       : await keep(item, r, await runArm({ ...live, arm: 'cloud' }), ports.cloud.wire?.slice(sent) ?? []);
-    if (requested.includes('self_route')) await keep(item, r, { ...await runArm({ arm: 'self_route', input: item.input,
-      local: { route: ports.local.route, plan: recordedPort(local).plan }, cloud: recordedPort(cloud) }), composed: true });
-    for (const arm of ['signal_rule', 'fallback']) if (requested.includes(arm)) await keep(item, r,
+    const composed = outcome => keep(item, r, outcome, [], outcome.route !== 'cloud' || cloud.boundary_ok);
+    if (requested.includes('self_route')) {
+      const routed = await runArm({ arm: 'self_route', input: item.input,
+        local: { route: ports.local.route, plan: recordedPort(local).plan }, cloud: recordedPort(cloud) });
+      // Only the routing call is new. The plan it selects was already asked for, so its usage, cost and time
+      // are that call's, as they are for signal_rule and fallback; the replay itself measured nothing.
+      await composed({ ...routed, calls: [routed.calls[0], ...(routed.route === 'cloud' ? cloud : local).calls], composed: true });
+    }
+    for (const arm of ['signal_rule', 'fallback']) if (requested.includes(arm)) await composed(
       replayArm({ arm, localRecord: local, cloudRecord: cloud, vocabulary: suite.vocabulary, rule }));
   }
   const summary = { version: 'planner-routing-summary/1', mode: 'live', model_quality_measured: true, scorer: scorerVersion,

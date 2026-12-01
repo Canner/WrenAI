@@ -247,3 +247,51 @@ test('a rate-limited local call waits and asks again; other failures are never r
   await runArm({ arm: 'local', input: item.input, local: broken, cloud: {} });
   assert.equal(k, 1);
 });
+
+test('a live run refuses a bad suite or a wrong saved answer before any model is asked', async () => {
+  const base = await mkdtemp(join(tmpdir(), 'routing-preflight-')), first = join(base, 'first');
+  const answer = item => referenceDecision(item.expected), find = text => suite.cases.find(c => c.input.conversation[0].content === text);
+  let localAsked = 0;
+  const ports = { local: { id: 'l', plan: async input => { localAsked++; return answer(find(input.conversation[0].content)); },
+    route: async () => ({ name: 'route_planning', args: { route: 'escalate', reason: 't' } }) },
+    cloud: { id: 'c', plan: async request => answer(find(request.conversation[0].content)) } };
+  const config = { case_ids: ['single-metric'] }, recorded = { local: ports.local, cloud: { id: 'recorded:c' } };
+  await runLive({ out: first, suite, ports, config });
+  const before = localAsked, absent = async name => assert.equal((await readdir(base)).includes(name), false);
+
+  // An oracle the scorer cannot read would otherwise fail after the planners had answered.
+  const single = byId('single-metric'), broken = { vocabulary: suite.vocabulary,
+    cases: [{ ...single, expected: { decision: 'plan', require: [{ metric: 'orders_count' }], forbid: [{ sql: 'x' }] } }] };
+  await assert.rejects(runLive({ out: join(base, 'bad-suite'), suite: broken, ports, config }), { message: 'invalid_contract' });
+  // A missing repeat is found before repeat 1 is asked for.
+  await assert.rejects(runLive({ out: join(base, 'missing'), suite, ports: recorded, config: { ...config, repeat: 2, cloud_records: first } }), { code: 'ENOENT' });
+  // The same case id with a different user turn is a different cloud request.
+  const reworded = { vocabulary: suite.vocabulary, cases: [{ ...single,
+    input: { ...single.input, conversation: [{ role: 'user', content: 'How many orders were placed in 2024?' }] } }] };
+  await assert.rejects(runLive({ out: join(base, 'reworded'), suite: reworded, ports: recorded, config: { ...config, cloud_records: first } }), { message: 'invalid_contract' });
+  assert.equal(localAsked, before);
+  for (const name of ['bad-suite', 'missing', 'reworded']) await absent(name);
+});
+
+test('a cloud boundary failure and the cloud call\'s cost follow the answer into every arm that uses it', async () => {
+  const base = await mkdtemp(join(tmpdir(), 'routing-carry-')), first = join(base, 'first'), item = byId('private-context');
+  const answer = () => ({ ...referenceDecision(item.expected), usage: { input_tokens: 100, output_tokens: 50 }, cost_usd: 0.02 });
+  const wire = [];
+  // The request object is clean; only the bytes observed on the wire carry the private value.
+  const ports = { local: { id: 'l', plan: async () => ({ name: 'plan', args: { steps: [] } }), // invalid, so every composed arm escalates
+    route: async () => ({ name: 'route_planning', args: { route: 'escalate', reason: 't' } }) },
+    cloud: { id: 'c', wire, plan: async () => { wire.push({ leaked: item.input.metadata.note }); return answer(); } } };
+  const config = { case_ids: [item.id] };
+  const live = await runLive({ out: first, suite, ports, config });
+  const routes = Object.fromEntries(live.records.map(r => [r.arm, r.route]));
+  assert.deepEqual(routes, { local: 'local', cloud: 'cloud', self_route: 'cloud', signal_rule: 'cloud', fallback: 'cloud' });
+  assert.deepEqual(Object.fromEntries(live.records.map(r => [r.arm, r.boundary_ok])),
+    { local: true, cloud: false, self_route: false, signal_rule: false, fallback: false });
+  const routed = live.records.find(r => r.arm === 'self_route');
+  assert.deepEqual(routed.calls.map(c => [c.port, c.cost_usd, c.input_tokens]), [['local', null, null], ['cloud', 0.02, 100]]);
+  assert.equal(live.summary.resources.self_route.cloud.cost_usd, live.summary.resources.signal_rule.cloud.cost_usd);
+  // Reusing the saved answer keeps the verdict that saw the wire.
+  const again = await runLive({ out: join(base, 'second'), suite, ports: { local: ports.local, cloud: { id: 'recorded:c' } }, config: { ...config, cloud_records: first } });
+  assert.deepEqual(Object.fromEntries(again.records.map(r => [r.arm, r.boundary_ok])),
+    { local: true, cloud: false, self_route: false, signal_rule: false, fallback: false });
+});
