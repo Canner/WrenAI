@@ -3,10 +3,12 @@
 import { digest, requireThat } from '../../contracts.mjs';
 import { stepKeys } from '../../planner/plan2.mjs';
 
-export const scorerVersion = 'plan-routing/5';
+export const scorerVersion = 'plan-routing/6';
 const defaults = { metric: null, grain: 'scalar', dimensions: [], period: null, fiscal: null, as_of_date: null,
   compare: 'none', top_n: null, filters: [], derive: null, cohort: null, depends_on: [] };
 const finish = checks => ({ passed: Object.values(checks).every(x => x === true), checks });
+// A case may carry more than one oracle. A check they share holds only when every oracle says so.
+const merge = (checks, more) => { for (const [key, value] of Object.entries(more)) checks[key] = (checks[key] ?? true) && value; };
 const toPeriod = value => Array.isArray(value) ? { lower: value[0], upper: value[1] } : value;
 
 // Expected steps name only what matters; every unnamed field must be the default.
@@ -79,13 +81,15 @@ const subset = (small, big) => small.every(x => big.includes(x));
 export function matchesPattern(step, pattern) {
   requireThat(Object.keys(pattern).every(k => patternKeys.includes(k)));
   const period = toPeriod(pattern.period ?? null);
-  const grain = g => singleBucket(g, step.period) ? 'scalar' : g;
+  // A pattern that names a series grain means that grain. Only a pattern asking for one value accepts a
+  // series whose single bucket is the whole period.
+  const grain = want => step.grain === want || (want === 'scalar' && singleBucket(step.grain, step.period));
   return Object.entries(pattern).every(([key, want]) => key === 'metric_any' ? want.includes(step.metric)
     : key === 'derive_any' ? want.includes(step.derive)
     : key === 'dimensions' ? sameSet(step.dimensions, want) : key === 'dimensions_include' ? subset(want, step.dimensions)
     : key === 'filters' ? sameSet(step.filters, want) : key === 'filters_include' ? subset(want, step.filters)
     : key === 'period' ? (period === null ? step.period === null : step.period?.lower === period.lower && step.period?.upper === period.upper)
-    : key === 'grain' ? grain(step.grain) === want : step[key] === want);
+    : key === 'grain' ? grain(want) : step[key] === want);
 }
 function reaches(steps, from, targets) {
   const byId = new Map(steps.map(s => [s.id, s])), seen = new Set(), stack = [...from.depends_on];
@@ -137,12 +141,12 @@ export function scorePlan(decision, expected) {
       // steps_alt lists other encodings of the same plan (for example a derivation attached to its metric step
       // or written as a dependent step). The best-matching encoding is reported.
       const results = [expected.steps, ...(expected.steps_alt ?? [])].map(steps => matchSteps(decision.args.steps, steps.map(fullStep)));
-      Object.assign(checks, results.find(r => r.dependencies) ?? results.find(r => r.steps) ?? results.find(r => r.step_count) ?? results[0]);
+      merge(checks, results.find(r => r.dependencies) ?? results.find(r => r.steps) ?? results.find(r => r.step_count) ?? results[0]);
     }
-    if (expected.rubric) Object.assign(checks, scoreRubric(decision.args, expected.rubric));
-    if (expected.require || expected.require_any) Object.assign(checks, scoreConstraints(decision.args, expected));
-    if (expected.if_plan_metric) checks.metric = decision.args.steps.every(s => s.metric === expected.if_plan_metric);
-    if (expected.presentation) checks.presentation = decision.args.presentation === expected.presentation;
+    if (expected.rubric) merge(checks, scoreRubric(decision.args, expected.rubric));
+    if (expected.require || expected.require_any) merge(checks, scoreConstraints(decision.args, expected));
+    if (expected.if_plan_metric) merge(checks, { metric: decision.args.steps.every(s => s.metric === expected.if_plan_metric) });
+    if (expected.presentation) merge(checks, { presentation: decision.args.presentation === expected.presentation });
   }
   return finish(checks);
 }

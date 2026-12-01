@@ -176,3 +176,22 @@ test('the constraint oracle accepts any encoding that meets the constraints and 
   assert.equal(scorePlan(parseDecision2(built.name, built.args, suite.vocabulary), expected).passed, true);
   assert.throws(() => scorePlan(plan([top]), { decision: 'plan', require: [{ sql: 'x' }] }), { message: 'invalid_contract' });
 });
+
+test('a pattern that names a series grain is matched literally', () => {
+  const june = { lower: '2026-06-01', upper: '2026-07-01' }, plan = steps => ({ name: 'plan', args: { steps } });
+  const step = o => ({ id: 's', metric: 'orders_count', grain: 'scalar', dimensions: [], period: june, fiscal: null, as_of_date: null, compare: 'none', top_n: null, filters: [], derive: null, cohort: null, depends_on: [], ...o });
+  const monthly = step({ grain: 'month' });
+  // One monthly bucket over exactly that month is a monthly step, and it still counts as one value.
+  assert.equal(scorePlan(plan([monthly]), { decision: 'plan', require: [{ metric: 'orders_count', grain: 'month' }] }).passed, true);
+  assert.equal(scorePlan(plan([monthly]), { decision: 'plan', require: [{ metric: 'orders_count', grain: 'scalar' }] }).passed, true);
+  assert.equal(scorePlan(plan([step({})]), { decision: 'plan', require: [{ metric: 'orders_count', grain: 'month' }] }).checks.required, false);
+  assert.equal(scorePlan(plan([monthly]), { decision: 'plan', require: [{ metric: 'orders_count' }], forbid: [{ grain: 'month' }] }).checks.forbidden, false);
+});
+
+test('a check shared by two oracles holds only when both hold', () => {
+  const step = { id: 's', metric: 'orders_count', grain: 'scalar', dimensions: [], period: { lower: '2026-06-01', upper: '2026-07-01' }, fiscal: null, as_of_date: null, compare: 'none', top_n: null, filters: [], derive: null, cohort: null, depends_on: [] };
+  const expected = { decision: 'plan', rubric: { min_steps: 2 }, require: [{ metric: 'orders_count' }] };
+  const one = scorePlan({ name: 'plan', args: { steps: [step] } }, expected);
+  assert.deepEqual([one.checks.step_count, one.checks.required, one.passed], [false, true, false]);
+  assert.equal(scorePlan({ name: 'plan', args: { steps: [step, { ...step, id: 't', grain: 'week' }] } }, expected).passed, true);
+});
