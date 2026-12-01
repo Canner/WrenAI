@@ -398,7 +398,7 @@ def serve_agent_presets(
 
     try:
         config = yaml.safe_load(
-            service_config.expanduser().resolve(strict=True).read_text()
+            service_config.expanduser().resolve(strict=True).read_text(encoding="utf-8")
         )
         if not isinstance(config, dict):
             raise ValueError("invalid_service_config")
