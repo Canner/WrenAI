@@ -1,0 +1,17 @@
+{
+ "bindings": [
+  {
+   "filter": "region",
+   "value": "north",
+   "constraint": "Only rows from the north region",
+   "overrides": {
+    "default": "exclude-north-region",
+    "mode": "invert"
+   },
+   "predicate": {
+    "column": "sales.in_north",
+    "equals": true
+   }
+  }
+ ]
+}
