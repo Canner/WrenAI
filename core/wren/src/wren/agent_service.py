@@ -1123,6 +1123,7 @@ class Service:
         repair_scope = RepairScope()
         ledger = {}
         usage = {}
+        last_sql_failure = None
         policy_denied = False
         ended = None
         ending = threading.Lock()
@@ -1232,6 +1233,7 @@ class Service:
                 return BudgetExhausted(kind, attempts)
 
             def reject(exc, sql=None):
+                nonlocal last_sql_failure
                 # Nothing ran; the codes name the worker's own
                 # mistake, never a model, column or rule text.
                 entry = {
@@ -1243,6 +1245,14 @@ class Service:
                 }
                 if exc.rules:
                     entry["rules"] = list(exc.rules)
+                last_sql_failure = {
+                    "kind": "rejected",
+                    **{
+                        k: entry[k]
+                        for k in ("code", "sub_code", "attempt", "rules")
+                        if k in entry
+                    },
+                }
                 self.record(entry)
                 over = budget.rejected_before_execution(
                     isinstance(exc, DeclaredDefaultUndetermined)
@@ -1266,6 +1276,7 @@ class Service:
                 return answer
 
             def run_private(sql, role, with_result):
+                nonlocal last_sql_failure
                 over = budget.start()
                 if over:
                     raise stop(*over)
@@ -1308,11 +1319,20 @@ class Service:
                 except Exception as exc:
                     if isinstance(exc, ValueError) and str(exc) == "context_changed":
                         raise
+                    code, hint = execution_diagnostic(exc)
+                    last_sql_failure = {
+                        "kind": "engine",
+                        "code": "query_unavailable",
+                        "sub_code": code,
+                        "error_class": type(exc).__name__,
+                        "attempt": budget.attempts,
+                    }
                     self.record(
                         {
                             "event": "private_sql_failed",
                             "request_id": request.request_id,
                             "error_class": type(exc).__name__,
+                            "sub_code": code,
                             "attempt": budget.attempts,
                         }
                     )
@@ -1320,13 +1340,13 @@ class Service:
                     if over:
                         raise stop(*over) from None
                     repair_scope.failed(sql)
-                    code, hint = execution_diagnostic(exc)
                     return {
                         "error": "query_unavailable",
                         "hint": hint,
                         **({"code": code} if code else {}),
                     }
                 repair_scope.succeeded()
+                last_sql_failure = None
                 lifetime.check()
                 internal["as_of"] = as_of
                 caller_scopes = {}
@@ -1495,6 +1515,7 @@ class Service:
                         "event": "task_failed",
                         "request_id": request.request_id,
                         "reason": "invalid_evidence",
+                        "last_sql_failure": last_sql_failure,
                         # Shape only: the worker's text never enters the audit.
                         "raw_type": type(raw).__name__,
                         "raw_keys": sorted(raw)[:8] if isinstance(raw, dict) else None,
@@ -1546,6 +1567,7 @@ class Service:
                             "request_id": request.request_id,
                             "reason": "invalid_evidence",
                             "detail": "projection",
+                            "last_sql_failure": last_sql_failure,
                             "turns": None,
                             "tool_calls": None,
                             "sql_attempts": budget.attempts,
@@ -1632,6 +1654,7 @@ class Service:
                             "request_id": request.request_id,
                             "reason": "denied" if policy_denied else str(exc)[:80],
                             "detail": getattr(exc, "detail", None),
+                            "last_sql_failure": last_sql_failure,
                             "turns": usage.get("turns"),
                             "tool_calls": usage.get("tool_calls"),
                             "sql_attempts": budget.attempts,
