@@ -189,6 +189,12 @@ pub fn create_wren_calculated_field_expr(
     // Remove all relationship fields from the expression. Only keep the target expression and its source table.
     let expr = column_rf.column.expression.clone().unwrap();
     let base_model = column_rf.dataset.name();
+    // An expression that reads no column (a literal) is planned against its own model.
+    let models = if models.is_empty() {
+        vec![base_model.to_string()]
+    } else {
+        models
+    };
     let session_state = session_state.read();
     let mut expr = session_state
         .sql_to_expr(&expr, &session_state.config_options().sql_parser.dialect)?;
