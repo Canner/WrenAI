@@ -223,7 +223,16 @@ impl ModelPlanNodeBuilder {
                     );
                 };
 
-                if self.is_to_many_calculation(expr.clone()) {
+                // A calculated column is planned as its own calculation, joined
+                // back on the primary key, when it aggregates over a TO_MANY
+                // relationship or when its relationship path cannot share the
+                // model's join graph: e.g. `shipping_addr.city` and
+                // `billing_addr.city` reach the same model through two different
+                // relationships (role-playing dimensions), and one graph holds
+                // only one join between a pair of models.
+                let needs_own_join_path = !model.primary_keys().is_empty()
+                    && has_conflicting_relationship(&self.directed_graph, column_graph);
+                if self.is_to_many_calculation(expr.clone()) || needs_own_join_path {
                     let calculation = self.create_partial_calculation(
                         model_ref.clone(),
                         Arc::clone(&column),
@@ -866,6 +875,29 @@ impl From<OrdExpr> for Expr {
     }
 }
 
+/// Whether merging `new_graph` into `graph` would put a second, different
+/// relationship between a pair of models that `graph` already joins.
+fn has_conflicting_relationship(
+    graph: &Graph<Dataset, DatasetLink>,
+    new_graph: &Graph<Dataset, DatasetLink>,
+) -> bool {
+    let find_node =
+        |dataset: &Dataset| graph.node_indices().find(|&idx| graph[idx] == *dataset);
+    new_graph.edge_indices().any(|edge| {
+        let Some((source, target)) = new_graph.edge_endpoints(edge) else {
+            return false;
+        };
+        let (Some(source), Some(target)) =
+            (find_node(&new_graph[source]), find_node(&new_graph[target]))
+        else {
+            return false;
+        };
+        graph
+            .find_edge(source, target)
+            .is_some_and(|existing| graph[existing] != new_graph[edge])
+    })
+}
+
 fn merge_graph(
     graph: &mut Graph<Dataset, DatasetLink>,
     new_graph: &Graph<Dataset, DatasetLink>,
@@ -959,6 +991,9 @@ mod merge_graph_tests {
                 condition: "orders.ship_to_id = addresses.address_id".to_string(),
             },
         );
+
+        assert!(has_conflicting_relationship(&graph, &incoming));
+        assert!(!has_conflicting_relationship(&graph, &graph.clone()));
 
         let error = merge_graph(&mut graph, &incoming)
             .expect_err("distinct relationships must not collapse into one join");
