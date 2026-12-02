@@ -630,13 +630,18 @@ FX_UNGUARDED = f"SELECT SUM(i.amount * r.rate_to_usd) FROM invoices i ASOF LEFT 
 
 
 @pytest.mark.parametrize("default_rate", [False, True])
+@pytest.mark.parametrize("qualified_columns", [False, True])
 def test_latest_prior_scalar_rate_lookup_still_passes_the_same_gate(
-    adhoc, default_rate
+    adhoc, default_rate, qualified_columns
 ):
     s = adhoc()
     lookup = "(SELECT r.rate_to_usd FROM fx_rates r WHERE r.currency=i.currency AND r.rate_date<=i.invoice_date ORDER BY r.rate_date DESC LIMIT 1)"
     value = f"COALESCE({lookup}, 1)" if default_rate else lookup
     sql = f"SELECT SUM(CASE WHEN i.currency='USD' THEN i.amount ELSE i.amount*{value} END) FROM invoices i"
+    if not qualified_columns:
+        sql = sql.replace("WHEN i.currency", "WHEN currency").replace(
+            "i.amount", "amount"
+        )
     # Reproduce the original resolver failure, then exercise the actual service repair path.
     with pytest.raises(QueryFormError, match="unresolved_column"):
         s.sql.prepare(sql)

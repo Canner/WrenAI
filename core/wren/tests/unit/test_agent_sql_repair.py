@@ -89,6 +89,47 @@ FROM events LEFT ASOF JOIN rates r ON e.currency=r.currency AND e.dt>=r.dt
 WHERE e.dt >= DATE '2025-01-01' AND e.dt < DATE '2025-02-01'"""
 
 
+@pytest.mark.parametrize(
+    "sql",
+    [
+        LOOKUP.replace("e.amount", "amount").replace(
+            "CASE WHEN e.currency", "CASE WHEN currency"
+        ),
+        LOOKUP + " WHERE currency='EUR' AND dt<DATE '2025-02-01'",
+        LOOKUP.replace("SELECT SUM", "SELECT currency, SUM", 1)
+        + " GROUP BY currency ORDER BY currency",
+        LOOKUP.replace("SELECT SUM", "SELECT currency AS bucket, SUM", 1)
+        + " GROUP BY bucket ORDER BY bucket",
+        LOOKUP.replace("SELECT SUM", "SELECT LOWER(currency) AS bucket, SUM", 1)
+        + " GROUP BY bucket ORDER BY bucket",
+        LOOKUP.replace("SELECT SUM", "SELECT LOWER(e.currency) AS currency, SUM", 1)
+        + " GROUP BY LOWER(e.currency) ORDER BY currency",
+        LOOKUP.replace("SELECT SUM", "SELECT LOWER(e.currency) AS currency, SUM", 1)
+        + " GROUP BY LOWER(e.currency) HAVING currency<>'gbp' ORDER BY currency",
+        LOOKUP.replace("END) FROM", "END) AS rate FROM") + " HAVING rate>0",
+        "WITH rows AS (SELECT * FROM events) "
+        + LOOKUP.replace("FROM events e", "FROM rows e").replace(
+            "CASE WHEN e.currency", "CASE WHEN currency"
+        ),
+        "SELECT e.amount AS currency, (SELECT r.rate FROM rates r WHERE r.currency=e.currency AND r.dt<=e.dt ORDER BY r.dt DESC LIMIT 1) AS value FROM events e ORDER BY currency",
+        "SELECT currency, (SELECT r.rate FROM rates r WHERE r.currency=e.currency AND r.dt<=e.dt ORDER BY r.dt DESC LIMIT 1) AS value FROM events e ORDER BY dt, currency",
+    ],
+)
+def test_lowering_preserves_existing_column_and_output_alias_bindings(sql):
+    fixed, codes = repair_syntax(sql, SCHEMA)
+    assert codes == ["latest_prior_lookup"]
+    with duckdb.connect() as db:
+        db.execute("CREATE TABLE events(amount DOUBLE,currency VARCHAR,dt DATE)")
+        db.execute("CREATE TABLE rates(currency VARCHAR,dt DATE,rate DOUBLE)")
+        db.execute(
+            "INSERT INTO events VALUES (10,'USD','2025-01-06'),(20,'EUR','2025-01-06')"
+        )
+        db.execute(
+            "INSERT INTO rates VALUES ('EUR','2025-01-03',2),('EUR','2025-02-03',9)"
+        )
+        assert db.execute(sql).fetchall() == db.execute(fixed).fetchall()
+
+
 def test_bounded_repairs_execute_without_dropping_base_currency():
     fixed, codes = repair_syntax(SQL, SCHEMA)
     assert codes == ["asof_keyword_order", "missing_table_alias"]

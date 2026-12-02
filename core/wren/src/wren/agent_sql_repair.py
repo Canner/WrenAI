@@ -30,6 +30,9 @@ def _latest_lookup_joins(tree, schema):
         original.meta["latest_lookup_index"] = index
     for owner in tree.find_all(exp.Select):
         owner.meta["latest_lookup_owner"] = id(owner)
+    columns = list(tree.find_all(exp.Column))
+    for index, column in enumerate(columns):
+        column.meta["latest_lookup_column"] = index
     try:
         qualified = qualify(
             tree.copy(),
@@ -41,6 +44,18 @@ def _latest_lookup_joins(tree, schema):
     except sqlglot.errors.SqlglotError:
         return tree, False
     scopes = {id(s.expression): s for s in traverse_scope(qualified)}
+    bindings = {}
+    retained_columns = set()
+    for column in qualified.find_all(exp.Column):
+        index = column.meta.get("latest_lookup_column")
+        if index is not None:
+            retained_columns.add(index)
+        if (
+            index is not None
+            and column.table
+            and column.name.lower() == columns[index].name.lower()
+        ):
+            bindings.setdefault(index, {})[column.table] = column.args["table"]
     used = {t.alias_or_name.lower() for t in qualified.find_all(exp.Table)}
     changed = False
     done = set()
@@ -144,6 +159,13 @@ def _latest_lookup_joins(tree, schema):
         )
         if rate != ordered.this or not external(txn):
             continue
+        # Freeze existing source-column bindings before adding a namespace that
+        # may expose the same names. Copy only table identifiers: retain output
+        # alias references and all unsupported constructs in the original AST.
+        for index, column in enumerate(columns):
+            tables = bindings.get(index, {})
+            if not column.table and len(tables) == 1:
+                column.set("table", next(iter(tables.values())).copy())
         fresh = "__wren_rate"
         while fresh.lower() in used:
             fresh += "_"
@@ -162,6 +184,22 @@ def _latest_lookup_joins(tree, schema):
         original.replace(replacement)
         done.add(index)
         changed = True
+    if changed:
+        # Qualification expands GROUP BY/HAVING references to output expressions.
+        # Pin those references too: the new rate source may expose an alias's name.
+        # Do this after lowering, so a copied output expression uses the repaired lookup.
+        for index, column in enumerate(columns):
+            if column.table or index in retained_columns:
+                continue
+            owner = column.find_ancestor(exp.Select)
+            if owner is not None:
+                for projection in owner.selects:
+                    if (
+                        isinstance(projection, exp.Alias)
+                        and projection.alias.lower() == column.name.lower()
+                    ):
+                        column.replace(projection.this.copy())
+                        break
     return tree, changed
 
 
