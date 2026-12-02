@@ -27,6 +27,7 @@ from sqlglot.optimizer.scope import traverse_scope
 from sqlglot.schema import MappingSchema
 
 # Ensure the Wren dialect is registered with sqlglot on import.
+import wren.mdl.pinot_dialect as _pinot_dialect  # noqa: F401
 import wren.mdl.wren_dialect as _wren_dialect  # noqa: F401
 from wren.mdl import clickhouse_compat
 from wren.model.data_source import DataSource

@@ -156,6 +156,28 @@ class StarRocksConnectionInfo(DorisConnectionInfo):
     """StarRocks speaks the MySQL wire protocol (FE query port, 9030 by default)."""
 
 
+class PinotConnectionInfo(BaseConnectionInfo):
+    """An Apache Pinot broker (port 8099 by default)."""
+
+    host: str = Field(examples=["localhost"])
+    port: StrPort = Field(default="8099", examples=["8099"])
+    user: str | None = Field(default=None)
+    password: SecretStr | None = Field(default=None)
+    secure: bool = Field(default=False, description="Connect to the broker over HTTPS")
+    database: str | None = Field(
+        default=None,
+        description="Pinot logical database (Pinot 1.1+); the default database when unset",
+    )
+    use_multistage_engine: bool = Field(
+        default=True,
+        description="Run queries on Pinot's multi-stage engine, which supports joins",
+    )
+    query_options: dict[str, str] | None = Field(
+        default=None,
+        description="Extra Pinot query options sent with every query, e.g. timeoutMs",
+    )
+
+
 class PostgresConnectionInfo(BaseConnectionInfo):
     host: str = Field(examples=["localhost"])
     port: StrPort = Field(examples=["5432"])
@@ -314,6 +336,7 @@ ConnectionInfo = (
     | DorisConnectionInfo
     | StarRocksConnectionInfo
     | OracleConnectionInfo
+    | PinotConnectionInfo
     | PostgresConnectionInfo
     | RedshiftConnectionInfo
     | RedshiftIAMConnectionInfo

@@ -33,6 +33,7 @@ If you have an AI coding agent installed, the `/wren` skill drives the whole thi
 | Databricks | `databricks` |
 | Redshift | `redshift` |
 | Oracle | `oracle` |
+| Apache Pinot | `pinot` |
 | Athena | `athena` |
 | Spark | `spark` |
 
