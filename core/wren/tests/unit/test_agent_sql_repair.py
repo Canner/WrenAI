@@ -12,6 +12,78 @@ SCHEMA = {
     "events": {"amount": "DOUBLE", "currency": "VARCHAR", "dt": "DATE"},
     "rates": {"currency": "VARCHAR", "dt": "DATE", "rate": "DOUBLE"},
 }
+LOOKUP = """SELECT SUM(e.amount * CASE WHEN e.currency='USD' THEN 1 ELSE
+(SELECT r.rate FROM rates r WHERE r.currency=e.currency AND r.dt<=e.dt
+ ORDER BY r.dt DESC LIMIT 1) END) FROM events e"""
+
+
+def test_latest_prior_scalar_lookup_is_lowered_without_changing_values():
+    fixed, codes = repair_syntax(LOOKUP, SCHEMA)
+    assert codes == ["latest_prior_lookup"]
+    with duckdb.connect() as db:
+        db.execute("CREATE TABLE events(amount DOUBLE,currency VARCHAR,dt DATE)")
+        db.execute("CREATE TABLE rates(currency VARCHAR,dt DATE,rate DOUBLE)")
+        db.execute(
+            "INSERT INTO events VALUES (10,'USD','2025-01-06'),(10,'EUR','2025-01-06'),(10,'GBP','2025-01-06'),(10,'EUR','2025-01-10')"
+        )
+        db.execute(
+            "INSERT INTO rates VALUES ('EUR','2025-01-03',2),('EUR','2025-01-08',3),('EUR','2025-02-03',9)"
+        )
+        assert (
+            db.execute(LOOKUP).fetchall() == db.execute(fixed).fetchall() == [(60.0,)]
+        )
+    assert repair_syntax(fixed, SCHEMA) == (fixed, [])
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        LOOKUP.replace("DESC", "ASC"),
+        LOOKUP.replace("LIMIT 1", "LIMIT 2"),
+        LOOKUP.replace("LIMIT 1", "LIMIT 1 OFFSET 1"),
+        LOOKUP.replace("LIMIT 1", "LIMIT 1 PERCENT"),
+        LOOKUP.replace("FROM rates r", "FROM rates r TABLESAMPLE SYSTEM (50)"),
+        LOOKUP.replace("r.dt<=e.dt", "r.dt>=e.dt"),
+        LOOKUP.replace(" AND ", " OR "),
+        LOOKUP.replace("r.rate FROM", "MAX(r.rate) FROM"),
+        LOOKUP.replace("r.dt DESC", "r.dt DESC, r.rate DESC"),
+        LOOKUP.replace("r.dt<=e.dt", "r.dt<=e.dt AND r.rate>0"),
+        LOOKUP.replace("r.currency=e.currency", "r.currency='EUR'"),
+        LOOKUP.replace("r.rate FROM", "r.secret FROM"),
+        "SELECT e.*, (SELECT r.rate FROM rates r WHERE r.currency=e.currency AND r.dt<=e.dt ORDER BY r.dt DESC LIMIT 1) FROM events e",
+    ],
+)
+def test_other_scalar_queries_are_not_rewritten(sql):
+    assert repair_syntax(sql, SCHEMA) == (sql, [])
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        LOOKUP.replace("r.dt<=e.dt", "CAST(e.dt AS DATE)>=r.dt"),
+        LOOKUP.replace("e.", "__wren_rate.").replace("events e", "events __wren_rate"),
+        LOOKUP.replace("r.rate FROM rates r", "rate FROM rates")
+        .replace("r.currency", "currency")
+        .replace("r.dt", "dt"),
+        "WITH rows AS (SELECT * FROM events) "
+        + LOOKUP.replace("FROM events e", "FROM rows e"),
+    ],
+)
+def test_lookup_lowering_keeps_bindings_under_casts_aliases_and_ctes(sql):
+    fixed, codes = repair_syntax(sql, SCHEMA)
+    assert codes == ["latest_prior_lookup"]
+    with duckdb.connect() as db:
+        db.execute("CREATE TABLE events(amount DOUBLE,currency VARCHAR,dt DATE)")
+        db.execute("CREATE TABLE rates(currency VARCHAR,dt DATE,rate DOUBLE)")
+        db.execute(
+            "INSERT INTO events VALUES (10,'USD','2025-01-06'),(10,'EUR','2025-01-06')"
+        )
+        db.execute(
+            "INSERT INTO rates VALUES ('EUR','2025-01-03',2),('EUR','2025-02-03',9)"
+        )
+        assert db.execute(sql).fetchall() == db.execute(fixed).fetchall() == [(30.0,)]
+
+
 SQL = """SELECT SUM(e.amount * CASE WHEN e.currency='USD' THEN 1 ELSE r.rate END)
 FROM events LEFT ASOF JOIN rates r ON e.currency=r.currency AND e.dt>=r.dt
 WHERE e.dt >= DATE '2025-01-01' AND e.dt < DATE '2025-02-01'"""
