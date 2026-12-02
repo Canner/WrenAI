@@ -842,7 +842,15 @@ def test_the_three_error_kinds_each_finish_inside_one_task(adhoc):
         "task_completed",
     ]
     failed = events(s, "private_sql_failed")[0]
-    assert set(failed) == {"t", "event", "request_id", "error_class", "attempt"}
+    assert set(failed) == {
+        "t",
+        "event",
+        "request_id",
+        "error_class",
+        "sub_code",
+        "attempt",
+    }
+    assert failed["sub_code"] is None
     assert failed["attempt"] == 2 and failed["error_class"] not in ("", None)
     assert "abc" not in json.dumps(failed)
 
