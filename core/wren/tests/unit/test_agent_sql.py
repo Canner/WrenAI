@@ -76,9 +76,9 @@ def adhoc(tmp_path):
     spec.loader.exec_module(module)
     services = []
 
-    def make(policy="", files=None, excluded_orders=False):
+    def make(policy="", files=None, excluded_orders=False, label_views=False):
         dest = tmp_path / f"fixture{len(services)}"
-        module.prepare_adhoc(dest)
+        (module.prepare_label_views if label_views else module.prepare_adhoc)(dest)
         root = dest / "project"
         if excluded_orders:
             import duckdb  # noqa: PLC0415
@@ -1687,6 +1687,67 @@ def test_a_views_own_columns_are_not_judged_like_text_the_worker_writes(adhoc):
         ).code
         == "text_cast"
     )
+
+
+def test_authored_channel_labels_are_normalized_and_test_accounts_excluded(adhoc):
+    s = adhoc(label_views=True)
+    context = s.project.reader.read(["customer_channels", "customers"])
+    view = context["items"][0]
+    assert view["kind"] == "view"
+    assert "canonical channel" in view["description"]
+    assert [c["name"] for c in view["columns"]] == ["id", "is_test", "channel"]
+    assert any(r["path"].endswith("canonical-labels.md") for r in context["rules"])
+    # The raw CASE remains a worker-written literal, rather than a trusted column.
+    with pytest.raises(QueryShapeError, match="literal_disclosure"):
+        s.sql.prepare(
+            "SELECT CASE WHEN marketing_channel='fb' THEN 'Facebook' ELSE 'Unknown' END, COUNT(*) FROM customers WHERE NOT is_test GROUP BY 1"
+        )
+    result = ask(
+        s,
+        "SELECT channel, COUNT(*) FROM customer_channels WHERE NOT is_test GROUP BY channel ORDER BY channel",
+    )
+    assert result["status"] == "completed"
+    assert result["result"]["rows"] == [
+        {"c1": "Email", "c2": 2},
+        {"c1": "Facebook", "c2": 3},
+        {"c1": "Google", "c2": 2},
+        {"c1": "Organic", "c2": 1},
+        {"c1": "Unknown", "c2": 1},
+    ]
+    with pytest.raises(DeclaredDefaultMissing) as missing:
+        s.sql.prepare(
+            "SELECT channel, COUNT(*) FROM customer_channels GROUP BY channel"
+        )
+    assert missing.value.rules == ("exclude-test-customers",)
+
+
+def test_authored_platform_labels_allow_a_native_year_breakdown(adhoc):
+    s = adhoc(label_views=True)
+    sql = "SELECT DATE_TRUNC('year', order_date), platform, COUNT(*) FROM order_reporting WHERE NOT is_test AND status IN ('paid','shipped') GROUP BY DATE_TRUNC('year', order_date), platform ORDER BY 1, 2"
+    result = ask(s, sql)
+    assert result["status"] == "completed"
+    assert result["result"]["rows"] == [
+        {"c1": "2025-01-01T00:00:00", "c2": "legacy", "c3": 1},
+        {"c1": "2026-01-01T00:00:00", "c2": "new", "c3": 11},
+    ]
+    with pytest.raises(DeclaredDefaultMissing) as missing:
+        s.sql.prepare(
+            "SELECT platform, COUNT(*) FROM order_reporting WHERE NOT is_test GROUP BY platform"
+        )
+    assert missing.value.rules == (f"{STATUS}:missing",)
+
+
+def test_an_authored_label_view_still_cannot_expose_a_denied_source_column(adhoc):
+    s = adhoc(
+        label_views=True,
+        files={
+            "views/customer_channels/sql.yml": "statement: SELECT id, is_test, email AS channel FROM customers\n"
+        },
+    )
+    with pytest.raises(QueryDenied, match="denied_column"):
+        s.sql.prepare(
+            "SELECT channel, COUNT(*) FROM customer_channels WHERE NOT is_test GROUP BY channel"
+        )
 
 
 TRUSTED_ORDERS = {

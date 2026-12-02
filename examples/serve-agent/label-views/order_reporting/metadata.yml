@@ -1,0 +1,18 @@
+name: order_reporting
+columns:
+- name: id
+  type: INTEGER
+- name: customer_id
+  type: INTEGER
+- name: is_test
+  type: BOOLEAN
+- name: status
+  type: VARCHAR
+- name: order_date
+  type: TIMESTAMP
+- name: platform
+  type: VARCHAR
+properties:
+  description: Orders with an authored platform label. This synthetic example's platform
+    boundary is 2026-01-01; use platform for the year/platform breakdown and retain
+    order defaults.
