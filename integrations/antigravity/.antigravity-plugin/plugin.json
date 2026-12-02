@@ -1,5 +1,5 @@
 {
-  "name": "wren-ai",
+  "name": "wren-oss",
   "displayName": "OSS Wren",
   "version": "0.1.0",
   "description": "Query a local Wren project from Antigravity over MCP: governed semantic SQL, business rules and knowledge, run by the open-source Wren engine on your machine.",
