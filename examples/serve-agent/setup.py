@@ -385,9 +385,63 @@ def prepare_adhoc(destination: Path):
     write_policy_presets(destination / "project")
 
 
+def prepare_label_views(destination: Path):
+    """An opt-in authored-label example; the default fixture stays unchanged."""
+    prepare_adhoc(destination)
+    project = destination / "project"
+    metadata = project / "models/customers/metadata.yml"
+    model = yaml.safe_load(metadata.read_text())
+    model["columns"].extend(
+        [
+            {"name": "marketing_channel", "type": "VARCHAR"},
+            {"name": "is_test", "type": "BOOLEAN"},
+        ]
+    )
+    (metadata.parent / "ref_sql.sql").write_text(
+        "SELECT id, region, email, marketing_channel, is_test "
+        "FROM synthetic.main.raw_customers"
+    )
+    metadata.write_text(yaml.safe_dump(model, sort_keys=False))
+    with duckdb.connect(str(destination / "data/synthetic.duckdb")) as db:
+        db.execute("ALTER TABLE raw_customers ADD COLUMN marketing_channel VARCHAR")
+        db.execute("ALTER TABLE raw_customers ADD COLUMN is_test BOOLEAN DEFAULT FALSE")
+        db.execute("UPDATE raw_customers SET marketing_channel = 'fb' WHERE id = 1")
+        db.execute(
+            "UPDATE raw_customers SET marketing_channel = 'Facebook Ads' WHERE id = 2"
+        )
+        db.executemany(
+            "INSERT INTO raw_customers VALUES (?, 'East', 'example@example.invalid', ?, ?)",
+            [
+                (4, "google", False),
+                (5, "adwords", False),
+                (6, "email", False),
+                (7, "newsletter", False),
+                (8, "organic", False),
+                (9, "fb", True),
+                (10, "facebook", False),
+            ],
+        )
+    assets = Path(__file__).with_name("label-views")
+    for name in ("customer_channels", "order_reporting"):
+        shutil.copytree(assets / name, project / "views" / name)
+    shutil.copyfile(
+        assets / "canonical-labels.md", project / "knowledge/rules/canonical-labels.md"
+    )
+    (project / "target/mdl.json").write_text(json.dumps(build_json(project)))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
-    parser.add_argument("--adhoc", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--adhoc", action="store_true")
+    mode.add_argument("--label-views", action="store_true")
     args = parser.parse_args()
-    (prepare_adhoc if args.adhoc else prepare)(args.destination.resolve())
+    setup = (
+        prepare_label_views
+        if args.label_views
+        else prepare_adhoc
+        if args.adhoc
+        else prepare
+    )
+    setup(args.destination.resolve())

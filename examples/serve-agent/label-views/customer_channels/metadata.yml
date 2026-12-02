@@ -1,0 +1,12 @@
+name: customer_channels
+columns:
+- name: id
+  type: INTEGER
+- name: is_test
+  type: BOOLEAN
+- name: channel
+  type: VARCHAR
+properties:
+  description: Customer accounts with the project's canonical channel labels. Use
+    channel for normalized acquisition-channel reports; retain the declared test-account
+    exclusion.

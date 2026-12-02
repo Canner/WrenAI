@@ -1,0 +1,4 @@
+statement: |
+  SELECT id, customer_id, is_test, status, order_date,
+    CASE WHEN order_date < TIMESTAMP '2026-01-01' THEN 'legacy' ELSE 'new' END AS platform
+  FROM orders
