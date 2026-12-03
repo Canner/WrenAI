@@ -3386,6 +3386,201 @@ mod test {
         Ok(())
     }
 
+    /// `orders` reaches `addresses` through two relationships, one per role
+    /// (role-playing dimension). `with_primary_key` decides whether `orders`
+    /// has a primary key to join a separately planned column back on.
+    fn role_playing_manifest(with_primary_key: bool) -> Manifest {
+        let mut orders = ModelBuilder::new("orders")
+            .table_reference("orders")
+            .column(ColumnBuilder::new("order_id", "int").build())
+            .column(ColumnBuilder::new("shipping_address_id", "int").build())
+            .column(ColumnBuilder::new("billing_address_id", "int").build())
+            .column(
+                ColumnBuilder::new_relationship(
+                    "shipping_addr",
+                    "addresses",
+                    "orders_to_shipping_address",
+                )
+                .build(),
+            )
+            .column(
+                ColumnBuilder::new_relationship(
+                    "billing_addr",
+                    "addresses",
+                    "orders_to_billing_address",
+                )
+                .build(),
+            )
+            .column(
+                ColumnBuilder::new_calculated("shipping_city", "string")
+                    .expression("shipping_addr.city")
+                    .build(),
+            )
+            .column(
+                ColumnBuilder::new_calculated("billing_city", "string")
+                    .expression("billing_addr.city")
+                    .build(),
+            );
+        if with_primary_key {
+            orders = orders.primary_key("order_id");
+        }
+        ManifestBuilder::new()
+            .catalog("wren")
+            .schema("test")
+            .model(orders.build())
+            .model(
+                ModelBuilder::new("addresses")
+                    .table_reference("addresses")
+                    .column(ColumnBuilder::new("address_id", "int").build())
+                    .column(ColumnBuilder::new("city", "string").build())
+                    .primary_key("address_id")
+                    .build(),
+            )
+            .relationship(
+                RelationshipBuilder::new("orders_to_shipping_address")
+                    .model("orders")
+                    .model("addresses")
+                    .join_type(JoinType::ManyToOne)
+                    .condition("orders.shipping_address_id = addresses.address_id")
+                    .build(),
+            )
+            .relationship(
+                RelationshipBuilder::new("orders_to_billing_address")
+                    .model("orders")
+                    .model("addresses")
+                    .join_type(JoinType::ManyToOne)
+                    .condition("orders.billing_address_id = addresses.address_id")
+                    .build(),
+            )
+            .build()
+    }
+
+    /// Plan `sql` against [`role_playing_manifest`] and run the planned SQL on
+    /// two orders shipped to one city and billed to another.
+    async fn plan_and_run_role_playing_sql(sql: &str) -> Result<(String, String)> {
+        let analyzed_mdl = Arc::new(AnalyzedWrenMDL::analyze(
+            role_playing_manifest(true),
+            Arc::new(HashMap::default()),
+            Mode::Unparse,
+        )?);
+        let planned = transform_sql_with_ctx(
+            &create_wren_ctx(None, None),
+            Arc::clone(&analyzed_mdl),
+            &[],
+            Arc::new(HashMap::new()),
+            sql,
+        )
+        .await?;
+
+        let ctx = create_wren_ctx(None, None);
+        ctx.register_batch(
+            "orders",
+            RecordBatch::try_from_iter(vec![
+                (
+                    "order_id",
+                    Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef,
+                ),
+                (
+                    "shipping_address_id",
+                    Arc::new(Int64Array::from(vec![10, 20])) as ArrayRef,
+                ),
+                (
+                    "billing_address_id",
+                    Arc::new(Int64Array::from(vec![20, 30])) as ArrayRef,
+                ),
+            ])?,
+        )?;
+        ctx.register_batch(
+            "addresses",
+            RecordBatch::try_from_iter(vec![
+                (
+                    "address_id",
+                    Arc::new(Int64Array::from(vec![10, 20, 30])) as ArrayRef,
+                ),
+                (
+                    "city",
+                    Arc::new(StringArray::from_iter_values(["Taipei", "Osaka", "Lyon"]))
+                        as ArrayRef,
+                ),
+            ])?,
+        )?;
+        let batches = ctx
+            .sql(&format!("{planned} ORDER BY 1"))
+            .await?
+            .collect()
+            .await?;
+        Ok((planned, batches_to_string(&batches)))
+    }
+
+    /// https://github.com/Canner/WrenAI/issues/2731: two calculated columns
+    /// that reach the same model through two different relationships are each
+    /// joined through their own relationship, not collapsed into one join.
+    #[tokio::test]
+    async fn test_role_playing_relationships_to_the_same_model() -> Result<()> {
+        let (planned, result) = plan_and_run_role_playing_sql(
+            "SELECT shipping_city, billing_city FROM orders",
+        )
+        .await?;
+        assert_snapshot!(planned, @r#"SELECT orders.shipping_city, orders.billing_city FROM (SELECT __relation__2.billing_city AS billing_city, __relation__2.city AS shipping_city FROM (SELECT __relation__1.address_id AS address_id, __relation__1.city AS city, billing_city.billing_city AS billing_city, billing_city.order_id AS __column__1, __relation__1.order_id AS __column__2, __relation__1.shipping_address_id AS shipping_address_id FROM (SELECT __relation__1.order_id AS order_id, __relation__1.city AS billing_city FROM (SELECT addresses.address_id AS address_id, addresses.city AS city, orders.billing_address_id AS billing_address_id, orders.order_id AS order_id FROM (SELECT addresses.address_id, addresses.city FROM (SELECT addresses.address_id, addresses.city FROM (SELECT __source.address_id AS address_id, __source.city AS city FROM addresses AS __source) AS addresses) AS addresses) AS addresses RIGHT OUTER JOIN (SELECT __source.billing_address_id AS billing_address_id, __source.order_id AS order_id FROM orders AS __source) AS orders ON addresses.address_id = orders.billing_address_id) AS __relation__1) AS billing_city RIGHT OUTER JOIN (SELECT addresses.address_id AS address_id, addresses.city AS city, orders.order_id AS order_id, orders.shipping_address_id AS shipping_address_id FROM (SELECT addresses.address_id, addresses.city FROM (SELECT addresses.address_id, addresses.city FROM (SELECT __source.address_id AS address_id, __source.city AS city FROM addresses AS __source) AS addresses) AS addresses) AS addresses RIGHT OUTER JOIN (SELECT __source.order_id AS order_id, __source.shipping_address_id AS shipping_address_id FROM orders AS __source) AS orders ON addresses.address_id = orders.shipping_address_id) AS __relation__1 ON billing_city.order_id = __relation__1.order_id) AS __relation__2) AS orders"#);
+        assert_snapshot!(result, @r#"
+        +---------------+--------------+
+        | shipping_city | billing_city |
+        +---------------+--------------+
+        | Osaka         | Lyon         |
+        | Taipei        | Osaka        |
+        +---------------+--------------+
+        "#);
+
+        // `SELECT *` needs every calculated column at once.
+        let (_, result) = plan_and_run_role_playing_sql(
+            "SELECT order_id, shipping_city, billing_city FROM (SELECT * FROM orders) o",
+        )
+        .await?;
+        assert_snapshot!(result, @r#"
+        +----------+---------------+--------------+
+        | order_id | shipping_city | billing_city |
+        +----------+---------------+--------------+
+        | 1        | Taipei        | Osaka        |
+        | 2        | Osaka         | Lyon         |
+        +----------+---------------+--------------+
+        "#);
+
+        // Each column alone keeps planning through the shared join graph.
+        let (planned, _) =
+            plan_and_run_role_playing_sql("SELECT billing_city FROM orders").await?;
+        assert!(
+            planned.contains("billing_address_id"),
+            "billing_city must join on billing_address_id: {planned}"
+        );
+        Ok(())
+    }
+
+    /// Without a primary key a separately planned column cannot be joined back,
+    /// so two relationships between the same models keep failing loudly
+    /// instead of silently reusing one join.
+    #[tokio::test]
+    async fn test_role_playing_relationships_without_primary_key_fail() -> Result<()> {
+        let analyzed_mdl = Arc::new(AnalyzedWrenMDL::analyze(
+            role_playing_manifest(false),
+            Arc::new(HashMap::default()),
+            Mode::Unparse,
+        )?);
+        let error = transform_sql_with_ctx(
+            &create_wren_ctx(None, None),
+            Arc::clone(&analyzed_mdl),
+            &[],
+            Arc::new(HashMap::new()),
+            "SELECT shipping_city, billing_city FROM orders",
+        )
+        .await
+        .expect_err("two relationships without a primary key must not plan");
+        assert!(
+            error.to_string().contains("require distinct join aliases"),
+            "{error}"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_rlac_on_to_many_calculated_field() -> Result<()> {
         let ctx = create_wren_ctx(None, None);
