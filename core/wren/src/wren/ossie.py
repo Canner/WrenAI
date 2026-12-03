@@ -800,7 +800,11 @@ def _convert_relationship(rel: dict) -> tuple[dict, list[ValidationError]]:
         return ({}, errors)
 
     cardinality = rel.get("cardinality")
-    join_type = _OSSIE_CARDINALITY_TO_JOIN_TYPE.get(cardinality)
+    join_type = (
+        _OSSIE_CARDINALITY_TO_JOIN_TYPE.get(cardinality)
+        if isinstance(cardinality, str)
+        else None
+    )
     if cardinality is None:
         join_type = "MANY_TO_ONE"
     elif join_type is None:
