@@ -45,11 +45,16 @@ _SNAPSHOT_GUIDANCE = """\
 """
 
 _SNAPSHOT_WIRING = """\
-  const response = await fetch("./data/orders.parquet");
-  if (!response.ok) {
-    throw new Error(`Could not load orders.parquet (HTTP ${response.status})`);
+  // Replace this example with one [physical table name, file URL] pair
+  // for every Parquet file required by the MDL.
+  const tables = [["orders", "./data/orders.parquet"]];
+  for (const [table, url] of tables) {
+    const response = await fetch(url);
+    if (!response.ok) {
+      throw new Error(`Could not load ${url} (HTTP ${response.status})`);
+    }
+    await engine.registerParquet(table, await response.arrayBuffer());
   }
-  await engine.registerParquet("orders", await response.arrayBuffer());
   await engine.loadMDL(mdl, { source: "" });"""
 
 

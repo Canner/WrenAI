@@ -158,7 +158,9 @@ def test_build_snapshot_mode_gives_data_bundling_guidance(tmp_path: Path) -> Non
     assert result.exit_code == 0, result.output
     assert "parquet" in result.output.lower()
     assert "static" in result.output.lower()
-    assert "await engine.registerParquet(" in result.output
+    assert "for every Parquet file required by the MDL" in result.output
+    assert "for (const [table, url] of tables)" in result.output
+    assert "await engine.registerParquet(table," in result.output
     assert 'await engine.loadMDL(mdl, { source: "" })' in result.output
     assert result.output.index("await engine.registerParquet(") < result.output.index(
         "await engine.loadMDL("
