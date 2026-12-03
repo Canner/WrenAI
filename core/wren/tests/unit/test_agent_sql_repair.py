@@ -15,6 +15,75 @@ SCHEMA = {
 LOOKUP = """SELECT SUM(e.amount * CASE WHEN e.currency='USD' THEN 1 ELSE
 (SELECT r.rate FROM rates r WHERE r.currency=e.currency AND r.dt<=e.dt
  ORDER BY r.dt DESC LIMIT 1) END) FROM events e"""
+SCALAR_LOOKUP = """(SELECT r.rate FROM rates r
+WHERE r.currency=e.currency AND r.dt<=e.dt ORDER BY r.dt DESC LIMIT 1)"""
+
+
+@pytest.fixture
+def lookup_db():
+    with duckdb.connect() as db:
+        db.execute("CREATE TABLE events(amount DOUBLE,currency VARCHAR,dt DATE)")
+        db.execute("CREATE TABLE rates(currency VARCHAR,dt DATE,rate DOUBLE)")
+        db.execute(
+            "INSERT INTO events VALUES (10,'EUR','2025-01-06'),(20,'EUR','2025-01-06')"
+        )
+        db.execute("INSERT INTO rates VALUES ('EUR','2025-01-03',2)")
+        yield db
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        f"SELECT e.amount * {SCALAR_LOOKUP}, k FROM events e CROSS JOIN (SELECT 1 AS k)",
+        "WITH unrelated AS (SELECT k FROM (SELECT 1 AS k)) "
+        f"SELECT e.amount * {SCALAR_LOOKUP} FROM events e",
+        f"SELECT e.amount * {SCALAR_LOOKUP}, (SELECT k FROM (SELECT 1 AS k)) FROM events e",
+        f"SELECT e.currency,e.dt,{SCALAR_LOOKUP} AS r FROM events e GROUP BY e.currency,e.dt",
+        f"SELECT e.currency,e.dt,SUM(e.amount),{SCALAR_LOOKUP} AS r FROM events e GROUP BY e.currency,e.dt",
+        f"SELECT e.currency,e.dt,{SCALAR_LOOKUP} AS r FROM events e GROUP BY ALL",
+        f"SELECT e.currency,e.dt,SUM({SCALAR_LOOKUP}) OVER () AS r FROM events e GROUP BY e.currency,e.dt",
+        f"SELECT GROUPING({SCALAR_LOOKUP}) FROM events e GROUP BY {SCALAR_LOOKUP}",
+        f"SELECT GROUPING_ID({SCALAR_LOOKUP}) FROM events e GROUP BY {SCALAR_LOOKUP}",
+        f"SELECT COLUMNS('.*'), {SCALAR_LOOKUP} AS v FROM events e",
+        f"SELECT COLUMNS(c -> c <> 'amount'), {SCALAR_LOOKUP} AS v FROM events e",
+        f"SELECT MAX(COLUMNS(c -> c <> 'amount')), SUM({SCALAR_LOOKUP}) AS v FROM events e",
+    ],
+    ids=[
+        "invented-owner-alias",
+        "invented-cte-alias",
+        "invented-nested-alias",
+        "grouped-lookup",
+        "grouped-lookup-beside-aggregate",
+        "group-by-all",
+        "window-aggregate-is-not-group-aggregate",
+        "grouping-indicator",
+        "grouping-id-indicator",
+        "columns-regex",
+        "columns-lambda",
+        "columns-inside-aggregate",
+    ],
+)
+def test_unsafe_lookup_owners_keep_original_sql_and_result(sql, lookup_db):
+    expected = lookup_db.execute(sql).fetchall()
+    labels = [c[0] for c in lookup_db.description]
+    fixed, codes = repair_syntax(sql, SCHEMA)
+    assert (fixed, codes) == (sql, [])
+    assert sorted(lookup_db.execute(fixed).fetchall()) == sorted(expected)
+    assert [c[0] for c in lookup_db.description] == labels
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        f"SELECT e.amount * {SCALAR_LOOKUP}, k FROM events e CROSS JOIN (SELECT 1 AS k) AS declared",
+        f"SELECT e.currency,SUM({SCALAR_LOOKUP}) AS r FROM events e GROUP BY e.currency",
+    ],
+)
+def test_declared_alias_and_grouped_aggregate_lookup_still_lower(sql, lookup_db):
+    expected = lookup_db.execute(sql).fetchall()
+    fixed, codes = repair_syntax(sql, SCHEMA)
+    assert codes == ["latest_prior_lookup"]
+    assert sorted(lookup_db.execute(fixed).fetchall()) == sorted(expected)
 
 
 def test_latest_prior_scalar_lookup_is_lowered_without_changing_values():

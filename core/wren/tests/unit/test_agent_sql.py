@@ -671,6 +671,16 @@ def test_lowered_lookup_does_not_make_a_denied_column_queryable(adhoc):
     assert not events(s, "private_sql")
 
 
+def test_grouped_scalar_lookup_stays_on_the_original_gate_rejection_path(adhoc):
+    s = adhoc()
+    sql = "SELECT i.currency,i.invoice_date,(SELECT r.rate_to_usd FROM fx_rates r WHERE r.currency=i.currency AND r.rate_date<=i.invoice_date ORDER BY r.rate_date DESC LIMIT 1) AS rate FROM invoices i GROUP BY i.currency,i.invoice_date"
+    answers, _ = run(s, sql)
+    assert answers[0]["code"] == "unresolved_column"
+    assert not events(s, "private_sql_syntax_repaired")
+    assert not events(s, "private_sql")
+    assert not events(s, "private_sql_failed")
+
+
 def test_lowering_does_not_erase_an_unsupported_natural_join(adhoc):
     s = adhoc()
     sql = "SELECT SUM(i.amount * (SELECT r.rate_to_usd FROM fx_rates r WHERE r.currency=i.currency AND r.rate_date<=i.invoice_date ORDER BY r.rate_date DESC LIMIT 1)) FROM invoices i NATURAL JOIN fx_rates spare"

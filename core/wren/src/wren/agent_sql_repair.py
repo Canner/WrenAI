@@ -16,12 +16,25 @@ from sqlglot.optimizer.scope import traverse_scope
 from sqlglot.tokens import TokenType
 
 
+def _has_original_binding(column, scopes, original_scopes):
+    """Do not pin a qualifier-generated source alias into the original SQL."""
+    scope = scopes.get(id(column.find_ancestor(exp.Select)))
+    while scope is not None and column.table not in scope.sources:
+        scope = scope.parent
+    if scope is None:
+        return False
+    original = original_scopes.get(scope.expression.meta.get("latest_lookup_owner"))
+    return original is not None and column.table in original.sources
+
+
 def _latest_lookup_joins(tree, schema):
     """Lower projection-only, two-predicate latest-prior lookups, never arbitrary correlations.
 
     Qualification resolves shadowing before we move a predicate out of its scope. The
     original scalar expression (including CASE/COALESCE) keeps its NULL handling. Extra
     filters, tie breakers, offsets and non-column projections are deliberately unsupported.
+    Grouped owners lower only aggregate arguments, and expanding projections or bindings
+    that would require qualifier-invented aliases retain the original SQL.
     """
     if tree.find(exp.Subquery) is None:
         return tree, False
@@ -33,6 +46,7 @@ def _latest_lookup_joins(tree, schema):
     columns = list(tree.find_all(exp.Column))
     for index, column in enumerate(columns):
         column.meta["latest_lookup_column"] = index
+    original_scopes = {id(s.expression): s for s in traverse_scope(tree)}
     try:
         qualified = qualify(
             tree.copy(),
@@ -55,6 +69,12 @@ def _latest_lookup_joins(tree, schema):
             and column.table
             and column.name.lower() == columns[index].name.lower()
         ):
+            if not columns[index].table and not _has_original_binding(
+                column, scopes, original_scopes
+            ):
+                # Pinning currently visits the whole statement. Validate every
+                # binding before mutating anything, including unrelated scopes.
+                return tree, False
             bindings.setdefault(index, {})[column.table] = column.args["table"]
     used = {t.alias_or_name.lower() for t in qualified.find_all(exp.Table)}
     changed = False
@@ -72,10 +92,25 @@ def _latest_lookup_joins(tree, schema):
             or outer is None
             or owner is None
             or outer.meta.get("latest_lookup_owner") != id(owner)
-            or any(p.find(exp.Star) is not None for p in owner.selects)
+            or any(p.find(exp.Star, exp.Columns) is not None for p in owner.selects)
         ):
             continue
         if not any(any(n is sub for n in p.walk()) for p in outer.selects):
+            continue
+        aggregates = [
+            a
+            for a in outer.find_all(exp.AggFunc)
+            if a.find_ancestor(exp.Select) is outer
+            and not isinstance(a, (exp.Grouping, exp.GroupingId))
+            and not isinstance(a.parent, exp.Window)
+        ]
+        if (outer.args.get("group") is not None or aggregates) and not any(
+            any(n is sub for n in a.walk()) for a in aggregates
+        ):
+            # A scalar dependent on grouped keys is valid before lowering, but
+            # the injected rate column is not itself grouped. A window aggregate
+            # and GROUPING indicators cannot supply that grouping either.
+            # Only grouping aggregate arguments lower.
             continue
         if any(
             v
