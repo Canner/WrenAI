@@ -3413,22 +3413,58 @@ mod test {
             Arc::new(HashMap::default()),
             Mode::Unparse,
         )?);
-        for sql in [
-            "SELECT c_custkey, channel FROM customer",
-            "SELECT channel FROM customer",
-            "SELECT channel, count(*) FROM customer GROUP BY channel",
-        ] {
-            let actual = transform_sql_with_ctx(
-                &create_wren_ctx(None, None),
-                Arc::clone(&analyzed_mdl),
-                &[],
-                Arc::new(HashMap::new()),
-                sql,
-            )
-            .await?;
-            println!("{sql}\n=> {actual}");
-            assert_sql_valid_executable(&actual).await?;
-        }
+        let query = |sql: &'static str| {
+            let analyzed_mdl = Arc::clone(&analyzed_mdl);
+            async move {
+                let actual = transform_sql_with_ctx(
+                    &create_wren_ctx(None, None),
+                    analyzed_mdl,
+                    &[],
+                    Arc::new(HashMap::new()),
+                    sql,
+                )
+                .await?;
+                assert_sql_valid_executable(&actual).await?;
+                let ctx = create_wren_ctx(None, None);
+                ctx.register_batch("customer", customer())?;
+                let batches = ctx.sql(&actual).await?.collect().await?;
+                Ok::<_, datafusion::error::DataFusionError>(batches_to_string(&batches))
+            }
+        };
+        assert_snapshot!(
+            query("SELECT c_custkey, channel FROM customer ORDER BY c_custkey").await?,
+            @r"
+            +-----------+---------+
+            | c_custkey | channel |
+            +-----------+---------+
+            | 1         | online  |
+            | 2         | online  |
+            | 3         | online  |
+            +-----------+---------+
+        "
+        );
+        assert_snapshot!(
+            query("SELECT channel FROM customer").await?,
+            @r"
+            +---------+
+            | channel |
+            +---------+
+            | online  |
+            | online  |
+            | online  |
+            +---------+
+        "
+        );
+        assert_snapshot!(
+            query("SELECT channel, count(*) FROM customer GROUP BY channel").await?,
+            @r"
+            +---------+----------+
+            | channel | count(*) |
+            +---------+----------+
+            | online  | 3        |
+            +---------+----------+
+        "
+        );
         Ok(())
     }
 
