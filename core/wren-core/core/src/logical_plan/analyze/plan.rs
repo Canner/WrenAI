@@ -362,35 +362,40 @@ impl ModelPlanNodeBuilder {
             .map(|c| c.iter().cloned().map(|c| c.expr).collect())
             .unwrap_or_default();
         let mut calculate_iter = self.required_calculation.iter();
-        let source_chain =
-            if !source_required_fields.is_empty() || required_fields.is_empty() {
-                if required_fields.is_empty() {
-                    source_required_fields.insert(
-                        0,
-                        // TODO: remove deprecated wildcard
-                        #[allow(deprecated)]
-                        Expr::Wildcard {
-                            qualifier: None,
-                            options: Box::new(WildcardOptions::default()),
-                        },
-                    );
-                }
-                RelationChain::source(
-                    source,
-                    source_required_fields,
-                    Arc::clone(&self.analyzed_wren_mdl),
-                    Arc::clone(&self.session_state),
-                    Arc::clone(&self.properties),
-                    Arc::clone(&self.access_control),
-                )?
-            } else {
-                let Some(first_calculation) = calculate_iter.next() else {
-                    return plan_err!("Calculation not found and no any required field");
-                };
-                Start(LogicalPlan::Extension(Extension {
-                    node: first_calculation.as_ref(),
-                }))
+        // A model whose required columns read none of its source fields (only
+        // literal calculated columns) and need no calculation still scans its
+        // source, so every row is kept.
+        let source_chain = if !source_required_fields.is_empty()
+            || required_fields.is_empty()
+            || self.required_calculation.is_empty()
+        {
+            if required_fields.is_empty() || source_required_fields.is_empty() {
+                source_required_fields.insert(
+                    0,
+                    // TODO: remove deprecated wildcard
+                    #[allow(deprecated)]
+                    Expr::Wildcard {
+                        qualifier: None,
+                        options: Box::new(WildcardOptions::default()),
+                    },
+                );
+            }
+            RelationChain::source(
+                source,
+                source_required_fields,
+                Arc::clone(&self.analyzed_wren_mdl),
+                Arc::clone(&self.session_state),
+                Arc::clone(&self.properties),
+                Arc::clone(&self.access_control),
+            )?
+        } else {
+            let Some(first_calculation) = calculate_iter.next() else {
+                return plan_err!("Calculation not found and no any required field");
             };
+            Start(LogicalPlan::Extension(Extension {
+                node: first_calculation.as_ref(),
+            }))
+        };
 
         let mut relation_chain = RelationChain::with_chain_with_access_control(
             source_chain,

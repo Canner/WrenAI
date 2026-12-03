@@ -3386,6 +3386,88 @@ mod test {
         Ok(())
     }
 
+    /// A calculated column whose expression reads no column (a literal) is
+    /// planned like any other calculated column instead of failing with
+    /// "Required fields not found".
+    #[tokio::test]
+    async fn test_calculated_column_with_constant_expression() -> Result<()> {
+        let manifest = ManifestBuilder::new()
+            .catalog("wren")
+            .schema("test")
+            .model(
+                ModelBuilder::new("customer")
+                    .table_reference("customer")
+                    .column(ColumnBuilder::new("c_custkey", "int").build())
+                    .column(ColumnBuilder::new("c_name", "string").build())
+                    .column(
+                        ColumnBuilder::new_calculated("channel", "string")
+                            .expression("'online'")
+                            .build(),
+                    )
+                    .primary_key("c_custkey")
+                    .build(),
+            )
+            .build();
+        let analyzed_mdl = Arc::new(AnalyzedWrenMDL::analyze(
+            manifest,
+            Arc::new(HashMap::default()),
+            Mode::Unparse,
+        )?);
+        let query = |sql: &'static str| {
+            let analyzed_mdl = Arc::clone(&analyzed_mdl);
+            async move {
+                let actual = transform_sql_with_ctx(
+                    &create_wren_ctx(None, None),
+                    analyzed_mdl,
+                    &[],
+                    Arc::new(HashMap::new()),
+                    sql,
+                )
+                .await?;
+                assert_sql_valid_executable(&actual).await?;
+                let ctx = create_wren_ctx(None, None);
+                ctx.register_batch("customer", customer())?;
+                let batches = ctx.sql(&actual).await?.collect().await?;
+                Ok::<_, datafusion::error::DataFusionError>(batches_to_string(&batches))
+            }
+        };
+        assert_snapshot!(
+            query("SELECT c_custkey, channel FROM customer ORDER BY c_custkey").await?,
+            @r"
+            +-----------+---------+
+            | c_custkey | channel |
+            +-----------+---------+
+            | 1         | online  |
+            | 2         | online  |
+            | 3         | online  |
+            +-----------+---------+
+        "
+        );
+        assert_snapshot!(
+            query("SELECT channel FROM customer").await?,
+            @r"
+            +---------+
+            | channel |
+            +---------+
+            | online  |
+            | online  |
+            | online  |
+            +---------+
+        "
+        );
+        assert_snapshot!(
+            query("SELECT channel, count(*) FROM customer GROUP BY channel").await?,
+            @r"
+            +---------+----------+
+            | channel | count(*) |
+            +---------+----------+
+            | online  | 3        |
+            +---------+----------+
+        "
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_rlac_on_to_many_calculated_field() -> Result<()> {
         let ctx = create_wren_ctx(None, None);
