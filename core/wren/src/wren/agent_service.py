@@ -1858,13 +1858,15 @@ def stage_bundle(bundle: Path, staged: Path, prepared: dict) -> dict[Path, bytes
     }
     profile_path = staged / "profile.yml"
     profile = (
-        yaml.safe_load(profile_path.read_text()) if profile_path.is_file() else None
+        yaml.safe_load(profile_path.read_text(encoding="utf-8"))
+        if profile_path.is_file()
+        else None
     )
     reference = ((profile or {}).get("context") or {}).get("project")
     if not isinstance(reference, str):
         return copied
     binding_path = contained(staged, reference)
-    binding = yaml.safe_load(binding_path.read_text()) or {}
+    binding = yaml.safe_load(binding_path.read_text(encoding="utf-8")) or {}
     if binding.get("kind") != "prepared":
         return copied
     document = (

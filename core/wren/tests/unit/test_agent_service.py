@@ -1185,6 +1185,76 @@ def test_the_agent_presets_command_needs_no_mcp_transport(tmp_path):
     assert json.loads(result.stdout) == {"default": "q1", "presets": ["q1"]}
 
 
+def test_the_agent_presets_command_reads_utf8_whatever_the_locale(tmp_path):
+    import os  # noqa: PLC0415
+    import subprocess  # noqa: PLC0415
+    import sys  # noqa: PLC0415
+
+    config = tmp_path / "service.yml"
+    config.write_text(
+        "# 분석\ndefault_preset: q1\npolicy_presets: {q1: {}}\n", encoding="utf-8"
+    )
+    code = (
+        "import sys\n"
+        "from typer.testing import CliRunner\n"
+        "from wren.serve_cli import serve_app\n"
+        "out = CliRunner().invoke(serve_app, ['agent-presets', '--service-config', sys.argv[1]])\n"
+        "print(out.output, end='')\n"
+        "sys.exit(out.exit_code)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(config)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={
+            **os.environ,
+            "LC_ALL": "C",
+            "PYTHONUTF8": "0",
+            "PYTHONCOERCECLOCALE": "0",
+        },
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(result.stdout) == {"default": "q1", "presets": ["q1"]}
+
+
+@pytest.mark.parametrize("commented", ["profile.yml", "binding.yml"])
+def test_stage_bundle_reads_utf8_whatever_the_locale(tmp_path, commented):
+    import os  # noqa: PLC0415
+    import subprocess  # noqa: PLC0415
+    import sys  # noqa: PLC0415
+
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    for name, text in {
+        "profile.yml": "context: {project: binding.yml}\n",
+        "binding.yml": "{kind: prepared, document: context.json}\n",
+    }.items():
+        comment = "# 분석\n" if name == commented else ""
+        (bundle / name).write_text(comment + text, encoding="utf-8")
+    code = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from wren.agent_service import stage_bundle\n"
+        "stage_bundle(Path(sys.argv[1]), Path(sys.argv[2]).resolve(), {'bound': True})\n"
+    )
+    staged = tmp_path / "staged"
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(bundle), str(staged)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={
+            **os.environ,
+            "LC_ALL": "C",
+            "PYTHONUTF8": "0",
+            "PYTHONCOERCECLOCALE": "0",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads((staged / "context.json").read_text()) == {"bound": True}
+
+
 def test_the_agent_presets_command_refuses_a_legacy_file_too(tmp_path):
     from typer.testing import CliRunner  # noqa: PLC0415
 
