@@ -502,20 +502,46 @@ def _convert_field(
     return column
 
 
-def _format_column_types_snippet(dataset_name: str, field_names: list[str]) -> str:
-    """Produce a copy-pasteable column_types snippet for one dataset."""
+def _format_column_types_snippet(
+    dataset_name: str, field_names: list[str], ds: dict | None = None
+) -> str:
+    """Produce a copy-pasteable column_types snippet for one dataset.
+
+    The snippet uses the extension key the dataset already carries, because
+    ``_extensions_of`` prefers ``nonportable_extensions`` over
+    ``custom_extensions``; a block under the other key would be ignored.
+    """
     pairs = ",\n              ".join(f'"{fn}": "VARCHAR"' for fn in field_names)
-    return (
-        f"  Add to dataset '{dataset_name}' in the Ossie file:\n\n"
-        "    custom_extensions:\n"
-        "      - vendor_name: WREN\n"
-        "        data: |\n"
-        "          {\n"
-        '            "column_types": {\n'
-        f"              {pairs}\n"
-        "            }\n"
-        "          }"
-    )
+    key = "custom_extensions"
+    merge = ""
+    if isinstance(ds, dict) and ds.get("nonportable_extensions") is not None:
+        key = "nonportable_extensions"
+    if isinstance(ds, dict) and ds.get(key) is not None:
+        merge = (
+            f"\n  (If a WREN entry already exists under '{key}', merge "
+            "column_types into it.)"
+        )
+    if key == "nonportable_extensions":
+        # 0.3.0.dev0: ``data`` is an object, not a JSON string.
+        # YAML mapping form: one ``name: type`` line per field.
+        data = (
+            "        data:\n"
+            "          column_types:\n"
+            + "\n".join(f"            {fn}: VARCHAR" for fn in field_names)
+        )
+        body = f"    {key}:\n      - vendor_name: WREN\n{data}"
+    else:
+        body = (
+            f"    {key}:\n"
+            "      - vendor_name: WREN\n"
+            "        data: |\n"
+            "          {\n"
+            '            "column_types": {\n'
+            f"              {pairs}\n"
+            "            }\n"
+            "          }"
+        )
+    return f"  Add to dataset '{dataset_name}' in the Ossie file:\n\n{body}{merge}"
 
 
 def _format_fields_snippet(
@@ -678,7 +704,7 @@ def _convert_dataset(
                 "warning",
                 f"dataset '{name}'",
                 f"{len(untyped)} field(s) have no type — defaulted to VARCHAR.\n"
-                + _format_column_types_snippet(name, untyped),
+                + _format_column_types_snippet(name, untyped, ds),
             )
         )
 

@@ -937,6 +937,30 @@ def test_build_030_document_matches_the_020_equivalent(tmp_path: Path):
     assert full_name["type"] == "VARCHAR"
 
 
+def test_untyped_snippet_uses_the_datasets_030_extension_key(tmp_path: Path):
+    doc = {
+        "version": "0.3.0.dev0",
+        "name": "shop",
+        "datasets": [
+            {
+                "name": "customers",
+                "source": "shop.public.customers",
+                "nonportable_extensions": [
+                    {"vendor_name": "WREN", "data": {"dialect": "SNOWFLAKE"}}
+                ],
+                "fields": [{"name": "customer_id", "expression": {"sql": "customer_id"}}],
+            }
+        ],
+    }
+    p = tmp_path / "v030.json"
+    p.write_text(json.dumps(doc))
+    _, errors = build_manifest_from_ossie(p, data_source="postgres")
+    warn = next(e for e in errors if "have no type" in e.message)
+    assert "nonportable_extensions:" in warn.message
+    assert "custom_extensions:" not in warn.message
+    assert "merge" in warn.message
+
+
 # ── CLI integration ──────────────────────────────────────────────────────
 
 
