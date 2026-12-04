@@ -4085,24 +4085,12 @@ mod test {
             }
         };
 
-        // `1.0` is numerically equal to the threshold `1`.
-        for operator in [
-            ColumnLevelOperator::Equals,
-            ColumnLevelOperator::GreaterThanOrEquals,
-            ColumnLevelOperator::LessThanOrEquals,
-        ] {
-            assert_eq!(
-                transform(operator, "1.0").await?,
-                "SELECT customer.c_name FROM (SELECT customer.c_name FROM (SELECT __source.c_name AS c_name FROM customer AS __source) AS customer) AS customer"
-            );
-        }
-        for operator in [
-            ColumnLevelOperator::NotEquals,
-            ColumnLevelOperator::GreaterThan,
-            ColumnLevelOperator::LessThan,
-        ] {
-            assert!(transform(operator, "1.0").await.is_err());
-        }
+        // `1.0` is numerically equal to the threshold `1`. The full operator
+        // table is covered by the unit tests in `wren-core-base` `mdl::cls`.
+        assert_eq!(
+            transform(ColumnLevelOperator::Equals, "1.0").await?,
+            "SELECT customer.c_name FROM (SELECT customer.c_name FROM (SELECT __source.c_name AS c_name FROM customer AS __source) AS customer) AS customer"
+        );
 
         // A non-numeric value does not satisfy a numeric comparison.
         match transform(ColumnLevelOperator::GreaterThan, "admin").await {

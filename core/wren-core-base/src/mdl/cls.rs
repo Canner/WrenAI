@@ -67,6 +67,8 @@ impl NormalizedExpr {
             NormalizedExprType::String => self.value == other.value,
             NormalizedExprType::Numeric => match self.numeric_cmp(other) {
                 Some(ordering) => ordering == Ordering::Equal,
+                // Deliberate: if either side is not a plain decimal, fall back to
+                // exact string equality, as EQUALS/NOT_EQUALS did before.
                 None => self.value == other.value,
             },
         }
@@ -96,12 +98,12 @@ impl NormalizedExpr {
         }
     }
 
-    /// Compare two numeric values by their parsed value, so `1.0` equals `1`.
-    /// Returns `None` if either side is not a number.
+    /// Compare two numeric values exactly by their decimal value, so `1.0`
+    /// equals `1`. Returns `None` if either side is not a plain decimal.
     fn numeric_cmp(&self, other: &Self) -> Option<Ordering> {
-        let lhs = self.value.parse::<f64>().ok()?;
-        let rhs = other.value.parse::<f64>().ok()?;
-        lhs.partial_cmp(&rhs)
+        let lhs = Decimal::parse(&self.value)?;
+        let rhs = Decimal::parse(&other.value)?;
+        Some(lhs.cmp(&rhs))
     }
 
     fn gte(&self, other: &Self) -> bool {
@@ -110,6 +112,68 @@ impl NormalizedExpr {
 
     fn lte(&self, other: &Self) -> bool {
         self.lt(other) || self.eq(other)
+    }
+}
+
+/// A decimal number in the form `[+-]?digits[.digits]`, compared exactly
+/// without going through `f64`. `inf`, `NaN` and exponent forms are rejected.
+#[derive(Debug, PartialEq, Eq)]
+struct Decimal<'a> {
+    negative: bool,
+    /// Integer digits without leading zeros.
+    integer: &'a str,
+    /// Fraction digits without trailing zeros.
+    fraction: &'a str,
+}
+
+impl<'a> Decimal<'a> {
+    fn parse(value: &'a str) -> Option<Self> {
+        let (negative, digits) = match value.as_bytes().first()? {
+            b'-' => (true, &value[1..]),
+            b'+' => (false, &value[1..]),
+            _ => (false, value),
+        };
+        let (integer, fraction) = match digits.split_once('.') {
+            Some((integer, fraction)) => (integer, Some(fraction)),
+            None => (digits, None),
+        };
+        let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        if !is_digits(integer) || fraction.is_some_and(|f| !is_digits(f)) {
+            return None;
+        }
+        let integer = integer.trim_start_matches('0');
+        let fraction = fraction.unwrap_or_default().trim_end_matches('0');
+        Some(Decimal {
+            // `-0` and `-0.0` are zero, not negative.
+            negative: negative && !(integer.is_empty() && fraction.is_empty()),
+            integer,
+            fraction,
+        })
+    }
+
+    fn cmp_magnitude(&self, other: &Self) -> Ordering {
+        self.integer
+            .len()
+            .cmp(&other.integer.len())
+            .then_with(|| self.integer.cmp(other.integer))
+            .then_with(|| self.fraction.cmp(other.fraction))
+    }
+}
+
+impl Ord for Decimal<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self.negative, other.negative) {
+            (false, true) => Ordering::Greater,
+            (true, false) => Ordering::Less,
+            (false, false) => self.cmp_magnitude(other),
+            (true, true) => other.cmp_magnitude(self),
+        }
+    }
+}
+
+impl PartialOrd for Decimal<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -158,6 +222,55 @@ mod test {
         assert!(clac(ColumnLevelOperator::LessThan, "1").eval("-1"));
         assert!(clac(ColumnLevelOperator::GreaterThanOrEquals, "1").eval("1"));
         assert!(clac(ColumnLevelOperator::LessThanOrEquals, "1").eval("1"));
+    }
+
+    #[test]
+    fn test_clac_eval_numeric_by_value() {
+        // `1.0` is numerically equal to the threshold `1`.
+        assert!(clac(ColumnLevelOperator::Equals, "1").eval("1.0"));
+        assert!(!clac(ColumnLevelOperator::NotEquals, "1").eval("1.0"));
+        assert!(!clac(ColumnLevelOperator::GreaterThan, "1").eval("1.0"));
+        assert!(!clac(ColumnLevelOperator::LessThan, "1").eval("1.0"));
+        assert!(clac(ColumnLevelOperator::GreaterThanOrEquals, "1").eval("1.0"));
+        assert!(clac(ColumnLevelOperator::LessThanOrEquals, "1").eval("1.0"));
+
+        assert!(clac(ColumnLevelOperator::Equals, "-0").eval("0.00"));
+        assert!(clac(ColumnLevelOperator::Equals, "+10.50").eval("010.5"));
+        assert!(clac(ColumnLevelOperator::GreaterThan, "9.9").eval("10"));
+        assert!(clac(ColumnLevelOperator::GreaterThan, "0.5").eval("0.51"));
+        assert!(clac(ColumnLevelOperator::LessThan, "-1").eval("-1.5"));
+        assert!(clac(ColumnLevelOperator::LessThan, "0").eval("-0.1"));
+    }
+
+    #[test]
+    fn test_clac_eval_numeric_exact() {
+        // Distinct values beyond f64 precision must not compare equal.
+        let (threshold, input) = ("9007199254740992", "9007199254740993");
+        assert!(!clac(ColumnLevelOperator::Equals, threshold).eval(input));
+        assert!(clac(ColumnLevelOperator::NotEquals, threshold).eval(input));
+        assert!(clac(ColumnLevelOperator::GreaterThan, threshold).eval(input));
+        assert!(!clac(ColumnLevelOperator::LessThan, threshold).eval(input));
+
+        assert!(!clac(ColumnLevelOperator::Equals, "0.1").eval("0.10000000000000000001"));
+        assert!(clac(ColumnLevelOperator::GreaterThan, "0.1").eval("0.10000000000000000001"));
+    }
+
+    #[test]
+    fn test_clac_eval_numeric_not_a_number() {
+        // A non-numeric value never satisfies an ordering comparison.
+        for input in ["admin", "inf", "Infinity", "NaN", "1e400", "1.", ".5", "1 "] {
+            for (operator, expected) in [
+                (ColumnLevelOperator::GreaterThan, false),
+                (ColumnLevelOperator::GreaterThanOrEquals, false),
+                (ColumnLevelOperator::Equals, false),
+                (ColumnLevelOperator::NotEquals, true),
+            ] {
+                let actual = clac(operator, "100").eval(input);
+                assert_eq!(actual, expected, "{operator:?} 100 with {input}");
+            }
+        }
+        assert!(!clac(ColumnLevelOperator::LessThan, "100").eval("-inf"));
+        assert!(!clac(ColumnLevelOperator::LessThanOrEquals, "100").eval("-Infinity"));
     }
 
     #[test]
