@@ -333,6 +333,7 @@ def _validate_connection(name: str) -> bool:
 
     from wren.connector.factory import get_connector  # noqa: PLC0415
     from wren.model.data_source import DataSource  # noqa: PLC0415
+    from wren.model.error import WrenError  # noqa: PLC0415
     from wren.profile import (  # noqa: PLC0415
         MissingSecretError,
         _load_raw,
@@ -371,7 +372,7 @@ def _validate_connection(name: str) -> bool:
     # a dict; we mirror that code path here.
     try:
         conn_info = ds.get_connection_info(conn_info_dict)
-    except (ValidationError, ValueError) as exc:
+    except (ValidationError, ValueError, WrenError) as exc:
         typer.echo(f"⚠ Cannot validate: invalid connection info: {exc}", err=True)
         typer.echo(_retry_hint(name), err=True)
         return False
