@@ -411,18 +411,13 @@ class TestClickHouseUrlKwargs:
         assert "secure" not in out
         assert out["port"] == 8123
 
-    def test_blank_secure_query_param_is_a_falsy_override(self) -> None:
-        """``?secure=`` must reach the override handling, not be dropped.
-
-        ``parse_qsl`` discards blank values by default, which silently turned
-        ``?secure=`` into "unspecified". Blank is falsy, like everywhere else
-        in ``_parse_secure_flag``.
-        """
+    def test_blank_secure_query_param_keeps_scheme_default(self) -> None:
+        """``?secure=`` is unset, so it must not turn TLS off on an https URL."""
         out = _build_clickhouse_client_kwargs(
             _FakeConnInfoFromUrl("clickhouse+https://user:pw@host/db?secure=")
         )
-        assert "secure" not in out
-        assert out["port"] == 8123
+        assert out["secure"] is True
+        assert out["port"] == 8443
 
     def test_blank_statement_timeout_query_param_is_ignored(self) -> None:
         """``?statement_timeout=`` is treated as absent, not ``int("")``."""
@@ -433,13 +428,7 @@ class TestClickHouseUrlKwargs:
         assert "statement_timeout" not in out
 
     def test_blank_unhandled_query_param_is_dropped(self) -> None:
-        """``?connect_timeout=`` must not reach the client kwargs as ``""``.
-
-        ``keep_blank_values`` exists so ``?secure=`` / ``?statement_timeout=``
-        can act as explicit "unset" overrides; every other blank param keeps
-        the old dropped behaviour instead of leaking ``key=""`` into
-        ``clickhouse_connect.get_client``.
-        """
+        """``?connect_timeout=`` must not reach the client kwargs as ``""``."""
         out = _build_clickhouse_client_kwargs(
             _FakeConnInfoFromUrl("clickhouse://user:pw@host/db?connect_timeout=")
         )

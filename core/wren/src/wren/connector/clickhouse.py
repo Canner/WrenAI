@@ -21,6 +21,7 @@ from loguru import logger
 from sqlglot.expressions import DataType
 
 from wren.connector.base import ConnectorABC, coerce_limit
+from wren.model.data_source import parse_clickhouse_secure
 from wren.model.error import (
     DIALECT_SQL,
     DatabaseTimeoutError,
@@ -233,19 +234,6 @@ def _build_clickhouse_column(values: list, arrow_type: pa.DataType) -> pa.Array:
 # Client kwargs assembly
 # --------------------------------------------------------------------------
 
-_FALSY_SECURE_VALUES = frozenset({"", "0", "false", "no", "off"})
-
-
-def _parse_secure_flag(value: Any) -> bool:
-    """Interpret a ``secure`` override from kwargs or a URL query string.
-
-    Query parameters always arrive as strings, so ``?secure=false`` must not
-    be treated as truthy the way ``bool("false")`` would.
-    """
-    if isinstance(value, str):
-        return value.strip().lower() not in _FALSY_SECURE_VALUES
-    return bool(value)
-
 
 def _parse_clickhouse_connection_url(url: str):
     """Parse a ClickHouse URL after escaping raw brackets in userinfo only.
@@ -293,17 +281,9 @@ def _build_clickhouse_client_kwargs(connection_info: Any) -> dict:
                 "ClickHouse connection URL must use clickhouse:// scheme",
             )
 
-        # ``keep_blank_values`` so a blank parameter (``?secure=``) still
-        # reaches the override handling below instead of being dropped —
-        # blank means "falsy", matching ``_parse_secure_flag``. Blank is only
-        # meaningful for the params handled below, though: any other blank
-        # param keeps the old dropped behaviour rather than leaking
-        # ``key=""`` into the client kwargs via ``out.update(kwargs)``.
-        kwargs: dict = {
-            key: value
-            for key, value in parse_qsl(parsed.query, keep_blank_values=True)
-            if value != "" or key in ("secure", "statement_timeout")
-        }
+        # ``parse_qsl`` drops blank parameters, so ``?secure=`` keeps the scheme's
+        # TLS default, as in ``DataSource._handle_clickhouse_url``.
+        kwargs: dict = dict(parse_qsl(parsed.query))
         info_kwargs = getattr(connection_info, "kwargs", None)
         if info_kwargs:
             kwargs.update(info_kwargs)
@@ -329,8 +309,11 @@ def _build_clickhouse_client_kwargs(connection_info: Any) -> dict:
         # over the scheme, matching the merge above) so the port-less default
         # tracks the real TLS setting instead of just the scheme.
         secure_override = kwargs.pop("secure", None)
-        if secure_override is not None:
-            secure = _parse_secure_flag(secure_override)
+        if secure_override and isinstance(secure_override, str):
+            secure = parse_clickhouse_secure(secure_override)
+        elif secure_override is not None:
+            # A blank string can only come from ``kwargs``, where it means off.
+            secure = bool(secure_override)
         # Pick the port-less default from the effective TLS setting: ClickHouse
         # listens for HTTPS on 8443 and plaintext HTTP on 8123. Defaulting a
         # secure connection to 8123 silently dialed the plaintext port with
