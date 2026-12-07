@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.18.1](https://github.com/Canner/WrenAI/compare/wren-v0.18.0...wren-v0.18.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* **agent:** flag aggregates multiplied by CTEs and derived tables ([#2864](https://github.com/Canner/WrenAI/issues/2864)) ([aa1d46b](https://github.com/Canner/WrenAI/commit/aa1d46b26d4dbbcba95a28255ac6ce8bb882a3e2))
+* attach DuckDB files named like a built-in catalog ([#2876](https://github.com/Canner/WrenAI/issues/2876)) ([ac5a77c](https://github.com/Canner/WrenAI/commit/ac5a77c06d54a212875b3c17249c6bb04d8e67b1))
+* **clickhouse:** preserve scalar subquery column scope in aggregate aliases ([#2893](https://github.com/Canner/WrenAI/issues/2893)) ([9907739](https://github.com/Canner/WrenAI/commit/990773944870949152d9c1ec2f6133c46c92a42b))
+* fingerprint SecretStr values in to_key_string ([#2895](https://github.com/Canner/WrenAI/issues/2895)) ([fa2422c](https://github.com/Canner/WrenAI/commit/fa2422caffe4eba2a21f360f4334dbfba2a3e0bd))
+* **wren:** accept ClickHouse ARRAY JOIN aliases in MDL column validation ([#2886](https://github.com/Canner/WrenAI/issues/2886)) ([8051ce4](https://github.com/Canner/WrenAI/commit/8051ce48b423df9e8598e43fa36ba7a218e79f5e))
+* **wren:** keep toNullable off LAG/LEAD values ClickHouse can't make nullable ([#2871](https://github.com/Canner/WrenAI/issues/2871)) ([7edd5fe](https://github.com/Canner/WrenAI/commit/7edd5fec14586175fae8c5e73f9c0a4a76aa5482))
+* **wren:** reject unresolved columns in MDL-only scopes ([#2851](https://github.com/Canner/WrenAI/issues/2851)) ([48de0b6](https://github.com/Canner/WrenAI/commit/48de0b6cbd02cbbe3753f29e37f4be24e8a9a7fd))
+* **wren:** sign MinIO requests for a configurable region ([#2877](https://github.com/Canner/WrenAI/issues/2877)) ([ba480fc](https://github.com/Canner/WrenAI/commit/ba480fc176a1e220924465afa0c580e7a87389b3))
+
+
+### Dependencies
+
+* patch high and moderate security advisories in lockfiles ([#2857](https://github.com/Canner/WrenAI/issues/2857)) ([c9dfe00](https://github.com/Canner/WrenAI/commit/c9dfe005541e1cef8245af75797b8135c85a07dd))
+
+
+### Documentation
+
+* fix broken links in the core docs index and wren READMEs ([#2866](https://github.com/Canner/WrenAI/issues/2866)) ([a1aca3d](https://github.com/Canner/WrenAI/commit/a1aca3d474a4fbdc9b7d2a1dca0a7988213c56ee))
+
 ## [0.18.0](https://github.com/Canner/WrenAI/compare/wren-v0.17.1...wren-v0.18.0) (2026-11-10)
 
 
