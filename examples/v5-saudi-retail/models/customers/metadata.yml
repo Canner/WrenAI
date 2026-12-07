@@ -1,0 +1,31 @@
+name: customers
+properties:
+  description: "Loyalty-programme members (أعضاء برنامج الولاء), one row per member. Contains no personal data: only tier, home store, join date and marketing consent."
+table_reference:
+  catalog: saudi_retail
+  schema: main
+  table: customers
+primary_key: customer_id
+columns:
+  - name: customer_id
+    type: INTEGER
+    not_null: true
+    is_primary_key: true
+    properties:
+      description: "Unique loyalty member identifier."
+  - name: loyalty_tier
+    type: VARCHAR
+    properties:
+      description: "Loyalty tier: none, silver (فضي), gold (ذهبي), platinum (بلاتيني)."
+  - name: home_store_id
+    type: INTEGER
+    properties:
+      description: "Store where the member registered."
+  - name: joined_on
+    type: DATE
+    properties:
+      description: "Date the member joined the loyalty programme."
+  - name: marketing_opt_in
+    type: BOOLEAN
+    properties:
+      description: "True if the member consented to marketing messages. Under Saudi PDPL, only target members where this is true."

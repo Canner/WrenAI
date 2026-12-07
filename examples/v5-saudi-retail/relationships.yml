@@ -1,0 +1,25 @@
+relationships:
+  - name: sales_lines_store
+    models:
+      - sales_lines
+      - stores
+    join_type: MANY_TO_ONE
+    condition: sales_lines.store_id = stores.store_id
+  - name: sales_lines_product
+    models:
+      - sales_lines
+      - products
+    join_type: MANY_TO_ONE
+    condition: sales_lines.product_id = products.product_id
+  - name: sales_lines_customer
+    models:
+      - sales_lines
+      - customers
+    join_type: MANY_TO_ONE
+    condition: sales_lines.customer_id = customers.customer_id
+  - name: customers_home_store
+    models:
+      - customers
+      - stores
+    join_type: MANY_TO_ONE
+    condition: customers.home_store_id = stores.store_id
