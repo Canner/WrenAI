@@ -1,0 +1,46 @@
+name: Example — Saudi retail (Arabic)
+permissions:
+  contents: read
+
+on:
+  push:
+    paths:
+      - '.github/workflows/example-saudi-retail-ci.yml'
+      - 'examples/v5-saudi-retail/**'
+  pull_request:
+    paths:
+      - '.github/workflows/example-saudi-retail-ci.yml'
+      - 'examples/v5-saudi-retail/**'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  arabic-examples:
+    name: build data, validate MDL, run Arabic NL→SQL pairs
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: examples/v5-saudi-retail
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install wrenai
+        run: pip install wrenai pyyaml
+      - name: Lint seed scripts
+        run: |
+          pip install ruff
+          ruff format --check --line-length 88 seed
+          ruff check --line-length 88 seed
+      - name: Build sample database
+        run: python seed/build_db.py
+      - name: Validate and build MDL
+        run: |
+          wren context validate
+          wren context build
+      - name: Run every Arabic NL→SQL pair through Wren
+        run: python seed/check_examples.py
