@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from enum import Enum
 from typing import Annotated, Literal, Union
@@ -24,9 +25,14 @@ class BaseConnectionInfo(BaseModel):
     def to_key_string(self) -> str:
         def _normalize(value):
             if isinstance(value, SecretStr):
-                return value.get_secret_value()
+                return (
+                    "sha256:"
+                    + hashlib.sha256(value.get_secret_value().encode()).hexdigest()
+                )
             if isinstance(value, dict):
                 return {k: _normalize(v) for k, v in sorted(value.items())}
+            if isinstance(value, (list, tuple)):
+                return [_normalize(v) for v in value]
             return value
 
         return json.dumps(
