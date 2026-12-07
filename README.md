@@ -298,3 +298,7 @@ Apache 2.0. See [LICENSE](./LICENSE).
 <p><a href="#top">⬆️ Back to top</a></p>
 
 </div>
+
+## Related MCP server
+
+- [Kraken Crypto Orderbook MCP](https://mcpstamp.com/free-servers/kraken-crypto-orderbook-mcp/) lets AI agents query live spot tickers, orderbook depth, and OHLC candles without an API key.
