@@ -222,6 +222,87 @@ def test_the_second_engine_failure_ends_the_task(scripted):
     assert not events(s, "private_sql")
 
 
+@pytest.mark.parametrize(
+    ("sql", "kind", "code", "attempt"),
+    [
+        (REJECTED, "rejected", "unsupported_query", 3),
+        ("SELECT COUNT(*) FROM orders", "rejected", "declared_default_missing", 3),
+        (ENGINE_FAILS, "engine", "query_unavailable", 2),
+    ],
+)
+def test_budget_failure_keeps_the_sql_cause_in_the_terminal_audit(
+    scripted, sql, kind, code, attempt
+):
+    s = scripted()
+    out = finished(s, ask(s, *[sql] * attempt))
+    assert out == {"status": "unavailable", "reason": "worker"}
+    cause = events(s, "task_failed")[-1]["last_sql_failure"]
+    assert (cause["kind"], cause["code"], cause["attempt"]) == (kind, code, attempt)
+    source = events(
+        s, "private_sql_rejected" if kind == "rejected" else "private_sql_failed"
+    )[-1]
+    if kind == "rejected":
+        assert cause["sub_code"] == source["sub_code"]
+        assert cause.get("rules") == source.get("rules")
+    else:
+        assert cause["error_class"] == source["error_class"]
+    assert "sql" not in cause and "hint" not in cause
+
+
+def test_successful_sql_clears_an_earlier_failure_from_terminal_diagnostics(scripted):
+    s = scripted(execution={"max_sql_attempts": 2})
+    finished(s, ask(s, REJECTED, GOOD, GOOD))
+    assert events(s, "task_failed")[-1]["last_sql_failure"] is None
+
+
+@pytest.mark.parametrize(
+    "diagnostic", [None, "request_limit", "model_length", "provider_http"]
+)
+def test_runtime_failure_keeps_the_preceding_gate_rejection(scripted, diagnostic):
+    s = scripted()
+    request = ask(s, REJECTED)
+    payload = json.loads(request.question)
+    if diagnostic:
+        payload["fail"] = {"diagnostic": diagnostic}
+    request.question = json.dumps(payload)
+    out = finished(s, request)
+    assert out == {
+        "status": "unavailable",
+        "reason": "provider" if diagnostic == "provider_http" else "worker",
+    }
+    failed = events(s, "task_failed")[-1]
+    if diagnostic:
+        assert failed["detail"] == f"service_unavailable:{diagnostic}"
+    else:
+        assert failed["reason"] == "invalid_evidence"
+    assert failed["last_sql_failure"] == {
+        "kind": "rejected",
+        "code": "unsupported_query",
+        "sub_code": "unresolved_column",
+        "attempt": 1,
+    }
+
+
+def test_engine_diagnostic_survives_the_final_budget_exhausting_attempt(
+    scripted, monkeypatch
+):
+    s = scripted()
+
+    def fail(prepared):
+        raise RuntimeError("PRIVATE_COLUMN must appear in the GROUP BY: PRIVATE_VALUE")
+
+    monkeypatch.setattr(s.sql, "execute", fail)
+    out = finished(s, ask(s, GOOD, GOOD))
+    assert out == {"status": "unavailable", "reason": "worker"}
+    assert [e["sub_code"] for e in events(s, "private_sql_failed")] == [
+        "grouping_expression",
+        "grouping_expression",
+    ]
+    cause = events(s, "task_failed")[-1]["last_sql_failure"]
+    assert cause["sub_code"] == "grouping_expression" and cause["attempt"] == 2
+    assert "PRIVATE_" not in json.dumps(s.audit)
+
+
 def test_the_seventh_statement_ends_the_task_at_the_default_total(scripted):
     s = scripted()
     out = finished(s, ask(s, *[GOOD] * 8))
