@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from sqlglot import exp, generator
 from sqlglot.dialects.trino import Trino
+from sqlglot.errors import UnsupportedError
 from sqlglot.helper import seq_get
 from sqlglot.tokens import TokenType
 
@@ -100,13 +101,21 @@ def _substring_sql(self: generator.Generator, expression: exp.Substring) -> str:
 
 
 def _strpos_sql(self: generator.Generator, expression: exp.StrPosition) -> str:
+    # Raised rather than logged: dropping the argument would return the first
+    # match instead of the one asked for, with no error.
     if expression.args.get("position") or expression.args.get("occurrence"):
-        self.unsupported("Pinot's STRPOS takes no start position")
+        raise UnsupportedError("Pinot's STRPOS takes no start position or occurrence")
     sql = f"{self.func('STRPOS', expression.this, expression.args.get('substr'))} + 1"
     # Inside another operator, 2 * STRPOS(s, x) + 1 would bind the + 1 last.
     if isinstance(expression.parent, (exp.Binary, exp.Unary)):
         return f"({sql})"
     return sql
+
+
+def _round_sql(self: generator.Generator, expression: exp.Round) -> str:
+    # Pinot's ROUND(x, n) rounds to the nearest multiple of n (a time bucket),
+    # so ROUND(1.255, 2) is 0. ROUND_DECIMAL is the standard round to n places.
+    return self.func("ROUND_DECIMAL", expression.this, expression.args.get("decimals"))
 
 
 def _sub_sql(self: generator.Generator, expression: exp.Sub) -> str:
@@ -154,6 +163,13 @@ class Pinot(Trino):
     1-based, even though Pinot's own functions of those names differ. The
     parser adds only Pinot names that have no conflicting standard meaning
     (DATEDIFF(unit, start, end), NOW, DISTINCTCOUNTHLL, PERCENTILETDIGEST ...).
+
+    ROUND(x, n) is written as ROUND_DECIMAL, which returns a DOUBLE and rounds
+    halves up (ROUND(-2.5) is -2, where Trino gives -3).
+
+    Pinot's BIG_DECIMAL has no precision or scale, so CAST(x AS DECIMAL(10, 2))
+    is written as CAST(x AS BIG_DECIMAL) and does not round to two places; use
+    ROUND for that.
 
     Pinot's string functions count UTF-16 code units, not code points:
     LENGTH, STRPOS and SUBSTRING differ from Trino on text with characters
@@ -233,6 +249,7 @@ class Pinot(Trino):
             ),
             exp.Substring: _substring_sql,
             exp.StrPosition: _strpos_sql,
+            exp.Round: _round_sql,
             exp.Sub: _sub_sql,
             exp.DPipe: lambda self, e: self.binary(e, "||"),
             exp.Stddev: lambda self, e: self.func("STDDEV_SAMP", e.this),

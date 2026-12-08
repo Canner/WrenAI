@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import decimal
 import json
 
 import httpx
@@ -39,7 +40,6 @@ def test_pinot_is_registered() -> None:
 def test_connection_info_defaults() -> None:
     info = _info()
     assert info.port == "8099"
-    assert info.use_multistage_engine is True
     assert info.secure is False
 
 
@@ -67,6 +67,19 @@ def test_connection_info_defaults() -> None:
             "SELECT CAST(x AS STRING), CAST(y AS LONG)",
         ),
         ("mysql", "SELECT `a b` FROM t", 'SELECT "a b" FROM t'),
+        # Pinot's ROUND(x, n) rounds to a multiple of n; ROUND_DECIMAL is the
+        # standard round.
+        (
+            "trino",
+            "SELECT ROUND(x, 2), ROUND(x) FROM t",
+            "SELECT ROUND_DECIMAL(x, 2), ROUND_DECIMAL(x) FROM t",
+        ),
+        # BIG_DECIMAL takes no precision or scale (documented on the dialect).
+        (
+            "trino",
+            "SELECT CAST(x AS DECIMAL(10, 2)) FROM t",
+            "SELECT CAST(x AS BIG_DECIMAL) FROM t",
+        ),
     ],
 )
 def test_dialect_writes_pinot_sql(read: str, sql: str, expected: str) -> None:
@@ -94,6 +107,17 @@ def test_dialect_round_trips_pinot_datediff() -> None:
 )
 def test_parser_reads_standard_semantics(sql: str, expected: str) -> None:
     assert sqlglot.transpile(sql, read="pinot", write="pinot")[0] == expected
+
+
+@pytest.mark.parametrize(
+    "sql",
+    ["SELECT STRPOS(s, 'a', 2) FROM t", "SELECT STRPOS(s, 'a', 2) - 1 FROM t"],
+)
+def test_strpos_with_occurrence_is_refused(sql: str) -> None:
+    # Pinot's STRPOS has no start position or occurrence. Dropping the argument
+    # would return the first match instead, so generation fails.
+    with pytest.raises(sqlglot.errors.UnsupportedError):
+        sqlglot.transpile(sql, read="pinot", write="pinot")
 
 
 @pytest.mark.parametrize(
@@ -157,48 +181,45 @@ def test_query_options_enable_null_handling() -> None:
         "enableNullHandling": "true",
     }
     assert pinot_connector._query_options(
-        _info(use_multistage_engine=False, query_options={"timeoutMs": "5000"})
+        _info(query_options={"timeoutMs": "5000"})
     ) == {
-        "useMultistageEngine": "false",
+        "useMultistageEngine": "true",
         "enableNullHandling": "true",
         "timeoutMs": "5000",
     }
 
 
 @pytest.mark.parametrize(
-    "info,multistage",
+    "query_options",
     [
-        ({}, True),
-        ({"use_multistage_engine": False}, False),
-        # An override in query_options decides the engine, and so the limit path.
-        ({"query_options": {"useMultistageEngine": "false"}}, False),
-        (
-            {
-                "use_multistage_engine": False,
-                "query_options": {"useMultistageEngine": "TRUE"},
-            },
-            True,
-        ),
+        {"useMultistageEngine": "TRUE"},
         # Option names are case-insensitive in Pinot; one entry is sent.
-        ({"query_options": {"usemultistageengine": "false"}}, False),
-        # Whitespace is normalized before sending; Pinot would read " true" as false.
-        (
-            {
-                "use_multistage_engine": False,
-                "query_options": {"useMultistageEngine": " true"},
-            },
-            True,
-        ),
+        {"usemultistageengine": "true"},
+        # Pinot would read " true" as false; it is sent as a plain "true".
+        {"useMultistageEngine": " true"},
     ],
 )
-def test_engine_follows_effective_query_options(info: dict, multistage: bool) -> None:
-    options = pinot_connector._query_options(_info(**info))
-    assert pinot_connector._uses_multistage_engine(options) is multistage
-    # The broker receives the same decision, once, as a plain true/false.
-    assert options["useMultistageEngine"] == str(multistage).lower()
-    assert [k for k in options if k.lower() == "usemultistageengine"] == [
-        "useMultistageEngine"
-    ]
+def test_multistage_engine_option_is_normalized(query_options: dict) -> None:
+    options = pinot_connector._query_options(_info(query_options=query_options))
+    assert [
+        (k, v) for k, v in options.items() if k.lower() == "usemultistageengine"
+    ] == [("useMultistageEngine", "true")]
+
+
+@pytest.mark.parametrize("value", ["false", "FALSE", "", "yes"])
+def test_single_stage_engine_is_refused(value: str) -> None:
+    # Wren's model queries use CTEs, which the single-stage engine cannot run,
+    # and it cuts a result without a limit to 10 rows.
+    with pytest.raises(WrenError) as exc:
+        pinot_connector._query_options(
+            _info(query_options={"useMultistageEngine": value})
+        )
+    assert exc.value.error_code == ErrorCode.INVALID_CONNECTION_INFO
+    assert "multi-stage" in str(exc.value)
+
+
+def test_engine_setting_is_not_a_connection_field() -> None:
+    assert "use_multistage_engine" not in PinotConnectionInfo.model_fields
 
 
 # --- result conversion -------------------------------------------------------
@@ -254,7 +275,7 @@ def test_arrow_types_follow_pinot_schema() -> None:
             ("ts", pa.timestamp("ms")),
             ("s", pa.string()),
             ("mv", pa.list_(pa.string())),
-            ("bd", pa.string()),
+            ("bd", pa.decimal128(38, 1)),
             ("tsa", pa.list_(pa.timestamp("ms"))),
         ]
     )
@@ -266,10 +287,50 @@ def test_arrow_types_follow_pinot_schema() -> None:
         "ts": dt.datetime(2014, 1, 1),
         "s": "a",
         "mv": ["x", "y"],
-        "bd": "1.50",
+        "bd": decimal.Decimal("1.5"),
         "tsa": [dt.datetime(2014, 1, 1, 12, 30, 45, 123000)],
     }
     assert table.to_pylist()[1] == dict.fromkeys(table.column_names)
+
+
+def test_decimal_scale_is_the_largest_among_the_values() -> None:
+    # A cast literal comes back with hundreds of trailing zeros; they are
+    # dropped before the scale is chosen.
+    data = _result(
+        ["bd"],
+        ["BIG_DECIMAL"],
+        [["1.255"], ["12345678901234567890.123456789"], ["100"], ["1." + "0" * 400]],
+    )
+    column = pinot_connector._build_arrow_table(data["resultTable"]).column("bd")
+    assert column.type == pa.decimal128(38, 9)
+    assert column.to_pylist() == [
+        decimal.Decimal("1.255"),
+        decimal.Decimal("12345678901234567890.123456789"),
+        decimal.Decimal("100"),
+        decimal.Decimal("1"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        # 39 digits do not fit decimal128.
+        "1" * 30 + "." + "1" * 9,
+        "NaN",
+    ],
+)
+def test_decimal_that_does_not_fit_falls_back_to_string(value: str) -> None:
+    data = _result(["bd"], ["BIG_DECIMAL"], [["1.5"], [value]])
+    column = pinot_connector._build_arrow_table(data["resultTable"]).column("bd")
+    assert column.type == pa.string()
+    assert column.to_pylist() == ["1.5", value]
+
+
+def test_all_null_decimal_column() -> None:
+    data = _result(["bd"], ["BIG_DECIMAL"], [[None]])
+    column = pinot_connector._build_arrow_table(data["resultTable"]).column("bd")
+    assert column.type == pa.decimal128(38, 0)
+    assert column.to_pylist() == [None]
 
 
 def test_unknown_type_falls_back_to_string() -> None:
@@ -282,9 +343,7 @@ def test_unknown_type_falls_back_to_string() -> None:
 # --- query / dry run / errors ------------------------------------------------
 
 
-def _connector(
-    handler, multistage: bool = True
-) -> tuple[pinot_connector.PinotConnector, list[dict]]:
+def _connector(handler) -> tuple[pinot_connector.PinotConnector, list[dict]]:
     """A connector whose broker is ``handler``; returns it and the posted bodies."""
     sent: list[dict] = []
 
@@ -292,10 +351,9 @@ def _connector(
         sent.append(json.loads(request.content))
         return handler(request)
 
-    options = pinot_connector._query_options(_info(use_multistage_engine=multistage))
+    options = pinot_connector._query_options(_info())
     connector = object.__new__(pinot_connector.PinotConnector)
     connector._httpx = httpx
-    connector._multistage = pinot_connector._uses_multistage_engine(options)
     connector._options = ";".join(f"{k}={v}" for k, v in options.items())
     connector.connection = httpx.Client(
         base_url="http://broker:8099", transport=httpx.MockTransport(record)
@@ -330,35 +388,51 @@ def test_query_posts_sql_with_options() -> None:
     ]
 
 
-def test_limit_wraps_on_multistage_engine() -> None:
+@pytest.mark.parametrize(
+    "sql,expected",
+    [
+        # No limit of its own: the limit is appended, not wrapped, because
+        # Pinot drops an ORDER BY inside a subquery without a LIMIT.
+        ("SELECT n FROM t;", "SELECT n FROM t\nLIMIT 5"),
+        (
+            "SELECT n FROM t ORDER BY n DESC",
+            "SELECT n FROM t ORDER BY n DESC\nLIMIT 5",
+        ),
+        (
+            "WITH m AS (SELECT n FROM t) SELECT n FROM m ORDER BY n -- top",
+            "WITH m AS (SELECT n FROM t) SELECT n FROM m ORDER BY n -- top\nLIMIT 5",
+        ),
+        # Its own LIMIT or OFFSET: wrapped, and the inner LIMIT keeps the order.
+        (
+            "SELECT n FROM t ORDER BY n LIMIT 100",
+            "SELECT * FROM (\nSELECT n FROM t ORDER BY n LIMIT 100\n) AS _sub LIMIT 5",
+        ),
+        (
+            "SELECT n FROM t ORDER BY n LIMIT 10 OFFSET 2",
+            "SELECT * FROM (\nSELECT n FROM t ORDER BY n LIMIT 10 OFFSET 2\n) AS _sub LIMIT 5",
+        ),
+    ],
+)
+def test_limit_placement(sql: str, expected: str) -> None:
     connector, sent = _connector(_ok)
-    connector.query("SELECT n FROM t;", limit=5)
-    assert sent[0]["sql"] == "SELECT * FROM (\nSELECT n FROM t\n) AS _sub LIMIT 5"
+    connector.query(sql, limit=5)
+    assert sent[0]["sql"] == expected
 
 
-def _rows(count: int):
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200, json=_result(["n"], ["LONG"], [[i] for i in range(count)])
-        )
-
-    return handler
-
-
-def test_limit_on_single_stage_engine_edits_sql_as_text() -> None:
+def test_limit_edits_sql_as_text() -> None:
     # Already-generated Pinot SQL must not be parsed and regenerated: that
     # would translate STRPOS a second time (STRPOS(...) + 1 + 1).
-    connector, sent = _connector(_rows(3), multistage=False)
-    table = connector.query("SELECT STRPOS(s, 'b') + 1 AS p FROM t", limit=5)
+    connector, sent = _connector(_ok)
+    connector.query("SELECT STRPOS(s, 'b') + 1 AS p FROM t", limit=5)
     assert sent[0]["sql"] == "SELECT STRPOS(s, 'b') + 1 AS p FROM t\nLIMIT 5"
-    assert table.num_rows == 3
 
 
-def test_single_stage_engine_keeps_the_query_limit_and_cuts_the_result() -> None:
-    connector, sent = _connector(_rows(100), multistage=False)
-    table = connector.query("SELECT n FROM t LIMIT 100", limit=5)
-    assert sent[0]["sql"] == "SELECT n FROM t LIMIT 100"
-    assert table.column("n").to_pylist() == [0, 1, 2, 3, 4]
+def test_unparseable_sql_is_wrapped() -> None:
+    connector, sent = _connector(_ok)
+    connector.query("SELECT n FROM t WHERE (", limit=5)
+    assert (
+        sent[0]["sql"] == "SELECT * FROM (\nSELECT n FROM t WHERE (\n) AS _sub LIMIT 5"
+    )
 
 
 def test_dry_run_uses_explain() -> None:
@@ -387,6 +461,16 @@ def test_unavailable_cluster_is_a_connection_error(code: int) -> None:
     assert exc.value.phase == ErrorPhase.SQL_DRY_RUN
 
 
+@pytest.mark.parametrize("code", [180, 429])
+def test_refused_query_is_not_invalid_sql(code: int) -> None:
+    # 180 access denied, 429 too many requests: the SQL may be fine.
+    connector, _ = _connector(_pinot_error(code))
+    with pytest.raises(WrenError) as exc:
+        connector.query("SELECT n FROM t")
+    assert exc.value.error_code == ErrorCode.GET_CONNECTION_ERROR
+    assert "boom" in str(exc.value)
+
+
 def test_pinot_timeout_raises_timeout_error() -> None:
     connector, _ = _connector(_pinot_error(250))
     with pytest.raises(TimeoutError):
@@ -394,11 +478,33 @@ def test_pinot_timeout_raises_timeout_error() -> None:
 
 
 def test_http_error_is_a_connection_error() -> None:
-    connector, _ = _connector(lambda request: httpx.Response(401, text="no"))
+    connector, _ = _connector(
+        lambda request: httpx.Response(401, text="Invalid credentials")
+    )
     with pytest.raises(WrenError) as exc:
         connector.query("SELECT n FROM t")
     assert exc.value.error_code == ErrorCode.GET_CONNECTION_ERROR
-    assert "401" in str(exc.value)
+    assert (
+        exc.value.message == "The Pinot broker returned HTTP 401: Invalid credentials"
+    )
+
+
+def test_http_error_body_is_truncated() -> None:
+    connector, _ = _connector(lambda request: httpx.Response(500, text="x" * 2000))
+    with pytest.raises(WrenError) as exc:
+        connector.query("SELECT n FROM t")
+    assert exc.value.message == (
+        "The Pinot broker returned HTTP 500: "
+        + "x" * pinot_connector._MAX_ERROR_BODY
+        + "..."
+    )
+
+
+def test_http_error_without_body() -> None:
+    connector, _ = _connector(lambda request: httpx.Response(503))
+    with pytest.raises(WrenError) as exc:
+        connector.query("SELECT n FROM t")
+    assert exc.value.message == "The Pinot broker returned HTTP 503"
 
 
 def test_unreachable_broker_is_a_connection_error() -> None:

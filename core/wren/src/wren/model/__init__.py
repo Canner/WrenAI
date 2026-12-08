@@ -168,10 +168,6 @@ class PinotConnectionInfo(BaseConnectionInfo):
         default=None,
         description="Pinot logical database (Pinot 1.1+); the default database when unset",
     )
-    use_multistage_engine: bool = Field(
-        default=True,
-        description="Run queries on Pinot's multi-stage engine, which supports joins",
-    )
     query_options: dict[str, str] | None = Field(
         default=None,
         description="Extra Pinot query options sent with every query, e.g. timeoutMs",

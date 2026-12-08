@@ -10,13 +10,16 @@ dialect: SQL must be written the way Pinot spells it (``STDDEV_SAMP``,
 ``DISTINCTCOUNTHLL``, three-argument ``DATEDIFF``) and keep its standard
 meaning (``CONCAT``, ``STRPOS``), and Pinot's broker also accepts
 ``INSERT INTO ... FROM FILE``, which Wren must refuse. A small ``nullable``
-table, queried through the connector directly, checks NULL semantics.
+table, queried through the connector directly, checks NULL semantics, and a
+``mixed`` table with camelCase columns (as Pinot schemas often have) and a
+BIG_DECIMAL column is queried through a model.
 """
 
 from __future__ import annotations
 
 import base64
 import datetime as _dt
+import decimal
 import json
 import time
 import urllib.error
@@ -24,6 +27,7 @@ import urllib.parse
 import urllib.request
 
 import orjson
+import pyarrow as pa
 import pytest
 from testcontainers.core.container import DockerContainer
 
@@ -31,7 +35,7 @@ from tests.suite.manifests import make_tpch_manifest
 from tests.suite.query import WrenQueryTestSuite
 from wren import WrenEngine
 from wren.model.data_source import DataSource
-from wren.model.error import WrenError
+from wren.model.error import ErrorCode, ErrorPhase, WrenError
 
 pytestmark = pytest.mark.pinot
 
@@ -79,6 +83,37 @@ _NULLABLE_SCHEMA = {
     ],
 }
 _NULLABLE_ROWS = [{"k": 1, "v": 10}, {"k": 2, "v": None}, {"k": 3, "v": None}]
+
+_MIXED_SCHEMA = {
+    "schemaName": "mixed",
+    "dimensionFieldSpecs": [
+        {"name": "UserId", "dataType": "INT"},
+        {"name": "DaysSinceEpoch", "dataType": "INT"},
+        {"name": "Price", "dataType": "BIG_DECIMAL"},
+    ],
+}
+_MIXED_CSV = (
+    "UserId,DaysSinceEpoch,Price\n"
+    "1,19000,1.255\n"
+    "2,19001,12345678901234567890.123456789\n"
+    "3,19002,3\n"
+)
+_MIXED_MANIFEST = {
+    "catalog": "wren",
+    "schema": "public",
+    "models": [
+        {
+            "name": "mixed",
+            "tableReference": {"schema": "default", "table": "mixed"},
+            "columns": [
+                {"name": "UserId", "type": "integer"},
+                {"name": "DaysSinceEpoch", "type": "integer"},
+                {"name": "Price", "type": "decimal"},
+            ],
+            "primaryKey": "UserId",
+        }
+    ],
+}
 
 
 def _table_config(name: str) -> dict:
@@ -224,6 +259,10 @@ def _load_tpch(controller: str, broker: str) -> None:
     rows = "\n".join(json.dumps(row) for row in _NULLABLE_ROWS)
     _ingest(controller, "nullable", rows, input_format="json")
     _wait_for(lambda: _broker_count(broker, "nullable") == 3, "nullable")
+    _post_json(f"{controller}/schemas", _MIXED_SCHEMA)
+    _create_table(controller, "mixed")
+    _ingest(controller, "mixed", _MIXED_CSV)
+    _wait_for(lambda: _broker_count(broker, "mixed") == 3, "mixed")
 
 
 @pytest.fixture(scope="module")
@@ -286,6 +325,28 @@ class TestPinot(WrenQueryTestSuite):
         row = engine.query(sql).to_pylist()[0]
         assert row == {"k": "3-3", "p": 1, "z": 0}
 
+    def test_round_keeps_its_standard_meaning(self, engine: WrenEngine) -> None:
+        # Pinot's own ROUND(x, 2) rounds to a multiple of 2 (14.71 -> 14).
+        sql = (
+            'SELECT round(o_totalprice / 7, 2) AS r FROM "orders" WHERE o_orderkey = 3'
+        )
+        assert engine.query(sql)["r"][0].as_py() == pytest.approx(14.71)
+
+    def test_strpos_with_occurrence_is_refused(self, engine: WrenEngine) -> None:
+        with pytest.raises(WrenError) as exc:
+            engine.query("SELECT strpos(o_orderstatus, 'O', 2) AS p FROM \"orders\"")
+        assert "STRPOS" in str(exc.value)
+
+    def test_limit_keeps_order_by(self, engine: WrenEngine) -> None:
+        sql = 'SELECT o_orderkey FROM "orders" ORDER BY o_orderkey DESC'
+        keys = engine.query(sql, limit=5)["o_orderkey"].to_pylist()
+        assert keys == list(range(_ORDER_COUNT, _ORDER_COUNT - 5, -1))
+
+    def test_limit_on_query_with_its_own_limit(self, engine: WrenEngine) -> None:
+        sql = 'SELECT o_orderkey FROM "orders" ORDER BY o_orderkey DESC LIMIT 100'
+        keys = engine.query(sql, limit=5)["o_orderkey"].to_pylist()
+        assert keys == list(range(_ORDER_COUNT, _ORDER_COUNT - 5, -1))
+
     def test_query_without_limit_returns_every_row(self, engine: WrenEngine) -> None:
         # The single-stage engine would add LIMIT 10; the multi-stage one,
         # used by default, must not.
@@ -293,8 +354,31 @@ class TestPinot(WrenQueryTestSuite):
         assert result.num_rows == _ORDER_COUNT
 
     def test_ingestion_statement_is_refused(self, engine: WrenEngine) -> None:
-        with pytest.raises(WrenError):
+        with pytest.raises(WrenError) as exc:
             engine.query("INSERT INTO \"orders\" FROM FILE 'file:///tmp/nothing'")
+        assert exc.value.error_code == ErrorCode.BLOCKED_STATEMENT
+        assert exc.value.phase == ErrorPhase.SQL_POLICY_CHECK
+
+
+def test_mixed_case_columns_and_decimals_through_a_model(_pinot_endpoint) -> None:
+    host, port = _pinot_endpoint
+    conn_info = {"host": host, "port": str(port)}
+    manifest_str = base64.b64encode(orjson.dumps(_MIXED_MANIFEST)).decode()
+    with WrenEngine(manifest_str, DataSource.pinot, conn_info, fallback=False) as e:
+        table = e.query(
+            'SELECT "UserId", "DaysSinceEpoch", "Price" FROM "mixed"'
+            ' WHERE "DaysSinceEpoch" > 19000 ORDER BY "UserId"'
+        )
+    assert table.column_names == ["UserId", "DaysSinceEpoch", "Price"]
+    assert table.schema.field("Price").type == pa.decimal128(38, 9)
+    assert table.to_pylist() == [
+        {
+            "UserId": 2,
+            "DaysSinceEpoch": 19001,
+            "Price": decimal.Decimal("12345678901234567890.123456789"),
+        },
+        {"UserId": 3, "DaysSinceEpoch": 19002, "Price": decimal.Decimal("3")},
+    ]
 
 
 def test_null_handling(_pinot_endpoint) -> None:
