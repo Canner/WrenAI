@@ -490,6 +490,89 @@ class TestNullCast:
             "SELECT CAST(NULL AS LowCardinality(Nullable(String))) AS x"
         )
 
+    def test_null_cast_to_already_nullable_is_unchanged(self):
+        assert _clickhouse("SELECT CAST(NULL AS Nullable(Int32)) AS x") == (
+            "SELECT CAST(NULL AS Nullable(Int32)) AS x"
+        )
+        assert (
+            _clickhouse("SELECT CAST(NULL AS LowCardinality(Nullable(String))) AS x")
+            == "SELECT CAST(NULL AS LowCardinality(Nullable(String))) AS x"
+        )
+
+    @pytest.mark.parametrize(
+        ("sql", "expected"),
+        [
+            (
+                "SELECT CAST(NULL AS ARRAY<INT>) AS x",
+                "SELECT CAST(NULL AS Array(Int32)) AS x",
+            ),
+            (
+                "SELECT CAST(NULL AS MAP<VARCHAR, INT>) AS x",
+                "SELECT CAST(NULL AS Map(String, Int32)) AS x",
+            ),
+            (
+                "SELECT CAST(NULL AS STRUCT<a INT, b TEXT>) AS x",
+                "SELECT CAST(NULL AS Tuple(a Int32, b String)) AS x",
+            ),
+            (
+                "SELECT CAST(NULL AS Tuple(Int32, String)) AS x",
+                "SELECT CAST(NULL AS Tuple(Int32, String)) AS x",
+            ),
+            (
+                "SELECT CAST(NULL AS JSON) AS x",
+                "SELECT CAST(NULL AS JSON) AS x",
+            ),
+            (
+                "SELECT CAST(NULL AS AggregateFunction(sum, Int32)) AS x",
+                "SELECT CAST(NULL AS AggregateFunction(sum, Int32)) AS x",
+            ),
+            (
+                "SELECT CAST(NULL AS SimpleAggregateFunction(sum, Int64)) AS x",
+                "SELECT CAST(NULL AS SimpleAggregateFunction(sum, Int64)) AS x",
+            ),
+            (
+                "SELECT CAST(NULL AS Nested(a Int32)) AS x",
+                "SELECT CAST(NULL AS Nested(a Int32)) AS x",
+            ),
+            (
+                "SELECT CAST(NULL AS LowCardinality(Array(String))) AS x",
+                "SELECT CAST(NULL AS LowCardinality(Array(String))) AS x",
+            ),
+            (
+                "SELECT CAST(NULL AS Nothing) AS x",
+                "SELECT CAST(NULL AS Nothing) AS x",
+            ),
+        ],
+    )
+    def test_null_cast_skips_types_clickhouse_rejects_inside_nullable(
+        self, sql, expected
+    ):
+        out = _clickhouse(sql)
+        assert out == expected
+        assert "Nullable(" not in out
+
+    @pytest.mark.parametrize(
+        ("sql", "expected_fragment"),
+        [
+            (
+                "SELECT o_orderkey, CAST(NULL AS ARRAY<INT>) AS x FROM orders",
+                "Array(Int32)",
+            ),
+            (
+                "SELECT o_orderkey, CAST(NULL AS MAP<VARCHAR, INT>) AS x FROM orders",
+                "Map(String, Int32)",
+            ),
+            (
+                "SELECT o_orderkey, CAST(NULL AS STRUCT<a INT, b TEXT>) AS x FROM orders",
+                "Tuple(a Int32, b String)",
+            ),
+        ],
+    )
+    def test_null_cast_composite_through_cte_rewriter(self, sql, expected_fragment):
+        out = _rewrite(sql)
+        assert f"CAST(NULL AS {expected_fragment}) AS x" in out
+        assert "Nullable(" not in out
+
 
 class TestCorrelatedExists:
     def test_exists_becomes_a_null_safe_in(self):
