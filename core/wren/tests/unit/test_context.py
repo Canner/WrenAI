@@ -2605,6 +2605,65 @@ def test_validate_manifest_invalid_datasource():
     assert len(result["errors"]) == 1
 
 
+@pytest.mark.unit
+def test_validate_manifest_reports_cube_measure_cycle_without_views():
+    manifest = {
+        **_SEM_BASE_MANIFEST,
+        "cubes": [
+            {
+                "name": "order_metrics",
+                "baseObject": "orders",
+                "measures": [
+                    {
+                        "name": "o_orderkey",
+                        "expression": "SUM(o_orderkey)",
+                        "type": "DOUBLE",
+                    }
+                ],
+                "dimensions": [
+                    {
+                        "name": "o_custkey",
+                        "expression": "o_custkey",
+                        "type": "INTEGER",
+                    }
+                ],
+            }
+        ],
+    }
+    result = validate_manifest(_b64(manifest), DataSource.duckdb)
+    assert any("circular dependency" in e for e in result["errors"]), result
+
+
+@pytest.mark.unit
+def test_validate_manifest_valid_cube_without_views_passes():
+    manifest = {
+        **_SEM_BASE_MANIFEST,
+        "cubes": [
+            {
+                "name": "order_metrics",
+                "baseObject": "orders",
+                "measures": [
+                    {
+                        "name": "total_orders",
+                        "expression": "COUNT(o_orderkey)",
+                        "type": "BIGINT",
+                    }
+                ],
+                "dimensions": [
+                    {
+                        "name": "o_custkey",
+                        "expression": "o_custkey",
+                        "type": "INTEGER",
+                    }
+                ],
+                "properties": {"description": "Order metrics"},
+            }
+        ],
+    }
+    result = validate_manifest(_b64(manifest), DataSource.duckdb)
+    assert result["errors"] == []
+
+
 def test_load_relationships_filters_non_dict_entries(tmp_path: Path) -> None:
     (tmp_path / "relationships.yml").write_text(
         "relationships:\n  - not-a-mapping\n  - 42\n  - name: ok\n    models: [a, b]\n    join_type: MANY_TO_ONE\n    condition: a.id = b.id\n",
