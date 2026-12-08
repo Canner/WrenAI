@@ -271,27 +271,150 @@ def verify(
     typer.echo(f"Verify passed for {name}.")
 
 
+_BYTE_RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
+
+
+def _parse_byte_range(header: str, file_size: int) -> tuple[int, int] | str | None:
+    """Parse a single ``Range: bytes=...`` header against ``file_size``.
+
+    Returns ``(start, end)`` inclusive bounds, ``"unsatisfiable"`` for 416, or
+    ``None`` when the header is not a single byte range (serve 200 OK).
+    """
+    match = _BYTE_RANGE_RE.fullmatch(header.strip())
+    if match is None:
+        return None
+    start_s, end_s = match.groups()
+    if (not start_s and not end_s) or file_size <= 0:
+        return "unsatisfiable"
+    if not start_s:
+        suffix = int(end_s)
+        if suffix <= 0:
+            return "unsatisfiable"
+        return max(0, file_size - suffix), file_size - 1
+    start = int(start_s)
+    if start >= file_size:
+        return "unsatisfiable"
+    end = min(int(end_s), file_size - 1) if end_s else file_size - 1
+    if start > end:
+        return "unsatisfiable"
+    return start, end
+
+
+def _make_preview_server(app_dir, host: str = "127.0.0.1", port: int = 0):
+    """Build a threaded static preview server with HTTP byte-Range support."""
+    import http.server  # noqa: PLC0415
+    import os  # noqa: PLC0415
+    import urllib.parse  # noqa: PLC0415
+    from functools import partial  # noqa: PLC0415
+    from http import HTTPStatus  # noqa: PLC0415
+
+    class _RangeHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
+        _range_remaining: int | None = None
+        _advertise_ranges: bool = False
+
+        def send_response(self, code: int, message: str | None = None) -> None:
+            self._advertise_ranges = code == HTTPStatus.OK
+            super().send_response(code, message)
+
+        def end_headers(self) -> None:
+            if self._advertise_ranges:
+                self.send_header("Accept-Ranges", "bytes")
+                self._advertise_ranges = False
+            super().end_headers()
+
+        def send_head(self):
+            self._range_remaining = None
+            range_header = self.headers.get("Range")
+            if not range_header:
+                return super().send_head()
+
+            path = self.translate_path(self.path)
+            if os.path.isdir(path):
+                parts = urllib.parse.urlsplit(self.path)
+                if not parts.path.endswith(("/", "%2f", "%2F")):
+                    return super().send_head()
+                for index in self.index_pages:
+                    candidate = os.path.join(path, index)
+                    if os.path.isfile(candidate):
+                        path = candidate
+                        break
+                else:
+                    return super().send_head()
+            if path.endswith("/"):
+                return super().send_head()
+
+            try:
+                f = open(path, "rb")
+            except OSError:
+                return super().send_head()
+
+            try:
+                fs = os.fstat(f.fileno())
+                parsed = _parse_byte_range(range_header, fs.st_size)
+                if parsed is None:
+                    f.close()
+                    return super().send_head()
+                if parsed == "unsatisfiable":
+                    self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                    self.send_header("Content-Range", f"bytes */{fs.st_size}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    f.close()
+                    return None
+                start, end = parsed
+                length = end - start + 1
+                f.seek(start)
+                self._range_remaining = length
+                self.send_response(HTTPStatus.PARTIAL_CONTENT)
+                self.send_header("Content-type", self.guess_type(path))
+                self.send_header("Content-Range", f"bytes {start}-{end}/{fs.st_size}")
+                self.send_header("Content-Length", str(length))
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Last-Modified", self.date_time_string(fs.st_mtime))
+                self.end_headers()
+                return f
+            except Exception:
+                f.close()
+                raise
+
+        def copyfile(self, source, outputfile) -> None:
+            remaining = self._range_remaining
+            if remaining is None:
+                super().copyfile(source, outputfile)
+                return
+            self._range_remaining = None
+            bufsize = 64 * 1024
+            while remaining > 0:
+                chunk = source.read(min(bufsize, remaining))
+                if not chunk:
+                    break
+                outputfile.write(chunk)
+                remaining -= len(chunk)
+
+    handler = partial(_RangeHTTPRequestHandler, directory=str(app_dir))
+    return http.server.ThreadingHTTPServer((host, port), handler)
+
+
 @genbi_app.command(name="open")
 def open_app(
     name: Annotated[str, typer.Argument(help="Registered app name.")],
     port: Annotated[
         int, typer.Option("--port", help="Local port (0 = auto-pick).")
     ] = 0,
+    host: Annotated[
+        str,
+        typer.Option("--host", help="Bind address (use 0.0.0.0 inside containers)."),
+    ] = "127.0.0.1",
     path: ProjectPathOpt = None,
 ) -> None:
     """Serve a built app locally for preview."""
-    import http.server  # noqa: PLC0415
-    import socketserver  # noqa: PLC0415
-    from functools import partial  # noqa: PLC0415
-
     project_path = _discover(path)
     _require_registered(project_path, name)
     app_dir = _resolve_app_dir(project_path, name)
 
-    handler = partial(http.server.SimpleHTTPRequestHandler, directory=str(app_dir))
-    with socketserver.TCPServer(("127.0.0.1", port), handler) as httpd:
+    with _make_preview_server(app_dir, host=host, port=port) as httpd:
         actual_port = httpd.server_address[1]
-        typer.echo(f"Serving {name} at http://127.0.0.1:{actual_port}/ (Ctrl-C stops)")
+        typer.echo(f"Serving {name} at http://{host}:{actual_port}/ (Ctrl-C stops)")
         try:
             httpd.serve_forever()
         except KeyboardInterrupt:
