@@ -55,18 +55,20 @@ impl Lineage {
                     let source_columns = collect_identifiers(expr)?;
                     let qualified_name =
                         from_qualified_name(mdl, model.name(), column.name());
+                    // Insert the column even when its expression reads no column
+                    // (a literal), so the lineage still analyzes it.
+                    let sources = source_columns_map
+                        .entry(qualified_name)
+                        .or_insert(HashSet::new());
                     source_columns.iter().for_each(|source_column| {
-                        source_columns_map
-                            .entry(qualified_name.clone())
-                            .or_insert(HashSet::new())
-                            .insert(Column::new(
-                                Some(TableReference::full(
-                                    mdl.catalog(),
-                                    mdl.schema(),
-                                    model.name(),
-                                )),
-                                &source_column.name,
-                            ));
+                        sources.insert(Column::new(
+                            Some(TableReference::full(
+                                mdl.catalog(),
+                                mdl.schema(),
+                                model.name(),
+                            )),
+                            &source_column.name,
+                        ));
                     });
                 // relationship columns are not a physical column
                 } else if column.relationship.is_none() {
@@ -234,6 +236,9 @@ impl Lineage {
             if !utils::is_dag(&directed_graph) {
                 return plan_err!("cyclic dependency detected: {}", column);
             }
+            // A calculated column whose expression reads no column (a literal such
+            // as `'online'`) still needs an entry: it requires no field.
+            required_fields_map.entry(column.clone()).or_default();
             required_dataset_topo.insert(column.clone(), directed_graph);
         }
 
