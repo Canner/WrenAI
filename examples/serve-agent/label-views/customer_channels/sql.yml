@@ -1,0 +1,10 @@
+statement: |
+  SELECT id, is_test,
+    CASE
+      WHEN marketing_channel IN ('fb', 'facebook', 'Facebook Ads') THEN 'Facebook'
+      WHEN marketing_channel IN ('google', 'adwords', 'Google') THEN 'Google'
+      WHEN marketing_channel IN ('email', 'newsletter') THEN 'Email'
+      WHEN marketing_channel = 'organic' THEN 'Organic'
+      ELSE 'Unknown'
+    END AS channel
+  FROM customers

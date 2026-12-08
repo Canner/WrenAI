@@ -6,6 +6,46 @@ The service captures the project's context snapshot and resolved connection at s
 
 Requirements: Python 3.11+, Node 22.19+, the Warble 0.21.1 compiler (`@warble/cli@0.21.1`), the matching runtime (`@warble/pi@0.21.1`, whose `dist/service.js` speaks `warble-private-service/1`), and the context loader binary (below). This service uses POSIX process groups; Windows is not supported. The compiler/runtime pair must include this service contract; matching version numbers alone are not sufficient.
 
+## Canonical and derived labels
+
+The worker may return text from declared source/view columns. It cannot publish arbitrary
+string constants in a CASE expression. For normalized categories or derived platform
+labels, a project author should define the mapping in a view and declare its output
+columns; the worker groups by that column. It must not fall back to raw category variants
+and call a requested normalization complete.
+
+After installing the dependencies below, prepare the opt-in synthetic example:
+
+```sh
+python examples/serve-agent/setup.py /tmp/wren-label-example --label-views
+```
+
+This creates `customer_channels` and `order_reporting` in a fresh project's `views/`.
+The former merges Facebook/Google/Email variants and labels NULL/unmapped channels
+Unknown. The latter demonstrates a year × platform breakdown with an explicitly fictional
+2026-01-01 transition. The view metadata declares names and native column types for
+`read_context`; it does not contain an execution/disclosure permission grant.
+Read the view, relevant models and their project rules before querying:
+
+```sql
+SELECT channel, COUNT(*) FROM customer_channels
+WHERE NOT is_test GROUP BY channel ORDER BY channel;
+
+SELECT DATE_TRUNC('year', order_date), platform, COUNT(*) FROM order_reporting
+WHERE NOT is_test AND status IN ('paid', 'shipped')
+GROUP BY DATE_TRUNC('year', order_date), platform ORDER BY 1, 2;
+```
+
+The canonical customer result is Email=2, Facebook=3, Google=2, Organic=1, Unknown=1;
+a further Facebook test account is excluded. The year/platform result is 2025/legacy=1
+and 2026/new=11. These fixtures are illustrative, not a production mapping or historical
+migration rule. Authors adapt the mappings and unknown-value policy to their own project.
+Neither view claims default guarantees: missing filters and denied underlying columns
+remain refused. Model-written string labels remain refused as before. If the project has
+no canonical definition, the worker asks for clarification rather than substituting raw
+labels. View definitions are trusted project sources; only the project author should edit
+them, then rebuild the MDL and restart the service to load the new snapshot.
+
 ## Install and prepare
 
 Use a source checkout containing this example and the serve-agent implementation. Install a wheel built from that source with its MCP extra, and install the Warble compiler and runtime from npm, into isolated directories; the commands below require the wheel to exist. The example files and context-loader binary come from the source checkout, not the Wren wheel. `@warble/cli` and `@warble/pi` are public npm packages released together; install both at the same version into one directory (`RUNTIME` below) so the compiler and runtime stay paired, and point `WARBLE` at the compiler that install provides.
