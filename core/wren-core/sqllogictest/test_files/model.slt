@@ -34,6 +34,19 @@ select count(*) from wrenai.public."Order_items";
 statement ok
 select sum("Price") over (order by "Product_id") from wrenai.public."Order_items" limit 1;
 
+# Two relationships from Orders to Customers: each calculated field joins Customers on its own condition. No order
+# id is a customer id, so every state through the second relationship is null.
+query BB
+select actual = expected, expected > 0 from (select count(*) as actual from wrenai.public."Orders" where "Customer_state" is not null and "Customer_state_by_order_id" is null), (select count(*) as expected from datafusion.public.orders o join datafusion.public.customers c on o.customer_id = c.id) limit 1;
+----
+true true
+
+# a non-ASCII relationship column joins Customers on its own and reads the same states as Customers
+query BB
+select sum(case when "Customer_state" is not distinct from "客戶州別" then 0 else 1 end) = 0, count("客戶州別") > 0 from wrenai.public."Orders";
+----
+true true
+
 # check the count of order_items won't be increased by the relationship calculation
 query B
 select cnt1 = cnt2 from (select count(*) as cnt1 from (select "Customer_state" from wrenai.public."Order_items")), (select count(*) as cnt2 from datafusion.public.order_items) limit 1;

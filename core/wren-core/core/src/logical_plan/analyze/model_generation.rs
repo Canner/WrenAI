@@ -21,7 +21,6 @@ use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::common::TableReference;
 use datafusion::common::{plan_err, Result};
-use datafusion::logical_expr::utils::find_aggregate_exprs;
 use datafusion::logical_expr::{col, ident, Extension, UserDefinedLogicalNodeCore};
 use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder};
 use datafusion::optimizer::analyzer::AnalyzerRule;
@@ -295,25 +294,15 @@ impl ModelGenerationRule {
                                 }
                             })
                             .collect();
-                        let Some(plan) = source_plan else {
-                            return plan_err!("Failed to generate source plan");
-                        };
-                        let result = if find_aggregate_exprs(std::slice::from_ref(
-                            &rebased_measure,
-                        ))
-                        .is_empty()
-                        {
-                            // A row-level calculation (a column reached through its
-                            // own TO_ONE join path) keeps one row per primary key,
-                            // so it is projected instead of grouped.
-                            project.push(rebased_measure.alias(name.clone()));
-                            LogicalPlanBuilder::from(plan).project(project)?.build()?
-                        } else {
-                            project.push(ident);
-                            LogicalPlanBuilder::from(plan)
+                        project.push(ident);
+                        let result = match source_plan {
+                            Some(plan) => LogicalPlanBuilder::from(plan)
                                 .aggregate(rebased_dimensions, vec![rebased_measure])?
                                 .project(project)?
-                                .build()?
+                                .build()?,
+                            _ => {
+                                return plan_err!("Failed to generate source plan");
+                            }
                         };
                         let alias = LogicalPlanBuilder::from(result)
                             .alias(quoted(calculation_plan.calculation.column.name()))?
@@ -339,12 +328,21 @@ impl ModelGenerationRule {
                         .schema()
                         .fields()
                         .iter()
-                        .map(|f| col(datafusion::common::Column::from((None, f))))
+                        .map(|f| {
+                            let source = partial_model.source_column_name(f.name());
+                            let column =
+                                col(datafusion::common::Column::new_unqualified(source));
+                            if source == f.name() {
+                                column
+                            } else {
+                                column.alias(f.name())
+                            }
+                        })
                         .collect();
                     let projection = eliminate_ambiguous_columns(projection);
                     let alias = LogicalPlanBuilder::from(source_plan)
                         .project(projection)?
-                        .alias(quoted(partial_model.model_node.plan_name()))?
+                        .alias(quoted(&partial_model.alias))?
                         .build()?;
                     Ok(Transformed::yes(alias))
                 } else {

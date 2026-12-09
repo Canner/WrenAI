@@ -17,6 +17,8 @@ use datafusion::logical_expr::{
     col, Expr, Extension, LogicalPlan, UserDefinedLogicalNode, UserDefinedLogicalNodeCore,
 };
 use log::debug;
+use petgraph::algo::has_path_connecting;
+use petgraph::graph::NodeIndex;
 use petgraph::Graph;
 
 use crate::logical_plan::analyze::access_control::provider::check_column_access;
@@ -25,7 +27,9 @@ use crate::logical_plan::analyze::RelationChain::Start;
 use crate::logical_plan::utils::{from_qualified_name, try_map_data_type};
 use crate::mdl;
 use crate::mdl::context::SessionPropertiesRef;
-use crate::mdl::lineage::DatasetLink;
+use crate::mdl::lineage::{
+    aliased_column_name, unaliased_column_name, DatasetLink, RelationNode,
+};
 use crate::mdl::manifest::{JoinType, Model};
 use crate::mdl::utils::{
     create_remote_expr_for_model, create_wren_calculated_field_expr,
@@ -111,7 +115,7 @@ impl ModelPlanNode {
 /// analyzed_wren_mdl: The analyzed Wren MDL.
 struct ModelPlanNodeBuilder {
     required_exprs_buffer: BTreeSet<OrdExpr>,
-    directed_graph: Graph<Dataset, DatasetLink>,
+    directed_graph: Graph<RelationNode, DatasetLink>,
     model_required_fields: HashMap<TableReference, BTreeSet<OrdExpr>>,
     required_calculation: Vec<WrenPlan>,
     fields: VecDeque<(Option<TableReference>, Arc<Field>)>,
@@ -223,16 +227,7 @@ impl ModelPlanNodeBuilder {
                     );
                 };
 
-                // A calculated column is planned as its own calculation, joined
-                // back on the primary key, when it aggregates over a TO_MANY
-                // relationship or when its relationship path cannot share the
-                // model's join graph: e.g. `shipping_addr.city` and
-                // `billing_addr.city` reach the same model through two different
-                // relationships (role-playing dimensions), and one graph holds
-                // only one join between a pair of models.
-                let needs_own_join_path = !model.primary_keys().is_empty()
-                    && has_conflicting_relationship(&self.directed_graph, column_graph);
-                if self.is_to_many_calculation(expr.clone()) || needs_own_join_path {
+                if self.is_to_many_calculation(expr.clone()) {
                     let calculation = self.create_partial_calculation(
                         model_ref.clone(),
                         Arc::clone(&column),
@@ -273,7 +268,7 @@ impl ModelPlanNodeBuilder {
                         )));
                     }
                 } else {
-                    merge_graph(&mut self.directed_graph, column_graph)?;
+                    merge_graph(&mut self.directed_graph, column_graph, model.name())?;
                     if self.is_contain_calculation_source(&qualified_column) {
                         collect_partial_model_plan_for_calculation(
                             Arc::clone(&self.analyzed_wren_mdl),
@@ -332,19 +327,15 @@ impl ModelPlanNodeBuilder {
             ));
         }
 
-        // Ensure the base model is present as a node. If any calculated-column
-        // sub-graph already merged the base model in (the common case when the
-        // model has calculated columns), reuse it instead of adding a
-        // duplicate — duplicate base-model nodes break the join-chain walk in
-        // `RelationChain::with_chain`.
-        let base_dataset = Dataset::Model(Arc::clone(&model));
-        if !self
-            .directed_graph
-            .node_indices()
-            .any(|idx| self.directed_graph[idx] == base_dataset)
-        {
-            self.directed_graph.add_node(base_dataset);
-        }
+        relation_node_index(
+            &mut self.directed_graph,
+            RelationNode::new(
+                Dataset::Model(Arc::clone(&model)),
+                model.name().to_string(),
+                vec![],
+            ),
+            model.name(),
+        )?;
         if !is_dag(&self.directed_graph) {
             return plan_err!("cyclic dependency detected: {}", model.name());
         }
@@ -357,13 +348,13 @@ impl ModelPlanNodeBuilder {
             .expect("create schema failed"),
         );
 
-        let mut iter = self.directed_graph.node_indices();
-        let Some(start) = iter.next() else {
+        let Some(start) = self.directed_graph.node_indices().next() else {
             return internal_err!("Model not found");
         };
         let Some(source) = self.directed_graph.node_weight(start) else {
             return internal_err!("Dataset not found");
         };
+        let source = &source.dataset;
 
         let mut source_required_fields: Vec<Expr> = self
             .model_required_fields
@@ -404,7 +395,6 @@ impl ModelPlanNodeBuilder {
         let mut relation_chain = RelationChain::with_chain_with_access_control(
             source_chain,
             start,
-            iter,
             self.directed_graph.clone(),
             &self.model_required_fields.clone(),
             Arc::clone(&self.analyzed_wren_mdl),
@@ -533,6 +523,7 @@ impl ModelPlanNodeBuilder {
         else {
             return plan_err!("Required dataset not found for {}", qualified_column);
         };
+        ensure_one_to_many_path(column_graph, qualified_column)?;
 
         // The calculation column is provided by the CalculationPlanNode.
         let _ = &self.required_exprs_buffer.insert(OrdExpr::new(col(format!(
@@ -586,14 +577,17 @@ impl ModelPlanNodeBuilder {
                 .insert(OrdExpr::with_column(expr, Arc::clone(&column)));
         }
 
-        let mut iter = column_graph.node_indices();
-
-        let start = iter.next().unwrap();
+        let Some(start) = column_graph.node_indices().next() else {
+            return internal_err!("Model not found for {}", qualified_column);
+        };
         let source_required_fields = partial_model_required_fields
             .get(&model_ref)
             .map(|c| c.iter().cloned().map(|c| c.expr).collect())
             .unwrap_or_default();
-        let source = column_graph.node_weight(start).unwrap();
+        let Some(source) = column_graph.node_weight(start) else {
+            return internal_err!("Dataset not found for {}", qualified_column);
+        };
+        let source = &source.dataset;
 
         let source_chain = RelationChain::source(
             source,
@@ -607,7 +601,6 @@ impl ModelPlanNodeBuilder {
         let partial_chain = RelationChain::with_chain_with_access_control(
             source_chain,
             start,
-            iter,
             column_graph.clone(),
             &partial_model_required_fields,
             Arc::clone(&self.analyzed_wren_mdl),
@@ -632,6 +625,42 @@ impl ModelPlanNodeBuilder {
     }
 }
 
+/// An aggregate is grouped after every relationship of its field is joined, so two to-many joins on separate
+/// paths would multiply each other's rows. Refuse them unless one continues the other.
+fn ensure_one_to_many_path(
+    graph: &Graph<RelationNode, DatasetLink>,
+    qualified_column: &DFColumn,
+) -> Result<()> {
+    let to_many: Vec<_> = graph
+        .edge_indices()
+        .filter(|edge| !graph[*edge].join_type.is_to_one())
+        .filter_map(|edge| graph.edge_endpoints(edge))
+        .collect();
+    for (i, (source, target)) in to_many.iter().enumerate() {
+        for (other_source, other_target) in &to_many[i + 1..] {
+            if !has_path_connecting(graph, *target, *other_source, None)
+                && !has_path_connecting(graph, *other_target, *source, None)
+            {
+                let qualified = |node: NodeIndex| {
+                    std::iter::once(
+                        qualified_column.relation.as_ref().map_or("", |r| r.table()),
+                    )
+                    .chain(graph[node].path.iter().map(String::as_str))
+                    .collect::<Vec<_>>()
+                    .join(".")
+                };
+                return plan_err!(
+                    "calculated field {} aggregates through two to-many relationship paths, {} and {}; use one calculated field per path",
+                    qualified_column.name,
+                    qualified(*target),
+                    qualified(*other_target)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 #[inline]
 fn is_required_column(expr: &Expr, name: &str) -> bool {
     match expr {
@@ -652,16 +681,15 @@ fn collect_partial_model_plan_for_calculation(
 ) -> Result<()> {
     let Some(set) = analyzed_wren_mdl
         .lineage()
-        .required_fields_map
+        .relation_fields_map
         .get(qualified_column)
     else {
         return plan_err!("Required fields not found for {}", qualified_column);
     };
 
-    for c in set {
-        let Some(relation_ref) = &c.relation else {
-            return plan_err!("Source dataset not found for {}", c);
-        };
+    for field in set {
+        let c = &field.column;
+        let relation_ref = &relation_alias_ref(&analyzed_wren_mdl, &field.alias);
         let Some(ColumnReference { dataset, column }) =
             analyzed_wren_mdl.wren_mdl().get_column_reference(c)
         else {
@@ -696,16 +724,15 @@ fn collect_partial_model_required_fields(
 ) -> Result<()> {
     let Some(set) = analyzed_wren_mdl
         .lineage()
-        .required_fields_map
+        .relation_fields_map
         .get(qualified_column)
     else {
         return plan_err!("Required fields not found for {}", qualified_column);
     };
 
-    for c in set {
-        let Some(relation_ref) = &c.relation else {
-            return plan_err!("Source dataset not found for {}", c);
-        };
+    for field in set {
+        let c = &field.column;
+        let relation_ref = &relation_alias_ref(&analyzed_wren_mdl, &field.alias);
         let Some(ColumnReference { dataset, column }) =
             analyzed_wren_mdl.wren_mdl().get_column_reference(c)
         else {
@@ -741,16 +768,15 @@ fn collect_model_required_fields(
 ) -> Result<()> {
     let Some(set) = analyzed_wren_mdl
         .lineage()
-        .required_fields_map
+        .relation_fields_map
         .get(qualified_column)
     else {
         return plan_err!("Required fields not found for {}", qualified_column);
     };
     debug!("Required fields: {set:?}");
-    for c in set {
-        let Some(relation_ref) = &c.relation else {
-            return plan_err!("Source dataset not found for {c}");
-        };
+    for field in set {
+        let c = &field.column;
+        let relation_ref = &relation_alias_ref(&analyzed_wren_mdl, &field.alias);
         let Some(ColumnReference { dataset, column }) =
             analyzed_wren_mdl.wren_mdl().get_column_reference(c)
         else {
@@ -875,78 +901,37 @@ impl From<OrdExpr> for Expr {
     }
 }
 
-/// Whether merging `new_graph` into `graph` would put a second, different
-/// relationship between a pair of models that `graph` already joins.
-fn has_conflicting_relationship(
-    graph: &Graph<Dataset, DatasetLink>,
-    new_graph: &Graph<Dataset, DatasetLink>,
-) -> bool {
-    let find_node =
-        |dataset: &Dataset| graph.node_indices().find(|&idx| graph[idx] == *dataset);
-    new_graph.edge_indices().any(|edge| {
-        let Some((source, target)) = new_graph.edge_endpoints(edge) else {
-            return false;
-        };
-        let (Some(source), Some(target)) =
-            (find_node(&new_graph[source]), find_node(&new_graph[target]))
-        else {
-            return false;
-        };
-        graph
-            .find_edge(source, target)
-            .is_some_and(|existing| graph[existing] != new_graph[edge])
-    })
-}
-
+/// Merge a calculated field's relation graph into the model's. A relation alias names one join, so the fields
+/// that reach the same alias share its node and edge, and fields that reach other aliases branch off.
 fn merge_graph(
-    graph: &mut Graph<Dataset, DatasetLink>,
-    new_graph: &Graph<Dataset, DatasetLink>,
+    graph: &mut Graph<RelationNode, DatasetLink>,
+    new_graph: &Graph<RelationNode, DatasetLink>,
+    root: &str,
 ) -> Result<()> {
-    // Build a lookup of datasets already present in the destination graph so
-    // that nodes representing the same `Dataset` (typically the shared base
-    // model when merging multiple calculated-column sub-graphs) are reused
-    // instead of duplicated. Without this, `RelationChain::with_chain` walks
-    // the merged graph via `find_edge(start, next)` and silently truncates the
-    // chain at the first duplicate base-model node, dropping every relationship
-    // after the first one.
-    let mut existing: HashMap<Dataset, petgraph::graph::NodeIndex> = graph
-        .node_indices()
-        .map(|idx| (graph[idx].clone(), idx))
-        .collect();
-
     let mut node_map = HashMap::new();
     for node in new_graph.node_indices() {
-        let dataset = new_graph[node].clone();
-        let dest_index = if let Some(&existing_idx) = existing.get(&dataset) {
-            existing_idx
-        } else {
-            let new_idx = graph.add_node(dataset.clone());
-            existing.insert(dataset, new_idx);
-            new_idx
-        };
-        node_map.insert(node, dest_index);
+        let new_node = relation_node_index(graph, new_graph[node].clone(), root)?;
+        node_map.insert(node, new_node);
     }
 
     for edge in new_graph.edge_indices() {
         let Some((source, target)) = new_graph.edge_endpoints(edge) else {
             return internal_err!("Edge not found");
         };
-        let source = node_map.get(&source).unwrap();
-        let target = node_map.get(&target).unwrap();
-        // The same relationship may appear in multiple calculated-column
-        // sub-graphs, in which case the duplicate edge is safe to skip. Two
-        // different relationships between the same models cannot be merged,
-        // though: downstream graph traversal can use only one edge and would
-        // silently generate a join with the wrong condition.
+        let (Some(source), Some(target)) = (node_map.get(&source), node_map.get(&target))
+        else {
+            return internal_err!("Node not found");
+        };
+        // Fields that reach the same alias share its join; one pair of aliases
+        // is joined by one relationship, so a different link is a bug.
         if let Some(existing_edge) = graph.find_edge(*source, *target) {
             let existing_link = &graph[existing_edge];
             let incoming_link = &new_graph[edge];
             if existing_link != incoming_link {
-                return plan_err!(
-                    "Multiple relationships from '{}' to '{}' require distinct join aliases; \
-                     cannot merge '{}' with '{}'",
-                    graph[*source],
-                    graph[*target],
+                return internal_err!(
+                    "Relation '{}' to '{}' is joined by both '{}' and '{}'",
+                    graph[*source].alias,
+                    graph[*target].alias,
                     existing_link,
                     incoming_link
                 );
@@ -958,49 +943,35 @@ fn merge_graph(
     Ok(())
 }
 
-#[cfg(test)]
-mod merge_graph_tests {
-    use super::*;
-    use crate::mdl::builder::ModelBuilder;
-
-    #[test]
-    fn rejects_distinct_relationships_between_the_same_models() {
-        let orders = Dataset::Model(ModelBuilder::new("orders").build());
-        let addresses = Dataset::Model(ModelBuilder::new("addresses").build());
-
-        let mut graph = Graph::new();
-        let orders_node = graph.add_node(orders.clone());
-        let addresses_node = graph.add_node(addresses.clone());
-        graph.add_edge(
-            orders_node,
-            addresses_node,
-            DatasetLink {
-                join_type: JoinType::ManyToOne,
-                condition: "orders.bill_to_id = addresses.address_id".to_string(),
-            },
-        );
-
-        let mut incoming = Graph::new();
-        let incoming_orders = incoming.add_node(orders);
-        let incoming_addresses = incoming.add_node(addresses);
-        incoming.add_edge(
-            incoming_orders,
-            incoming_addresses,
-            DatasetLink {
-                join_type: JoinType::ManyToOne,
-                condition: "orders.ship_to_id = addresses.address_id".to_string(),
-            },
-        );
-
-        assert!(has_conflicting_relationship(&graph, &incoming));
-        assert!(!has_conflicting_relationship(&graph, &graph.clone()));
-
-        let error = merge_graph(&mut graph, &incoming)
-            .expect_err("distinct relationships must not collapse into one join");
-        let message = error.to_string();
-        assert!(message.contains("orders.bill_to_id"), "{message}");
-        assert!(message.contains("orders.ship_to_id"), "{message}");
+/// The index of the node joined under `node`'s alias, added if the graph has none yet. `root` is the model
+/// the graph's relationship paths start from.
+fn relation_node_index(
+    graph: &mut Graph<RelationNode, DatasetLink>,
+    node: RelationNode,
+    root: &str,
+) -> Result<NodeIndex> {
+    match graph
+        .node_indices()
+        .find(|index| graph[*index].alias == node.alias)
+    {
+        Some(index) => {
+            graph[index].ensure_same_path(root, &node.path)?;
+            Ok(index)
+        }
+        None => Ok(graph.add_node(node)),
     }
+}
+
+/// The table reference a relation alias is collected under, the same as the model's when it is not aliased.
+fn relation_alias_ref(
+    analyzed_wren_mdl: &AnalyzedWrenMDL,
+    alias: &str,
+) -> TableReference {
+    TableReference::full(
+        analyzed_wren_mdl.wren_mdl().catalog(),
+        analyzed_wren_mdl.wren_mdl().schema(),
+        alias,
+    )
 }
 
 impl PartialOrd for ModelPlanNode {
@@ -1390,11 +1361,47 @@ impl UserDefinedLogicalNodeCore for CalculationPlanNode {
 pub(crate) struct PartialModelPlanNode {
     pub model_node: ModelPlanNode,
     schema: DFSchemaRef,
+    /// The relation alias the model is joined under, see [crate::mdl::lineage::RelationNode].
+    pub alias: String,
 }
 
 impl PartialModelPlanNode {
-    pub(crate) fn new(model_node: ModelPlanNode, schema: DFSchemaRef) -> Self {
-        Self { model_node, schema }
+    /// `schema` names the model's columns; under an alias other than the model's name they are renamed with
+    /// [aliased_column_name], so a model joined twice has distinct columns.
+    pub(crate) fn new(
+        model_node: ModelPlanNode,
+        schema: DFSchemaRef,
+        alias: String,
+    ) -> Result<Self> {
+        let model = model_node.plan_name().to_string();
+        let schema = if alias == model {
+            schema
+        } else {
+            let fields: Vec<Field> = schema
+                .fields()
+                .iter()
+                .map(|f| {
+                    f.as_ref().clone().with_name(aliased_column_name(
+                        &alias,
+                        &model,
+                        f.name(),
+                    ))
+                })
+                .collect();
+            DFSchemaRef::new(DFSchema::try_from(
+                datafusion::arrow::datatypes::Schema::new(fields),
+            )?)
+        };
+        Ok(Self {
+            model_node,
+            schema,
+            alias,
+        })
+    }
+
+    /// The model's own name for a column of [Self::schema].
+    pub(crate) fn source_column_name<'a>(&self, column: &'a str) -> &'a str {
+        unaliased_column_name(&self.alias, self.model_node.plan_name(), column)
     }
 }
 
@@ -1437,6 +1444,7 @@ impl UserDefinedLogicalNodeCore for PartialModelPlanNode {
         Ok(PartialModelPlanNode {
             model_node: self.model_node.clone(),
             schema: self.schema.clone(),
+            alias: self.alias.clone(),
         })
     }
 }

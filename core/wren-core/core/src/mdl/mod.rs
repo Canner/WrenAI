@@ -771,7 +771,7 @@ impl ColumnReference {
 #[cfg(test)]
 mod test {
     use core::panic;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::fs;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -789,6 +789,8 @@ mod test {
     use datafusion::common::format::DEFAULT_FORMAT_OPTIONS;
     use datafusion::common::not_impl_err;
     use datafusion::common::Result;
+    use datafusion::sql::sqlparser::dialect::GenericDialect;
+    use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
     use datafusion::sql::unparser::plan_to_sql;
     use insta::assert_snapshot;
     use wren_core_base::mdl::{
@@ -1065,6 +1067,295 @@ mod test {
         .await?;
         assert_snapshot!(result,
           @r#"SELECT "profile".totalcost FROM (SELECT __relation__1.p_sex AS p_sex, __relation__1.totalcost AS totalcost FROM (SELECT "profile".p_custkey AS __column__1, "profile".p_sex AS p_sex, totalcost.p_custkey AS __column__2, totalcost.totalcost AS totalcost FROM (SELECT __relation__2.p_custkey AS p_custkey, sum(CAST(__relation__2.o_totalprice AS BIGINT)) AS totalcost FROM (SELECT __relation__1.c_custkey AS c_custkey, orders.o_custkey AS o_custkey, orders.o_totalprice AS o_totalprice, __relation__1.p_custkey AS p_custkey FROM (SELECT orders.o_custkey, orders.o_totalprice FROM (SELECT orders.o_custkey, orders.o_totalprice FROM (SELECT __source.o_custkey AS o_custkey, __source.o_totalprice AS o_totalprice FROM orders AS __source) AS orders) AS orders) AS orders RIGHT OUTER JOIN (SELECT customer.c_custkey AS c_custkey, "profile".p_custkey AS p_custkey FROM (SELECT customer.c_custkey FROM (SELECT customer.c_custkey FROM (SELECT __source.c_custkey AS c_custkey FROM customer AS __source) AS customer) AS customer) AS customer RIGHT OUTER JOIN (SELECT __source.p_custkey AS p_custkey FROM "profile" AS __source) AS "profile" ON customer.c_custkey = "profile".p_custkey) AS __relation__1 ON orders.o_custkey = __relation__1.c_custkey) AS __relation__2 GROUP BY __relation__2.p_custkey) AS totalcost RIGHT OUTER JOIN (SELECT __source.p_custkey AS p_custkey, __source.p_sex AS p_sex FROM "profile" AS __source) AS "profile" ON totalcost.p_custkey = "profile".p_custkey) AS __relation__1) AS "profile" WHERE "profile".p_sex = 'M'"#);
+        Ok(())
+    }
+
+    /// `tests/data/mdl.json` with a second relationship between `customer` and `orders`, whose relationship
+    /// columns cannot be named after the other model, and a relationship from `orders` to `profile`.
+    fn relationship_alias_mdl() -> Result<Arc<AnalyzedWrenMDL>> {
+        let test_data: PathBuf =
+            [env!("CARGO_MANIFEST_DIR"), "tests", "data", "mdl.json"]
+                .iter()
+                .collect();
+        let mut mdl_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(test_data.as_path())?).unwrap();
+        let relationships = mdl_json["relationships"].as_array_mut().unwrap();
+        relationships.push(serde_json::json!({
+            "name": "CustomerOrdersByKey",
+            "models": ["customer", "orders"],
+            "joinType": "ONE_TO_MANY",
+            "condition": "customer.c_custkey = orders.o_orderkey"
+        }));
+        relationships.push(serde_json::json!({
+            "name": "OrdersProfile",
+            "models": ["orders", "profile"],
+            "joinType": "MANY_TO_ONE",
+            "condition": "orders.o_custkey = profile.p_custkey"
+        }));
+        for model in mdl_json["models"].as_array_mut().unwrap() {
+            let name = model["name"].as_str().unwrap().to_string();
+            let columns = model["columns"].as_array_mut().unwrap();
+            let new_columns = match name.as_str() {
+                "orders" => serde_json::json!([
+                    {"name": "customer_o_orderkey", "type": "customer", "relationship": "CustomerOrdersByKey"},
+                    {"name": "customer_name_by_key", "type": "varchar", "expression": "customer_o_orderkey.c_name", "isCalculated": true},
+                    {"name": "both_names", "type": "varchar", "expression": "concat(customer.c_name, customer_o_orderkey.c_name)", "isCalculated": true},
+                    {"name": "profile", "type": "profile", "relationship": "OrdersProfile"},
+                    {"name": "profile_sex", "type": "varchar", "expression": "profile.p_sex", "isCalculated": true},
+                    {"name": "customer_profile_sex", "type": "varchar", "expression": "customer.profile.p_sex", "isCalculated": true},
+                    {"name": "sex_by_key", "type": "varchar", "expression": "customer_o_orderkey.profile.p_sex", "isCalculated": true},
+                    {"name": "custkey_plus_by_key", "type": "integer", "expression": "customer_o_orderkey.custkey_plus", "isCalculated": true},
+                    {"name": "customer_name_via_profile", "type": "varchar", "expression": "customer_o_orderkey.profile.customer.c_name", "isCalculated": true},
+                    {"name": "nested_profile_sex", "type": "varchar", "expression": "customer.profile_sex", "isCalculated": true},
+                    {"name": "customer_o_orderkey__profile", "type": "profile", "relationship": "OrdersProfile"},
+                    {"name": "colliding_sex", "type": "varchar", "expression": "customer_o_orderkey__profile.p_sex", "isCalculated": true},
+                    {"name": "客戶", "type": "customer", "relationship": "CustomerOrdersByKey"},
+                    {"name": "客戶名稱", "type": "varchar", "expression": "\"客戶\".c_name", "isCalculated": true},
+                    {"name": "客戶名稱_無引號", "type": "varchar", "expression": "客戶.c_name", "isCalculated": true},
+                    {"name": "客戶性別", "type": "varchar", "expression": "客戶.profile.p_sex", "isCalculated": true},
+                    {"name": "Customer Key", "type": "customer", "relationship": "CustomerOrdersByKey"},
+                    {"name": "name_by_spaced_key", "type": "varchar", "expression": "\"Customer Key\".c_name", "isCalculated": true},
+                    {"name": "深層客戶名稱", "type": "varchar", "expression": "客戶.客戶檔案.檔案客戶.客戶檔案.檔案客戶.c_name", "isCalculated": true}
+                ]),
+                "customer" => serde_json::json!([
+                    {"name": "profile", "type": "profile", "relationship": "CustomerProfile"},
+                    {"name": "orders_c_custkey", "type": "orders", "relationship": "CustomerOrdersByKey"},
+                    {"name": "profile_sex", "type": "varchar", "expression": "profile.p_sex", "isCalculated": true},
+                    {"name": "order_count", "type": "bigint", "expression": "count(orders.o_orderkey)", "isCalculated": true},
+                    {"name": "order_count_by_key", "type": "bigint", "expression": "count(orders_c_custkey.o_orderkey)", "isCalculated": true},
+                    {"name": "both_order_counts", "type": "bigint", "expression": "count(orders.o_orderkey) + count(orders_c_custkey.o_orderkey)", "isCalculated": true},
+                    {"name": "客戶檔案", "type": "profile", "relationship": "CustomerProfile"}
+                ]),
+                "profile" => serde_json::json!([
+                    {"name": "檔案客戶", "type": "customer", "relationship": "CustomerProfile"}
+                ]),
+                _ => serde_json::json!([]),
+            };
+            columns.extend(new_columns.as_array().unwrap().iter().cloned());
+        }
+        let mdl = serde_json::from_value::<Manifest>(mdl_json).unwrap();
+        Ok(Arc::new(AnalyzedWrenMDL::analyze(
+            mdl,
+            Arc::new(HashMap::default()),
+            Mode::Unparse,
+        )?))
+    }
+
+    async fn plan_relationship_alias(sql: &str) -> Result<String> {
+        let analyzed_mdl = relationship_alias_mdl()?;
+        let properties = Arc::new(HashMap::new());
+        transform_sql_with_ctx(
+            &create_wren_ctx(None, analyzed_mdl.wren_mdl().data_source().as_ref()),
+            Arc::clone(&analyzed_mdl),
+            &[],
+            properties,
+            sql,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn test_calculated_field_through_renamed_relationship_column() -> Result<()> {
+        // customer_o_orderkey reaches customer, but is not named after it: customer is joined under the column.
+        let result =
+            plan_relationship_alias("select customer_name_by_key from orders").await?;
+        assert_snapshot!(result, @"SELECT orders.customer_name_by_key FROM (SELECT __relation__1.__rel_0k6o7o475hglv__c_name AS customer_name_by_key FROM (SELECT __rel_0k6o7o475hglv.__rel_0k6o7o475hglv__c_custkey AS __rel_0k6o7o475hglv__c_custkey, __rel_0k6o7o475hglv.__rel_0k6o7o475hglv__c_name AS __rel_0k6o7o475hglv__c_name, orders.o_orderkey AS o_orderkey FROM (SELECT customer.c_custkey AS __rel_0k6o7o475hglv__c_custkey, customer.c_name AS __rel_0k6o7o475hglv__c_name FROM (SELECT customer.c_custkey, customer.c_name FROM (SELECT __source.c_custkey AS c_custkey, __source.c_name AS c_name FROM customer AS __source) AS customer) AS customer) AS __rel_0k6o7o475hglv RIGHT OUTER JOIN (SELECT __source.o_orderkey AS o_orderkey FROM orders AS __source) AS orders ON __rel_0k6o7o475hglv.__rel_0k6o7o475hglv__c_custkey = orders.o_orderkey) AS __relation__1) AS orders");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_calculated_fields_through_two_relationships_to_one_model() -> Result<()>
+    {
+        // Each relationship joins customer once, on its own condition.
+        let result = plan_relationship_alias(
+            "select customer_name, customer_name_by_key from orders",
+        )
+        .await?;
+        assert_snapshot!(result, @"SELECT orders.customer_name, orders.customer_name_by_key FROM (SELECT __relation__2.c_name AS customer_name, __relation__2.__rel_0k6o7o475hglv__c_name AS customer_name_by_key FROM (SELECT __rel_0k6o7o475hglv.__rel_0k6o7o475hglv__c_custkey AS __rel_0k6o7o475hglv__c_custkey, __rel_0k6o7o475hglv.__rel_0k6o7o475hglv__c_name AS __rel_0k6o7o475hglv__c_name, __relation__1.c_custkey AS c_custkey, __relation__1.c_name AS c_name, __relation__1.o_custkey AS o_custkey, __relation__1.o_orderkey AS o_orderkey FROM (SELECT customer.c_custkey AS __rel_0k6o7o475hglv__c_custkey, customer.c_name AS __rel_0k6o7o475hglv__c_name FROM (SELECT customer.c_custkey, customer.c_name FROM (SELECT __source.c_custkey AS c_custkey, __source.c_name AS c_name FROM customer AS __source) AS customer) AS customer) AS __rel_0k6o7o475hglv RIGHT OUTER JOIN (SELECT customer.c_custkey AS c_custkey, customer.c_name AS c_name, orders.o_custkey AS o_custkey, orders.o_orderkey AS o_orderkey FROM (SELECT customer.c_custkey, customer.c_name FROM (SELECT customer.c_custkey, customer.c_name FROM (SELECT __source.c_custkey AS c_custkey, __source.c_name AS c_name FROM customer AS __source) AS customer) AS customer) AS customer RIGHT OUTER JOIN (SELECT __source.o_custkey AS o_custkey, __source.o_orderkey AS o_orderkey FROM orders AS __source) AS orders ON customer.c_custkey = orders.o_custkey) AS __relation__1 ON __rel_0k6o7o475hglv.__rel_0k6o7o475hglv__c_custkey = __relation__1.o_orderkey) AS __relation__2) AS orders");
+        // The same in one expression.
+        let result = plan_relationship_alias("select both_names from orders").await?;
+        assert_snapshot!(result, @"SELECT orders.both_names FROM (SELECT concat(__relation__2.c_name, __relation__2.__rel_0k6o7o475hglv__c_name) AS both_names FROM (SELECT __rel_0k6o7o475hglv.__rel_0k6o7o475hglv__c_custkey AS __rel_0k6o7o475hglv__c_custkey, __rel_0k6o7o475hglv.__rel_0k6o7o475hglv__c_name AS __rel_0k6o7o475hglv__c_name, __relation__1.c_custkey AS c_custkey, __relation__1.c_name AS c_name, __relation__1.o_custkey AS o_custkey, __relation__1.o_orderkey AS o_orderkey FROM (SELECT customer.c_custkey AS __rel_0k6o7o475hglv__c_custkey, customer.c_name AS __rel_0k6o7o475hglv__c_name FROM (SELECT customer.c_custkey, customer.c_name FROM (SELECT __source.c_custkey AS c_custkey, __source.c_name AS c_name FROM customer AS __source) AS customer) AS customer) AS __rel_0k6o7o475hglv RIGHT OUTER JOIN (SELECT customer.c_custkey AS c_custkey, customer.c_name AS c_name, orders.o_custkey AS o_custkey, orders.o_orderkey AS o_orderkey FROM (SELECT customer.c_custkey, customer.c_name FROM (SELECT customer.c_custkey, customer.c_name FROM (SELECT __source.c_custkey AS c_custkey, __source.c_name AS c_name FROM customer AS __source) AS customer) AS customer) AS customer RIGHT OUTER JOIN (SELECT __source.o_custkey AS o_custkey, __source.o_orderkey AS o_orderkey FROM orders AS __source) AS orders ON customer.c_custkey = orders.o_custkey) AS __relation__1 ON __rel_0k6o7o475hglv.__rel_0k6o7o475hglv__c_custkey = __relation__1.o_orderkey) AS __relation__2) AS orders");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_calculated_fields_through_relationships_to_two_models() -> Result<()> {
+        let result =
+            plan_relationship_alias("select customer_name, profile_sex from orders")
+                .await?;
+        assert_snapshot!(result, @r#"SELECT orders.customer_name, orders.profile_sex FROM (SELECT __relation__2.c_name AS customer_name, __relation__2.__rel_1mqt9c2cxfm32__p_sex AS profile_sex FROM (SELECT __rel_1mqt9c2cxfm32.__rel_1mqt9c2cxfm32__p_custkey AS __rel_1mqt9c2cxfm32__p_custkey, __rel_1mqt9c2cxfm32.__rel_1mqt9c2cxfm32__p_sex AS __rel_1mqt9c2cxfm32__p_sex, __relation__1.c_custkey AS c_custkey, __relation__1.c_name AS c_name, __relation__1.o_custkey AS o_custkey FROM (SELECT "profile".p_custkey AS __rel_1mqt9c2cxfm32__p_custkey, "profile".p_sex AS __rel_1mqt9c2cxfm32__p_sex FROM (SELECT "profile".p_custkey, "profile".p_sex FROM (SELECT __source.p_custkey AS p_custkey, __source.p_sex AS p_sex FROM "profile" AS __source) AS "profile") AS "profile") AS __rel_1mqt9c2cxfm32 RIGHT OUTER JOIN (SELECT customer.c_custkey AS c_custkey, customer.c_name AS c_name, orders.o_custkey AS o_custkey FROM (SELECT customer.c_custkey, customer.c_name FROM (SELECT customer.c_custkey, customer.c_name FROM (SELECT __source.c_custkey AS c_custkey, __source.c_name AS c_name FROM customer AS __source) AS customer) AS customer) AS customer RIGHT OUTER JOIN (SELECT __source.o_custkey AS o_custkey FROM orders AS __source) AS orders ON customer.c_custkey = orders.o_custkey) AS __relation__1 ON __rel_1mqt9c2cxfm32.__rel_1mqt9c2cxfm32__p_custkey = __relation__1.o_custkey) AS __relation__2) AS orders"#);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_calculated_fields_through_paths_reaching_one_model() -> Result<()> {
+        // profile and customer.profile are both named after the models they reach but are two joins, so each
+        // is joined under its path; so is customer_o_orderkey.profile, below an aliased step.
+        let result = plan_relationship_alias(
+            "select profile_sex, customer_profile_sex, sex_by_key from orders",
+        )
+        .await?;
+        assert_snapshot!(result, @r#"SELECT orders.profile_sex, orders.customer_profile_sex, orders.sex_by_key FROM (SELECT __relation__5.__rel_3o3btcnfu8zti__p_sex AS customer_profile_sex, __relation__5.__rel_1mqt9c2cxfm32__p_sex AS profile_sex, __relation__5.__rel_0keehvhxiwg5d__p_sex AS sex_by_key FROM (SELECT __relation__4.__rel_0k6o7o475hglv__c_custkey AS __rel_0k6o7o475hglv__c_custkey, __rel_0keehvhxiwg5d.__rel_0keehvhxiwg5d__p_custkey AS __rel_0keehvhxiwg5d__p_custkey, __rel_0keehvhxiwg5d.__rel_0keehvhxiwg5d__p_sex AS __rel_0keehvhxiwg5d__p_sex, __relation__4.__rel_1mqt9c2cxfm32__p_custkey AS __rel_1mqt9c2cxfm32__p_custkey, __relation__4.__rel_1mqt9c2cxfm32__p_sex AS __rel_1mqt9c2cxfm32__p_sex, __relation__4.__rel_3o3btcnfu8zti__p_custkey AS __rel_3o3btcnfu8zti__p_custkey, __relation__4.__rel_3o3btcnfu8zti__p_sex AS __rel_3o3btcnfu8zti__p_sex, __relation__4.c_custkey AS c_custkey, __relation__4.o_custkey AS o_custkey, __relation__4.o_orderkey AS o_orderkey FROM (SELECT "profile".p_custkey AS __rel_0keehvhxiwg5d__p_custkey, "profile".p_sex AS __rel_0keehvhxiwg5d__p_sex FROM (SELECT "profile".p_custkey, "profile".p_sex FROM (SELECT __source.p_custkey AS p_custkey, __source.p_sex AS p_sex FROM "profile" AS __source) AS "profile") AS "profile") AS __rel_0keehvhxiwg5d RIGHT OUTER JOIN (SELECT __rel_0k6o7o475hglv.__rel_0k6o7o475hglv__c_custkey AS __rel_0k6o7o475hglv__c_custkey, __relation__3.__rel_1mqt9c2cxfm32__p_custkey AS __rel_1mqt9c2cxfm32__p_custkey, __relation__3.__rel_1mqt9c2cxfm32__p_sex AS __rel_1mqt9c2cxfm32__p_sex, __relation__3.__rel_3o3btcnfu8zti__p_custkey AS __rel_3o3btcnfu8zti__p_custkey, __relation__3.__rel_3o3btcnfu8zti__p_sex AS __rel_3o3btcnfu8zti__p_sex, __relation__3.c_custkey AS c_custkey, __relation__3.o_custkey AS o_custkey, __relation__3.o_orderkey AS o_orderkey FROM (SELECT customer.c_custkey AS __rel_0k6o7o475hglv__c_custkey FROM (SELECT customer.c_custkey FROM (SELECT __source.c_custkey AS c_custkey FROM customer AS __source) AS customer) AS customer) AS __rel_0k6o7o475hglv RIGHT OUTER JOIN (SELECT __relation__2.__rel_1mqt9c2cxfm32__p_custkey AS __rel_1mqt9c2cxfm32__p_custkey, __relation__2.__rel_1mqt9c2cxfm32__p_sex AS __rel_1mqt9c2cxfm32__p_sex, __rel_3o3btcnfu8zti.__rel_3o3btcnfu8zti__p_custkey AS __rel_3o3btcnfu8zti__p_custkey, __rel_3o3btcnfu8zti.__rel_3o3btcnfu8zti__p_sex AS __rel_3o3btcnfu8zti__p_sex, __relation__2.c_custkey AS c_custkey, __relation__2.o_custkey AS o_custkey, __relation__2.o_orderkey AS o_orderkey FROM (SELECT "profile".p_custkey AS __rel_3o3btcnfu8zti__p_custkey, "profile".p_sex AS __rel_3o3btcnfu8zti__p_sex FROM (SELECT "profile".p_custkey, "profile".p_sex FROM (SELECT __source.p_custkey AS p_custkey, __source.p_sex AS p_sex FROM "profile" AS __source) AS "profile") AS "profile") AS __rel_3o3btcnfu8zti RIGHT OUTER JOIN (SELECT __relation__1.__rel_1mqt9c2cxfm32__p_custkey AS __rel_1mqt9c2cxfm32__p_custkey, __relation__1.__rel_1mqt9c2cxfm32__p_sex AS __rel_1mqt9c2cxfm32__p_sex, customer.c_custkey AS c_custkey, __relation__1.o_custkey AS o_custkey, __relation__1.o_orderkey AS o_orderkey FROM (SELECT customer.c_custkey FROM (SELECT customer.c_custkey FROM (SELECT __source.c_custkey AS c_custkey FROM customer AS __source) AS customer) AS customer) AS customer RIGHT OUTER JOIN (SELECT __rel_1mqt9c2cxfm32.__rel_1mqt9c2cxfm32__p_custkey AS __rel_1mqt9c2cxfm32__p_custkey, __rel_1mqt9c2cxfm32.__rel_1mqt9c2cxfm32__p_sex AS __rel_1mqt9c2cxfm32__p_sex, orders.o_custkey AS o_custkey, orders.o_orderkey AS o_orderkey FROM (SELECT "profile".p_custkey AS __rel_1mqt9c2cxfm32__p_custkey, "profile".p_sex AS __rel_1mqt9c2cxfm32__p_sex FROM (SELECT "profile".p_custkey, "profile".p_sex FROM (SELECT __source.p_custkey AS p_custkey, __source.p_sex AS p_sex FROM "profile" AS __source) AS "profile") AS "profile") AS __rel_1mqt9c2cxfm32 RIGHT OUTER JOIN (SELECT __source.o_custkey AS o_custkey, __source.o_orderkey AS o_orderkey FROM orders AS __source) AS orders ON __rel_1mqt9c2cxfm32.__rel_1mqt9c2cxfm32__p_custkey = orders.o_custkey) AS __relation__1 ON customer.c_custkey = __relation__1.o_custkey) AS __relation__2 ON __rel_3o3btcnfu8zti.__rel_3o3btcnfu8zti__p_custkey = __relation__2.c_custkey) AS __relation__3 ON __rel_0k6o7o475hglv.__rel_0k6o7o475hglv__c_custkey = __relation__3.o_orderkey) AS __relation__4 ON __rel_0keehvhxiwg5d.__rel_0keehvhxiwg5d__p_custkey = __relation__4.__rel_0k6o7o475hglv__c_custkey) AS __relation__5) AS orders"#);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_calculated_field_reads_calculated_field_through_renamed_relationship(
+    ) -> Result<()> {
+        let result =
+            plan_relationship_alias("select custkey_plus_by_key from orders").await?;
+        assert_snapshot!(result, @"SELECT orders.custkey_plus_by_key FROM (SELECT __relation__1.__rel_0k6o7o475hglv__custkey_plus AS custkey_plus_by_key FROM (SELECT __rel_0k6o7o475hglv.__rel_0k6o7o475hglv__c_custkey AS __rel_0k6o7o475hglv__c_custkey, __rel_0k6o7o475hglv.__rel_0k6o7o475hglv__custkey_plus AS __rel_0k6o7o475hglv__custkey_plus, orders.o_orderkey AS o_orderkey FROM (SELECT customer.c_custkey AS __rel_0k6o7o475hglv__c_custkey, customer.custkey_plus AS __rel_0k6o7o475hglv__custkey_plus FROM (SELECT customer.c_custkey, customer.c_custkey + 1 AS custkey_plus FROM (SELECT __source.c_custkey AS c_custkey FROM customer AS __source) AS customer) AS customer) AS __rel_0k6o7o475hglv RIGHT OUTER JOIN (SELECT __source.o_orderkey AS o_orderkey FROM orders AS __source) AS orders ON __rel_0k6o7o475hglv.__rel_0k6o7o475hglv__c_custkey = orders.o_orderkey) AS __relation__1) AS orders");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_calculated_field_through_three_relationships() -> Result<()> {
+        // Every step after an aliased one is aliased too, and each renames its columns.
+        let result =
+            plan_relationship_alias("select customer_name_via_profile from orders")
+                .await?;
+        assert_snapshot!(result, @r#"SELECT orders.customer_name_via_profile FROM (SELECT __relation__3.__rel_0ex978uj0l8fp__c_name AS customer_name_via_profile FROM (SELECT __rel_0ex978uj0l8fp.__rel_0ex978uj0l8fp__c_custkey AS __rel_0ex978uj0l8fp__c_custkey, __rel_0ex978uj0l8fp.__rel_0ex978uj0l8fp__c_name AS __rel_0ex978uj0l8fp__c_name, __relation__2.__rel_0k6o7o475hglv__c_custkey AS __rel_0k6o7o475hglv__c_custkey, __relation__2.__rel_0keehvhxiwg5d__p_custkey AS __rel_0keehvhxiwg5d__p_custkey, __relation__2.o_orderkey AS o_orderkey FROM (SELECT customer.c_custkey AS __rel_0ex978uj0l8fp__c_custkey, customer.c_name AS __rel_0ex978uj0l8fp__c_name FROM (SELECT customer.c_custkey, customer.c_name FROM (SELECT __source.c_custkey AS c_custkey, __source.c_name AS c_name FROM customer AS __source) AS customer) AS customer) AS __rel_0ex978uj0l8fp RIGHT OUTER JOIN (SELECT __relation__1.__rel_0k6o7o475hglv__c_custkey AS __rel_0k6o7o475hglv__c_custkey, __rel_0keehvhxiwg5d.__rel_0keehvhxiwg5d__p_custkey AS __rel_0keehvhxiwg5d__p_custkey, __relation__1.o_orderkey AS o_orderkey FROM (SELECT "profile".p_custkey AS __rel_0keehvhxiwg5d__p_custkey FROM (SELECT "profile".p_custkey FROM (SELECT __source.p_custkey AS p_custkey FROM "profile" AS __source) AS "profile") AS "profile") AS __rel_0keehvhxiwg5d RIGHT OUTER JOIN (SELECT __rel_0k6o7o475hglv.__rel_0k6o7o475hglv__c_custkey AS __rel_0k6o7o475hglv__c_custkey, orders.o_orderkey AS o_orderkey FROM (SELECT customer.c_custkey AS __rel_0k6o7o475hglv__c_custkey FROM (SELECT customer.c_custkey FROM (SELECT __source.c_custkey AS c_custkey FROM customer AS __source) AS customer) AS customer) AS __rel_0k6o7o475hglv RIGHT OUTER JOIN (SELECT __source.o_orderkey AS o_orderkey FROM orders AS __source) AS orders ON __rel_0k6o7o475hglv.__rel_0k6o7o475hglv__c_custkey = orders.o_orderkey) AS __relation__1 ON __rel_0keehvhxiwg5d.__rel_0keehvhxiwg5d__p_custkey = __relation__1.__rel_0k6o7o475hglv__c_custkey) AS __relation__2 ON __rel_0ex978uj0l8fp.__rel_0ex978uj0l8fp__c_custkey = __relation__2.__rel_0keehvhxiwg5d__p_custkey) AS __relation__3) AS orders"#);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_nested_calculated_field_and_direct_path_reach_one_model() -> Result<()>
+    {
+        // customer.profile_sex joins profile inside customer's own plan, so it does not share the join of
+        // orders.profile.
+        let result =
+            plan_relationship_alias("select nested_profile_sex, profile_sex from orders")
+                .await?;
+        assert_snapshot!(result, @r#"SELECT orders.nested_profile_sex, orders.profile_sex FROM (SELECT __relation__2.profile_sex AS nested_profile_sex, __relation__2.__rel_1mqt9c2cxfm32__p_sex AS profile_sex FROM (SELECT __relation__1.__rel_1mqt9c2cxfm32__p_custkey AS __rel_1mqt9c2cxfm32__p_custkey, __relation__1.__rel_1mqt9c2cxfm32__p_sex AS __rel_1mqt9c2cxfm32__p_sex, customer.c_custkey AS c_custkey, customer.profile_sex AS profile_sex, __relation__1.o_custkey AS o_custkey FROM (SELECT customer.c_custkey, customer.profile_sex FROM (SELECT __relation__1.c_custkey AS c_custkey, __relation__1.p_sex AS profile_sex FROM (SELECT customer.c_custkey AS c_custkey, "profile".p_custkey AS p_custkey, "profile".p_sex AS p_sex FROM (SELECT "profile".p_custkey, "profile".p_sex FROM (SELECT "profile".p_custkey, "profile".p_sex FROM (SELECT __source.p_custkey AS p_custkey, __source.p_sex AS p_sex FROM "profile" AS __source) AS "profile") AS "profile") AS "profile" RIGHT OUTER JOIN (SELECT __source.c_custkey AS c_custkey FROM customer AS __source) AS customer ON "profile".p_custkey = customer.c_custkey) AS __relation__1) AS customer) AS customer RIGHT OUTER JOIN (SELECT __rel_1mqt9c2cxfm32.__rel_1mqt9c2cxfm32__p_custkey AS __rel_1mqt9c2cxfm32__p_custkey, __rel_1mqt9c2cxfm32.__rel_1mqt9c2cxfm32__p_sex AS __rel_1mqt9c2cxfm32__p_sex, orders.o_custkey AS o_custkey FROM (SELECT "profile".p_custkey AS __rel_1mqt9c2cxfm32__p_custkey, "profile".p_sex AS __rel_1mqt9c2cxfm32__p_sex FROM (SELECT "profile".p_custkey, "profile".p_sex FROM (SELECT __source.p_custkey AS p_custkey, __source.p_sex AS p_sex FROM "profile" AS __source) AS "profile") AS "profile") AS __rel_1mqt9c2cxfm32 RIGHT OUTER JOIN (SELECT __source.o_custkey AS o_custkey FROM orders AS __source) AS orders ON __rel_1mqt9c2cxfm32.__rel_1mqt9c2cxfm32__p_custkey = orders.o_custkey) AS __relation__1 ON customer.c_custkey = __relation__1.o_custkey) AS __relation__2) AS orders"#);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_calculated_fields_through_non_ascii_relationship_columns() -> Result<()>
+    {
+        // The alias and the renamed columns come from the relationship column's name, so they are quoted
+        // like any other identifier.
+        let result = plan_relationship_alias(r#"select "客戶名稱" from orders"#).await?;
+        assert_snapshot!(result, @r#"SELECT orders."客戶名稱" FROM (SELECT __relation__1.__rel_2ki7c7h8ccsod__c_name AS "客戶名稱" FROM (SELECT __rel_2ki7c7h8ccsod.__rel_2ki7c7h8ccsod__c_custkey AS __rel_2ki7c7h8ccsod__c_custkey, __rel_2ki7c7h8ccsod.__rel_2ki7c7h8ccsod__c_name AS __rel_2ki7c7h8ccsod__c_name, orders.o_orderkey AS o_orderkey FROM (SELECT customer.c_custkey AS __rel_2ki7c7h8ccsod__c_custkey, customer.c_name AS __rel_2ki7c7h8ccsod__c_name FROM (SELECT customer.c_custkey, customer.c_name FROM (SELECT __source.c_custkey AS c_custkey, __source.c_name AS c_name FROM customer AS __source) AS customer) AS customer) AS __rel_2ki7c7h8ccsod RIGHT OUTER JOIN (SELECT __source.o_orderkey AS o_orderkey FROM orders AS __source) AS orders ON __rel_2ki7c7h8ccsod.__rel_2ki7c7h8ccsod__c_custkey = orders.o_orderkey) AS __relation__1) AS orders"#);
+        let unquoted =
+            plan_relationship_alias(r#"select "客戶名稱_無引號" from orders"#).await?;
+        assert_eq!(
+            unquoted.replace("客戶名稱_無引號", "客戶名稱"),
+            result,
+            "an unquoted path plans like a quoted one"
+        );
+        let result = plan_relationship_alias(r#"select "客戶性別" from orders"#).await?;
+        assert_snapshot!(result, @r#"SELECT orders."客戶性別" FROM (SELECT __relation__2.__rel_3dsvei4v86iiv__p_sex AS "客戶性別" FROM (SELECT __relation__1.__rel_2ki7c7h8ccsod__c_custkey AS __rel_2ki7c7h8ccsod__c_custkey, __rel_3dsvei4v86iiv.__rel_3dsvei4v86iiv__p_custkey AS __rel_3dsvei4v86iiv__p_custkey, __rel_3dsvei4v86iiv.__rel_3dsvei4v86iiv__p_sex AS __rel_3dsvei4v86iiv__p_sex, __relation__1.o_orderkey AS o_orderkey FROM (SELECT "profile".p_custkey AS __rel_3dsvei4v86iiv__p_custkey, "profile".p_sex AS __rel_3dsvei4v86iiv__p_sex FROM (SELECT "profile".p_custkey, "profile".p_sex FROM (SELECT __source.p_custkey AS p_custkey, __source.p_sex AS p_sex FROM "profile" AS __source) AS "profile") AS "profile") AS __rel_3dsvei4v86iiv RIGHT OUTER JOIN (SELECT __rel_2ki7c7h8ccsod.__rel_2ki7c7h8ccsod__c_custkey AS __rel_2ki7c7h8ccsod__c_custkey, orders.o_orderkey AS o_orderkey FROM (SELECT customer.c_custkey AS __rel_2ki7c7h8ccsod__c_custkey FROM (SELECT customer.c_custkey FROM (SELECT __source.c_custkey AS c_custkey FROM customer AS __source) AS customer) AS customer) AS __rel_2ki7c7h8ccsod RIGHT OUTER JOIN (SELECT __source.o_orderkey AS o_orderkey FROM orders AS __source) AS orders ON __rel_2ki7c7h8ccsod.__rel_2ki7c7h8ccsod__c_custkey = orders.o_orderkey) AS __relation__1 ON __rel_3dsvei4v86iiv.__rel_3dsvei4v86iiv__p_custkey = __relation__1.__rel_2ki7c7h8ccsod__c_custkey) AS __relation__2) AS orders"#);
+        let result =
+            plan_relationship_alias("select name_by_spaced_key from orders").await?;
+        assert_snapshot!(result, @"SELECT orders.name_by_spaced_key FROM (SELECT __relation__1.__rel_1m8q1mkt7op49__c_name AS name_by_spaced_key FROM (SELECT __rel_1m8q1mkt7op49.__rel_1m8q1mkt7op49__c_custkey AS __rel_1m8q1mkt7op49__c_custkey, __rel_1m8q1mkt7op49.__rel_1m8q1mkt7op49__c_name AS __rel_1m8q1mkt7op49__c_name, orders.o_orderkey AS o_orderkey FROM (SELECT customer.c_custkey AS __rel_1m8q1mkt7op49__c_custkey, customer.c_name AS __rel_1m8q1mkt7op49__c_name FROM (SELECT customer.c_custkey, customer.c_name FROM (SELECT __source.c_custkey AS c_custkey, __source.c_name AS c_name FROM customer AS __source) AS customer) AS customer) AS __rel_1m8q1mkt7op49 RIGHT OUTER JOIN (SELECT __source.o_orderkey AS o_orderkey FROM orders AS __source) AS orders ON __rel_1m8q1mkt7op49.__rel_1m8q1mkt7op49__c_custkey = orders.o_orderkey) AS __relation__1) AS orders");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_aggregate_over_two_to_many_paths_fails() -> Result<()> {
+        // Both paths would join before the group by, so each count would be multiplied by the other's rows.
+        plan_relationship_alias("select order_count, order_count_by_key from customer")
+            .await?;
+        let err = plan_relationship_alias("select both_order_counts from customer")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("calculated field both_order_counts aggregates through two to-many relationship paths, customer.orders and customer.orders_c_custkey; use one calculated field per path"),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_relationship_column_named_like_a_path_plans_its_own_join() -> Result<()>
+    {
+        // The column customer_o_orderkey__profile and the path customer_o_orderkey.profile once came out with
+        // the same alias, the path joined by `__`. Path aliases are hashes of the path now, so each is its own
+        // join.
+        let result =
+            plan_relationship_alias("select sex_by_key, colliding_sex from orders")
+                .await?;
+        let aliases: HashSet<_> = generated_relation_aliases(&result).collect();
+        // customer_o_orderkey, customer_o_orderkey.profile, customer_o_orderkey__profile
+        assert_eq!(aliases.len(), 3, "{result}");
+        Ok(())
+    }
+
+    /// The path aliases a plan joins under, each once.
+    fn generated_relation_aliases(sql: &str) -> impl Iterator<Item = String> + '_ {
+        sql.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|word| word.starts_with("__rel_"))
+            .map(|word| word[.."__rel_".len() + 13].to_string())
+    }
+
+    #[tokio::test]
+    async fn test_deep_non_ascii_relationship_path_identifiers_fit_identifier_limits(
+    ) -> Result<()> {
+        // Five CJK relationship columns: joined by `__`, the path would be a 62-byte alias with 73-byte renamed
+        // columns. Postgres truncates identifiers past 63 bytes and Oracle before 12.2 refuses them past 30.
+        const LIMIT: usize = 30;
+        let analyzed_mdl = relationship_alias_mdl()?;
+        let result =
+            plan_relationship_alias(r#"select "深層客戶名稱" from orders"#).await?;
+
+        let manifest = &analyzed_mdl.wren_mdl().manifest;
+        let original: HashSet<&str> = manifest
+            .models
+            .iter()
+            .flat_map(|m| {
+                std::iter::once(m.name()).chain(m.columns.iter().map(|c| c.name()))
+            })
+            .collect();
+        let dialect = GenericDialect {};
+        let words: Vec<String> = Tokenizer::new(&dialect, &result)
+            .tokenize()
+            .unwrap()
+            .into_iter()
+            .filter_map(|token| match token {
+                Token::Word(word) => Some(word.value),
+                _ => None,
+            })
+            .collect();
+        for word in &words {
+            if original.contains(word.as_str()) {
+                continue;
+            }
+            // A renamed column is the alias, `__` and the original column name, which may be long already.
+            let generated = match word.strip_prefix("__rel_").map(|_| word.split_at(19)) {
+                Some((alias, rest)) if !rest.is_empty() => {
+                    let column = rest.strip_prefix("__").unwrap_or_else(|| {
+                        panic!("{word} is neither an alias nor a renamed column")
+                    });
+                    assert!(original.contains(column), "{word} renames no column");
+                    &word[..alias.len() + 2]
+                }
+                _ => word.as_str(),
+            };
+            assert!(
+                generated.len() <= LIMIT,
+                "{generated} is {} bytes: {result}",
+                generated.len()
+            );
+        }
+        // orders.客戶, then each of the four steps after it.
+        let aliases: HashSet<_> = generated_relation_aliases(&result).collect();
+        assert_eq!(aliases.len(), 5, "{result}");
+        assert!(
+            !result.contains("客戶檔案") && !result.contains("檔案客戶"),
+            "no relationship column name is part of an identifier: {result}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_to_many_calculation_through_renamed_relationship_column() -> Result<()>
+    {
+        let result = plan_relationship_alias(
+            "select order_count, order_count_by_key from customer",
+        )
+        .await?;
+        assert_snapshot!(result, @"SELECT customer.order_count, customer.order_count_by_key FROM (SELECT __relation__2.order_count AS order_count, __relation__2.order_count_by_key AS order_count_by_key FROM (SELECT __relation__1.__column__1 AS __column__1, __relation__1.__column__2 AS __column__2, __relation__1.order_count AS order_count, order_count_by_key.c_custkey AS __column__3, order_count_by_key.order_count_by_key AS order_count_by_key FROM (SELECT __relation__1.c_custkey AS c_custkey, count(__relation__1.__rel_101hu8sh51gp7__o_orderkey) AS order_count_by_key FROM (SELECT __rel_101hu8sh51gp7.__rel_101hu8sh51gp7__o_orderkey AS __rel_101hu8sh51gp7__o_orderkey, customer.c_custkey AS c_custkey FROM (SELECT orders.o_orderkey AS __rel_101hu8sh51gp7__o_orderkey FROM (SELECT orders.o_orderkey FROM (SELECT __source.o_orderkey AS o_orderkey FROM orders AS __source) AS orders) AS orders) AS __rel_101hu8sh51gp7 RIGHT OUTER JOIN (SELECT __source.c_custkey AS c_custkey FROM customer AS __source) AS customer ON __rel_101hu8sh51gp7.__rel_101hu8sh51gp7__o_orderkey = customer.c_custkey) AS __relation__1 GROUP BY __relation__1.c_custkey) AS order_count_by_key RIGHT OUTER JOIN (SELECT customer.c_custkey AS __column__1, order_count.c_custkey AS __column__2, order_count.order_count AS order_count FROM (SELECT __relation__1.c_custkey AS c_custkey, count(__relation__1.o_orderkey) AS order_count FROM (SELECT customer.c_custkey AS c_custkey, orders.o_custkey AS o_custkey, orders.o_orderkey AS o_orderkey FROM (SELECT orders.o_custkey, orders.o_orderkey FROM (SELECT orders.o_custkey, orders.o_orderkey FROM (SELECT __source.o_custkey AS o_custkey, __source.o_orderkey AS o_orderkey FROM orders AS __source) AS orders) AS orders) AS orders RIGHT OUTER JOIN (SELECT __source.c_custkey AS c_custkey FROM customer AS __source) AS customer ON orders.o_custkey = customer.c_custkey) AS __relation__1 GROUP BY __relation__1.c_custkey) AS order_count RIGHT OUTER JOIN (SELECT __source.c_custkey AS c_custkey FROM customer AS __source) AS customer ON order_count.c_custkey = customer.c_custkey) AS __relation__1 ON order_count_by_key.c_custkey = __relation__1.__column__1) AS __relation__2) AS customer");
         Ok(())
     }
 
@@ -2388,7 +2679,7 @@ mod test {
         let sql = "SELECT order_id, customer_name FROM orders";
         assert_snapshot!(
             transform_sql_with_ctx(&ctx, Arc::clone(&analyzed_mdl), &[], Arc::new(HashMap::new()), sql).await?,
-            @r#"SELECT orders.order_id, orders.customer_name FROM (SELECT __relation__1."name" AS customer_name, __relation__1.order_id AS order_id FROM (SELECT customers.customer_id AS __column__1, customers."name" AS "name", orders.customer_id AS __column__2, orders.order_id AS order_id FROM (SELECT customers.customer_id, customers."name" FROM (SELECT customers.customer_id, customers."name" FROM (SELECT __source.customer_id AS customer_id, __source."name" AS "name" FROM customers AS __source) AS customers) AS customers) AS customers RIGHT OUTER JOIN (SELECT __source.customer_id AS customer_id, __source.order_id AS order_id FROM orders AS __source) AS orders ON customers.customer_id = orders.customer_id) AS __relation__1) AS orders"#
+            @r#"SELECT orders.order_id, orders.customer_name FROM (SELECT __relation__1.__rel_0wqgc02o2b94a__name AS customer_name, __relation__1.order_id AS order_id FROM (SELECT __rel_0wqgc02o2b94a.__rel_0wqgc02o2b94a__customer_id AS __rel_0wqgc02o2b94a__customer_id, __rel_0wqgc02o2b94a.__rel_0wqgc02o2b94a__name AS __rel_0wqgc02o2b94a__name, orders.customer_id AS customer_id, orders.order_id AS order_id FROM (SELECT customers.customer_id AS __rel_0wqgc02o2b94a__customer_id, customers."name" AS __rel_0wqgc02o2b94a__name FROM (SELECT customers.customer_id, customers."name" FROM (SELECT __source.customer_id AS customer_id, __source."name" AS "name" FROM customers AS __source) AS customers) AS customers) AS __rel_0wqgc02o2b94a RIGHT OUTER JOIN (SELECT __source.customer_id AS customer_id, __source.order_id AS order_id FROM orders AS __source) AS orders ON __rel_0wqgc02o2b94a.__rel_0wqgc02o2b94a__customer_id = orders.customer_id) AS __relation__1) AS orders"#
         );
         Ok(())
     }
@@ -3255,10 +3546,9 @@ mod test {
     ///     No field named __relation__1.<col_from_second_relationship>
     ///
     /// because only the first relationship's columns ended up in the
-    /// projection. `merge_graph` now dedupes nodes/edges by `Dataset`, the base
-    /// model is added conditionally, and `with_chain` prefers an edge from the
-    /// previously visited node (falling back to the start node) so star
-    /// fan-outs across multiple relationships plan correctly.
+    /// projection. `merge_graph` now keys nodes by relation alias, so the base
+    /// model is one node, and `with_chain` joins every edge after its parent,
+    /// so star fan-outs across multiple relationships plan correctly.
     #[tokio::test]
     async fn test_multiple_relationship_calculated_columns() -> Result<()> {
         let ctx = create_wren_ctx(None, None);
@@ -3388,7 +3678,7 @@ mod test {
 
     /// `orders` reaches `addresses` through two relationships, one per role
     /// (role-playing dimension). `with_primary_key` decides whether `orders`
-    /// has a primary key to join a separately planned column back on.
+    /// has a primary key.
     fn role_playing_manifest(with_primary_key: bool) -> Manifest {
         let mut orders = ModelBuilder::new("orders")
             .table_reference("orders")
@@ -3458,8 +3748,15 @@ mod test {
     /// Plan `sql` against [`role_playing_manifest`] and run the planned SQL on
     /// two orders shipped to one city and billed to another.
     async fn plan_and_run_role_playing_sql(sql: &str) -> Result<(String, String)> {
+        plan_and_run_role_playing_sql_with(sql, true).await
+    }
+
+    async fn plan_and_run_role_playing_sql_with(
+        sql: &str,
+        with_primary_key: bool,
+    ) -> Result<(String, String)> {
         let analyzed_mdl = Arc::new(AnalyzedWrenMDL::analyze(
-            role_playing_manifest(true),
+            role_playing_manifest(with_primary_key),
             Arc::new(HashMap::default()),
             Mode::Unparse,
         )?);
@@ -3521,7 +3818,7 @@ mod test {
             "SELECT shipping_city, billing_city FROM orders",
         )
         .await?;
-        assert_snapshot!(planned, @r#"SELECT orders.shipping_city, orders.billing_city FROM (SELECT __relation__2.billing_city AS billing_city, __relation__2.city AS shipping_city FROM (SELECT __relation__1.address_id AS address_id, __relation__1.city AS city, billing_city.billing_city AS billing_city, billing_city.order_id AS __column__1, __relation__1.order_id AS __column__2, __relation__1.shipping_address_id AS shipping_address_id FROM (SELECT __relation__1.order_id AS order_id, __relation__1.city AS billing_city FROM (SELECT addresses.address_id AS address_id, addresses.city AS city, orders.billing_address_id AS billing_address_id, orders.order_id AS order_id FROM (SELECT addresses.address_id, addresses.city FROM (SELECT addresses.address_id, addresses.city FROM (SELECT __source.address_id AS address_id, __source.city AS city FROM addresses AS __source) AS addresses) AS addresses) AS addresses RIGHT OUTER JOIN (SELECT __source.billing_address_id AS billing_address_id, __source.order_id AS order_id FROM orders AS __source) AS orders ON addresses.address_id = orders.billing_address_id) AS __relation__1) AS billing_city RIGHT OUTER JOIN (SELECT addresses.address_id AS address_id, addresses.city AS city, orders.order_id AS order_id, orders.shipping_address_id AS shipping_address_id FROM (SELECT addresses.address_id, addresses.city FROM (SELECT addresses.address_id, addresses.city FROM (SELECT __source.address_id AS address_id, __source.city AS city FROM addresses AS __source) AS addresses) AS addresses) AS addresses RIGHT OUTER JOIN (SELECT __source.order_id AS order_id, __source.shipping_address_id AS shipping_address_id FROM orders AS __source) AS orders ON addresses.address_id = orders.shipping_address_id) AS __relation__1 ON billing_city.order_id = __relation__1.order_id) AS __relation__2) AS orders"#);
+        assert_snapshot!(planned, @"SELECT orders.shipping_city, orders.billing_city FROM (SELECT __relation__2.__rel_0pxgsz947lsll__city AS billing_city, __relation__2.__rel_2d286yph9yz29__city AS shipping_city FROM (SELECT __rel_0pxgsz947lsll.__rel_0pxgsz947lsll__address_id AS __rel_0pxgsz947lsll__address_id, __rel_0pxgsz947lsll.__rel_0pxgsz947lsll__city AS __rel_0pxgsz947lsll__city, __relation__1.__rel_2d286yph9yz29__address_id AS __rel_2d286yph9yz29__address_id, __relation__1.__rel_2d286yph9yz29__city AS __rel_2d286yph9yz29__city, __relation__1.billing_address_id AS billing_address_id, __relation__1.shipping_address_id AS shipping_address_id FROM (SELECT addresses.address_id AS __rel_0pxgsz947lsll__address_id, addresses.city AS __rel_0pxgsz947lsll__city FROM (SELECT addresses.address_id, addresses.city FROM (SELECT __source.address_id AS address_id, __source.city AS city FROM addresses AS __source) AS addresses) AS addresses) AS __rel_0pxgsz947lsll RIGHT OUTER JOIN (SELECT __rel_2d286yph9yz29.__rel_2d286yph9yz29__address_id AS __rel_2d286yph9yz29__address_id, __rel_2d286yph9yz29.__rel_2d286yph9yz29__city AS __rel_2d286yph9yz29__city, orders.billing_address_id AS billing_address_id, orders.shipping_address_id AS shipping_address_id FROM (SELECT addresses.address_id AS __rel_2d286yph9yz29__address_id, addresses.city AS __rel_2d286yph9yz29__city FROM (SELECT addresses.address_id, addresses.city FROM (SELECT __source.address_id AS address_id, __source.city AS city FROM addresses AS __source) AS addresses) AS addresses) AS __rel_2d286yph9yz29 RIGHT OUTER JOIN (SELECT __source.billing_address_id AS billing_address_id, __source.shipping_address_id AS shipping_address_id FROM orders AS __source) AS orders ON __rel_2d286yph9yz29.__rel_2d286yph9yz29__address_id = orders.shipping_address_id) AS __relation__1 ON __rel_0pxgsz947lsll.__rel_0pxgsz947lsll__address_id = __relation__1.billing_address_id) AS __relation__2) AS orders");
         assert_snapshot!(result, @r#"
         +---------------+--------------+
         | shipping_city | billing_city |
@@ -3559,25 +3856,21 @@ mod test {
     /// so two relationships between the same models keep failing loudly
     /// instead of silently reusing one join.
     #[tokio::test]
-    async fn test_role_playing_relationships_without_primary_key_fail() -> Result<()> {
-        let analyzed_mdl = Arc::new(AnalyzedWrenMDL::analyze(
-            role_playing_manifest(false),
-            Arc::new(HashMap::default()),
-            Mode::Unparse,
-        )?);
-        let error = transform_sql_with_ctx(
-            &create_wren_ctx(None, None),
-            Arc::clone(&analyzed_mdl),
-            &[],
-            Arc::new(HashMap::new()),
-            "SELECT shipping_city, billing_city FROM orders",
+    async fn test_role_playing_relationships_without_primary_key() -> Result<()> {
+        // Each relationship is joined under its own alias, so no join back on a primary key is needed.
+        let (_, result) = plan_and_run_role_playing_sql_with(
+            "SELECT order_id, shipping_city, billing_city FROM orders",
+            false,
         )
-        .await
-        .expect_err("two relationships without a primary key must not plan");
-        assert!(
-            error.to_string().contains("require distinct join aliases"),
-            "{error}"
-        );
+        .await?;
+        assert_snapshot!(result, @r#"
+        +----------+---------------+--------------+
+        | order_id | shipping_city | billing_city |
+        +----------+---------------+--------------+
+        | 1        | Taipei        | Osaka        |
+        | 2        | Osaka         | Lyon         |
+        +----------+---------------+--------------+
+        "#);
         Ok(())
     }
 
