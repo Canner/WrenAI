@@ -140,11 +140,16 @@ impl RelationChain {
     ) -> Result<Self> {
         let mut relation_chain = source;
 
+        // Expand each node once. A back edge is still collected, so a graph that is not a tree is refused below
+        // instead of looping here.
         let mut queue = VecDeque::from([start]);
+        let mut expanded = HashSet::from([start]);
         let mut edges = vec![];
         while let Some(node) = queue.pop_front() {
             for edge in directed_graph.edges_directed(node, Direction::Outgoing) {
-                queue.push_back(edge.target());
+                if expanded.insert(edge.target()) {
+                    queue.push_back(edge.target());
+                }
                 edges.push(edge.id());
             }
         }
@@ -468,5 +473,57 @@ impl RelationChain {
                 Ok((Some(generated), None, columns))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::RelationChain;
+    use crate::mdl::builder::ModelBuilder;
+    use crate::mdl::lineage::{DatasetLink, RelationNode};
+    use crate::mdl::manifest::JoinType;
+    use crate::mdl::{AnalyzedWrenMDL, Dataset};
+    use datafusion::logical_expr::LogicalPlanBuilder;
+    use petgraph::Graph;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn test_with_chain_refuses_a_cycle() {
+        let node = |name: &str| {
+            RelationNode::new(
+                Dataset::Model(ModelBuilder::new(name).build()),
+                name.to_string(),
+                vec![],
+            )
+        };
+        let link = || DatasetLink {
+            join_type: JoinType::ManyToOne,
+            condition: "a.id = b.id".to_string(),
+        };
+        let mut graph = Graph::new();
+        let a = graph.add_node(node("a"));
+        let b = graph.add_node(node("b"));
+        graph.add_edge(a, b, link());
+        graph.add_edge(b, a, link());
+
+        let session_state = datafusion::prelude::SessionContext::new().state_ref();
+        let source =
+            RelationChain::Start(LogicalPlanBuilder::empty(false).build().unwrap());
+        let Err(err) = RelationChain::with_chain(
+            source,
+            a,
+            graph,
+            &HashMap::new(),
+            Arc::new(AnalyzedWrenMDL::default()),
+            session_state,
+            Arc::new(HashMap::new()),
+        ) else {
+            panic!("a cyclic relation graph should not be joined");
+        };
+        assert!(
+            err.to_string().contains("relation graph is not a tree"),
+            "{err}"
+        );
     }
 }

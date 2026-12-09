@@ -1155,6 +1155,77 @@ mod test {
     }
 
     #[tokio::test]
+    async fn test_unsupported_join_condition_fails_only_where_planned() -> Result<()> {
+        let manifest = ManifestBuilder::new()
+            .catalog("wren")
+            .schema("test")
+            .model(
+                ModelBuilder::new("orders")
+                    .table_reference("orders")
+                    .column(ColumnBuilder::new("order_id", "int").build())
+                    .column(ColumnBuilder::new("customer_id", "int").build())
+                    .column(
+                        ColumnBuilder::new_relationship("buyer", "customers", "orders_buyer")
+                            .build(),
+                    )
+                    .column(
+                        ColumnBuilder::new_calculated("buyer_name", "string")
+                            .expression("buyer.name")
+                            .build(),
+                    )
+                    .primary_key("order_id")
+                    .build(),
+            )
+            .model(
+                ModelBuilder::new("customers")
+                    .table_reference("customers")
+                    .column(ColumnBuilder::new("customer_id", "int").build())
+                    .column(ColumnBuilder::new("name", "string").build())
+                    .primary_key("customer_id")
+                    .build(),
+            )
+            .relationship(
+                RelationshipBuilder::new("orders_buyer")
+                    .model("orders")
+                    .model("customers")
+                    .join_type(JoinType::ManyToOne)
+                    .condition(
+                        "orders.customer_id = customers.customer_id OR orders.order_id = customers.customer_id",
+                    )
+                    .build(),
+            )
+            .build();
+        let analyzed_mdl = Arc::new(AnalyzedWrenMDL::analyze(
+            manifest,
+            Arc::new(HashMap::default()),
+            Mode::Unparse,
+        )?);
+        let plan = |sql: &'static str| {
+            let analyzed_mdl = Arc::clone(&analyzed_mdl);
+            async move {
+                transform_sql_with_ctx(
+                    &create_wren_ctx(None, None),
+                    analyzed_mdl,
+                    &[],
+                    Arc::new(HashMap::new()),
+                    sql,
+                )
+                .await
+            }
+        };
+        plan("SELECT order_id FROM orders").await?;
+        let err = plan("SELECT buyer_name FROM orders")
+            .await
+            .expect_err("the join needs a conjunction of equalities");
+        assert!(
+            err.to_string()
+                .contains("Join condition must be a conjunction of column equalities"),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_calculated_field_through_renamed_relationship_column() -> Result<()> {
         // customer_o_orderkey reaches customer, but is not named after it: customer is joined under the column.
         let result =

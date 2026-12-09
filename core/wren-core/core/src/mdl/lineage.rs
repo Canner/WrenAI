@@ -324,8 +324,15 @@ impl Lineage {
                 &value,
                 &alias,
                 source_column,
+                &mut HashSet::new(),
             )?;
-            consume_pending_field(mdl, &mut required_fields_map, value, source_column)?;
+            consume_pending_field(
+                mdl,
+                &mut required_fields_map,
+                value,
+                source_column,
+                &mut HashSet::new(),
+            )?;
         }
 
         Ok(RequiredInfo {
@@ -336,12 +343,23 @@ impl Lineage {
     }
 }
 
+/// A calculated field reached again while its own fields are being resolved reads itself. Its relationship
+/// path can still be acyclic, as `a.total = b.a.total` joins `a` again under the alias of the path `b.a`.
+fn enter_pending_field(expanding: &mut HashSet<Column>, value: &Column) -> Result<()> {
+    if !expanding.insert(value.clone()) {
+        return plan_err!("cyclic dependency detected: {}", value);
+    }
+    Ok(())
+}
+
 fn consume_pending_field(
     mdl: &WrenMDL,
     required_fields_map: &mut HashMap<Column, HashSet<Column>>,
     value: Column,
     source_column: &Column,
+    expanding: &mut HashSet<Column>,
 ) -> Result<()> {
+    enter_pending_field(expanding, &value)?;
     let Some(fields) = required_fields_map.get_mut(&value) else {
         return plan_err!("pending field not found: {}", value);
     };
@@ -350,7 +368,7 @@ fn consume_pending_field(
             return plan_err!("source column not found: {}", field);
         };
         if source_column_ref.column.is_calculated {
-            consume_pending_field(mdl, required_fields_map, field, &value)?;
+            consume_pending_field(mdl, required_fields_map, field, &value, expanding)?;
         } else {
             required_fields_map
                 .entry(source_column.clone())
@@ -358,6 +376,7 @@ fn consume_pending_field(
                 .insert(field);
         }
     }
+    expanding.remove(&value);
     Ok(())
 }
 
@@ -369,7 +388,9 @@ fn consume_pending_relation_field(
     value: &Column,
     alias: &str,
     source_column: &Column,
+    expanding: &mut HashSet<Column>,
 ) -> Result<()> {
+    enter_pending_field(expanding, value)?;
     let Some(fields) = relation_fields_map.get(value).cloned() else {
         return plan_err!("pending field not found: {}", value);
     };
@@ -393,6 +414,7 @@ fn consume_pending_relation_field(
                 &field.column,
                 &field_alias,
                 value,
+                expanding,
             )?;
         } else {
             relation_fields_map
@@ -401,6 +423,7 @@ fn consume_pending_relation_field(
                 .insert(RelationField::new(field_alias, field.column));
         }
     }
+    expanding.remove(value);
     Ok(())
 }
 
@@ -717,7 +740,12 @@ impl DatasetLink {
                 quoted(&scope.column_name(name))
             ))
         };
-        let condition = collect_join_keys(&self.condition)?
+        // A condition that is not a conjunction of equalities is kept as written: the join that needs it
+        // parses it again when planned and reports it there, so a field no query reads does not fail analysis.
+        let Ok(keys) = collect_join_keys(&self.condition) else {
+            return Ok(self);
+        };
+        let condition = keys
             .iter()
             .map(|(l, r)| Ok(format!("{} = {}", alias_key(l)?, alias_key(r)?)))
             .collect::<Result<Vec<_>>>()?
@@ -1240,6 +1268,92 @@ mod test {
                 .contains("self relationship is not supported"),
             "{err}"
         );
+    }
+
+    /// `a` and `b` point at each other, through relationship columns named after the models they reach.
+    fn reciprocal_manifest(calculated: (&str, &str)) -> crate::mdl::manifest::Manifest {
+        ManifestBuilder::new()
+            .model(
+                model_a()
+                    .column(ColumnBuilder::new_relationship("b", "b", "a_b").build())
+                    .column(
+                        ColumnBuilder::new(calculated.0, "varchar")
+                            .calculated(true)
+                            .expression(calculated.1)
+                            .build(),
+                    )
+                    .build(),
+            )
+            .model(
+                model_b()
+                    .column(ColumnBuilder::new_relationship("a", "a", "a_b").build())
+                    .build(),
+            )
+            .relationship(
+                RelationshipBuilder::new("a_b")
+                    .model("a")
+                    .model("b")
+                    .join_type(JoinType::OneToOne)
+                    .condition("a.id = b.a1")
+                    .build(),
+            )
+            .build()
+    }
+
+    #[test]
+    fn test_calculated_field_reading_itself_through_relationships_is_a_plan_error() {
+        // b.a joins a under its own alias, so the join graph has no cycle, but total still reads itself.
+        let wren_mdl = WrenMDL::new(reciprocal_manifest(("total", "b.a.total")));
+        let Err(err) = crate::mdl::lineage::Lineage::new(&wren_mdl) else {
+            panic!("a calculated field reading itself should not be analyzed");
+        };
+        assert!(
+            err.to_string().contains("cyclic dependency detected"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_calculated_field_through_a_path_back_to_its_model() -> Result<()> {
+        let wren_mdl = WrenMDL::new(reciprocal_manifest(("back_a1", "b.a.a1")));
+        let lineage = crate::mdl::lineage::Lineage::new(&wren_mdl)?;
+        let back_a1 = Column::from_qualified_name("wrenai.public.a.back_a1");
+        assert!(
+            lineage.relation_fields_map.contains_key(&back_a1),
+            "{:?}",
+            lineage.relation_fields_map.keys()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_unsupported_join_condition_is_not_checked_until_planned() -> Result<()> {
+        // buyer is not named after b, so its path is aliased and the condition is rewritten to the alias. The
+        // condition is not a conjunction of equalities; the join that needs it reports that when planned.
+        let manifest = ManifestBuilder::new()
+            .model(
+                model_a()
+                    .column(ColumnBuilder::new_relationship("buyer", "b", "a_b").build())
+                    .column(
+                        ColumnBuilder::new("buyer_b1", "varchar")
+                            .calculated(true)
+                            .expression("buyer.b1")
+                            .build(),
+                    )
+                    .build(),
+            )
+            .model(model_b().build())
+            .relationship(
+                RelationshipBuilder::new("a_b")
+                    .model("a")
+                    .model("b")
+                    .join_type(JoinType::ManyToOne)
+                    .condition("a.a1 = b.a1 OR a.id = b.id")
+                    .build(),
+            )
+            .build();
+        crate::mdl::lineage::Lineage::new(&WrenMDL::new(manifest))?;
+        Ok(())
     }
 
     #[test]
