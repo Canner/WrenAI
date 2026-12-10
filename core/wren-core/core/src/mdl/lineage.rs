@@ -666,33 +666,67 @@ fn relation_alias_conflicts(mdl: &WrenMDL, model: &str) -> Result<HashSet<String
         .collect())
 }
 
-/// See [RelationScope::column_name].
+/// The most bytes a column renamed by [aliased_column_name] takes, as many as a relation alias may: Oracle
+/// before 12.2 refuses identifiers past 30 bytes, and Postgres truncates them past 63, which made two renamed
+/// columns that differ only past the 63rd byte one ambiguous column.
+pub(crate) const RELATION_COLUMN_NAME_LIMIT: usize = 30;
+const RELATION_COLUMN_HASH_DIGITS: usize = RELATION_COLUMN_NAME_LIMIT
+    - RELATION_PATH_ALIAS_PREFIX.len()
+    - RELATION_PATH_ALIAS_DIGITS
+    - 2;
+
+/// See [RelationScope::column_name]. Under an alias, a column is renamed `<alias>__<column>` when that is shorter
+/// than [RELATION_COLUMN_NAME_LIMIT], and `<alias>__` and base-36 digits of a hash of the column otherwise, which
+/// is exactly the limit. The two forms differ in length, so they never meet; two columns of one model that hash
+/// alike are refused by [aliased_column_names].
+///
+/// The name depends on the alias and the column only, so the lineage, the planner and the rewrite of an
+/// expression name a column alike without sharing state. The model's own name of a renamed column is read back
+/// from the map [aliased_column_names] builds, never from the renamed column itself.
 pub(crate) fn aliased_column_name(alias: &str, model: &str, column: &str) -> String {
     if alias == model {
-        column.to_string()
-    } else {
-        format!("{alias}__{column}")
+        return column.to_string();
     }
+    let readable = format!("{alias}__{column}");
+    if readable.len() < RELATION_COLUMN_NAME_LIMIT {
+        return readable;
+    }
+    let mut hash = Fnv1a::default();
+    hash.write(column.as_bytes());
+    let digits = base36(
+        hash.finish() % 36u64.pow(RELATION_COLUMN_HASH_DIGITS as u32),
+        RELATION_COLUMN_HASH_DIGITS,
+    );
+    debug_assert_eq!(
+        alias.len() + 2 + digits.len(),
+        RELATION_COLUMN_NAME_LIMIT,
+        "{alias} is not a relation path alias"
+    );
+    format!("{alias}__{digits}")
 }
 
-/// Reverses [aliased_column_name].
-pub(crate) fn unaliased_column_name<'a>(
+/// The names `columns` of `model` take joined under `alias`, each with the model's own name of it, in the
+/// order given. Fails if two columns would take one name.
+pub(crate) fn aliased_column_names<'a>(
     alias: &str,
     model: &str,
-    column: &'a str,
-) -> &'a str {
-    if alias == model {
-        column
-    } else {
-        let unaliased = column
-            .strip_prefix(alias)
-            .and_then(|c| c.strip_prefix("__"));
-        debug_assert!(
-            unaliased.is_some(),
-            "{column} is not a column renamed under {alias}"
-        );
-        unaliased.unwrap_or(column)
-    }
+    columns: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<(String, &'a str)>> {
+    let mut seen: HashMap<String, &str> = HashMap::new();
+    columns
+        .into_iter()
+        .map(|column| {
+            let name = aliased_column_name(alias, model, column);
+            if let Some(other) = seen.insert(name.clone(), column) {
+                if other != column {
+                    return plan_err!(
+                        "Columns '{other}' and '{column}' of model '{model}' are both named '{name}' when joined as '{alias}'"
+                    );
+                }
+            }
+            Ok((name, column))
+        })
+        .collect()
 }
 
 #[derive(PartialEq, Eq, Hash, Debug, Clone)]
