@@ -57,6 +57,11 @@ _UNAVAILABLE_CODES = frozenset({210, 211, 230, 235, 305, 410, 420, 425, 427, 510
 # Refused by the broker rather than wrong: access denied (180) and too many
 # requests (429).
 _REFUSED_CODES = frozenset({180, 429})
+# The codes that mean the SQL itself is wrong: parsing (150), a missing or
+# disabled table (190, 191), validation (700), an unknown column (710) and
+# planning (720). Other failures, such as resource limits (245), internal
+# errors (450) or a cancelled query (503), are not fixed by rewriting the SQL.
+_INVALID_SQL_CODES = frozenset({150, 190, 191, 700, 710, 720})
 
 # How much of an HTTP error body goes into the error message.
 _MAX_ERROR_BODY = 500
@@ -64,6 +69,19 @@ _MAX_ERROR_BODY = 500
 # Longer than Pinot's default query timeout (10 seconds), so that a slow query
 # fails with Pinot's own timeout error rather than on the client first.
 _DEFAULT_TIMEOUT_S = 60.0
+# With a timeoutMs query option, the client waits this much longer than it.
+_TIMEOUT_MARGIN_S = 10.0
+
+# Flags in a broker response that mean the rows are incomplete. Pinot still
+# answers HTTP 200 with no exception, so without these checks a GROUP BY that
+# hit numGroupsLimit, or a join cut off by joinOverflowMode=BREAK, would come
+# back as if it were the whole result.
+_PARTIAL_RESULT_FLAGS = (
+    "partialResult",
+    "numGroupsLimitReached",
+    "maxRowsInJoinReached",
+    "maxRowsInWindowReached",
+)
 
 
 def _arrow_type(pinot_type: str | None) -> pa.DataType:
@@ -181,11 +199,27 @@ def _query_options(connection_info) -> dict[str, str]:
     return options
 
 
+def _client_timeout(options: dict[str, str]) -> float:
+    """Seconds the client waits: past timeoutMs when it is set, so that Pinot's
+    own timeout error arrives first."""
+    raw = next(
+        (value for key, value in options.items() if key.lower() == "timeoutms"), None
+    )
+    try:
+        timeout_ms = float(raw) if raw is not None else None
+    except ValueError:
+        # Pinot rejects the option itself, with a clearer message.
+        timeout_ms = None
+    if timeout_ms is None or not timeout_ms > 0:
+        return _DEFAULT_TIMEOUT_S
+    return timeout_ms / 1000 + _TIMEOUT_MARGIN_S
+
+
 def _build_client_kwargs(connection_info) -> dict:
     scheme = "https" if connection_info.secure else "http"
     kwargs: dict = {
         "base_url": f"{scheme}://{connection_info.host}:{int(connection_info.port)}",
-        "timeout": _DEFAULT_TIMEOUT_S,
+        "timeout": _client_timeout(_query_options(connection_info)),
         "headers": {"Content-Type": "application/json"},
     }
     if connection_info.user:
@@ -214,11 +248,12 @@ class PinotConnector(ConnectorABC):
     def _error(self, code: int | None, message: str, sql: str, phase: ErrorPhase):
         if code in _TIMEOUT_CODES:
             return TimeoutError(message)
-        error_code = (
-            ErrorCode.GET_CONNECTION_ERROR
-            if code in _UNAVAILABLE_CODES or code in _REFUSED_CODES
-            else ErrorCode.INVALID_SQL
-        )
+        if code in _INVALID_SQL_CODES:
+            error_code = ErrorCode.INVALID_SQL
+        elif code in _UNAVAILABLE_CODES or code in _REFUSED_CODES:
+            error_code = ErrorCode.GET_CONNECTION_ERROR
+        else:
+            error_code = ErrorCode.GENERIC_EXTERNAL_ERROR
         return WrenError(error_code, message, phase=phase, metadata={DIALECT_SQL: sql})
 
     def _execute(self, sql: str, phase: ErrorPhase) -> pa.Table:
@@ -257,6 +292,18 @@ class PinotConnector(ConnectorABC):
             first = exceptions[0]
             raise self._error(
                 first.get("errorCode"), first.get("message", str(first)), sql, phase
+            )
+        reached = [flag for flag in _PARTIAL_RESULT_FLAGS if data.get(flag) is True]
+        if reached:
+            raise WrenError(
+                ErrorCode.GENERIC_EXTERNAL_ERROR,
+                "Pinot returned a partial result ("
+                + ", ".join(reached)
+                + "), so the rows would be incomplete. Raise the limit it hit "
+                "(for example the numGroupsLimit, maxRowsInJoin or "
+                "maxRowsInWindow query option) or narrow the query.",
+                phase=phase,
+                metadata={DIALECT_SQL: sql},
             )
         return _build_arrow_table(data.get("resultTable") or {})
 

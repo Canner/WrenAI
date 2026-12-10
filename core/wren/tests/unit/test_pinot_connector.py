@@ -169,6 +169,21 @@ def test_client_kwargs() -> None:
     }
 
 
+@pytest.mark.parametrize(
+    ("query_options", "expected"),
+    [
+        (None, pinot_connector._DEFAULT_TIMEOUT_S),
+        ({"timeoutMs": "120000"}, 130.0),
+        ({"TIMEOUTMS": "5000"}, 15.0),
+        ({"timeoutMs": "soon"}, pinot_connector._DEFAULT_TIMEOUT_S),
+        ({"timeoutMs": "0"}, pinot_connector._DEFAULT_TIMEOUT_S),
+    ],
+)
+def test_client_timeout_follows_timeout_ms(query_options, expected) -> None:
+    kwargs = pinot_connector._build_client_kwargs(_info(query_options=query_options))
+    assert kwargs["timeout"] == expected
+
+
 def test_default_database_sends_no_header() -> None:
     kwargs = pinot_connector._build_client_kwargs(_info(database="default"))
     assert "database" not in kwargs["headers"]
@@ -441,8 +456,9 @@ def test_dry_run_uses_explain() -> None:
     assert sent[0]["sql"] == "EXPLAIN PLAN FOR SELECT n FROM t"
 
 
-def test_sql_errors_are_invalid_sql() -> None:
-    connector, _ = _connector(_pinot_error(710))
+@pytest.mark.parametrize("code", [150, 190, 191, 700, 710, 720])
+def test_sql_errors_are_invalid_sql(code: int) -> None:
+    connector, _ = _connector(_pinot_error(code))
     with pytest.raises(WrenError) as exc:
         connector.query("SELECT nope FROM t")
     assert exc.value.error_code == ErrorCode.INVALID_SQL
@@ -469,6 +485,59 @@ def test_refused_query_is_not_invalid_sql(code: int) -> None:
         connector.query("SELECT n FROM t")
     assert exc.value.error_code == ErrorCode.GET_CONNECTION_ERROR
     assert "boom" in str(exc.value)
+
+
+@pytest.mark.parametrize("code", [160, 200, 245, 450, 503, 1000])
+def test_execution_errors_are_not_invalid_sql(code: int) -> None:
+    # 245 resource limit, 450 internal, 503 cancelled: rewriting the SQL
+    # would not help.
+    connector, _ = _connector(_pinot_error(code))
+    with pytest.raises(WrenError) as exc:
+        connector.query("SELECT n FROM t")
+    assert exc.value.error_code == ErrorCode.GENERIC_EXTERNAL_ERROR
+    assert "boom" in str(exc.value)
+
+
+def _flagged(**flags):
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = _result(["n"], ["LONG"], [[1]])
+        body.update(exceptions=[], **flags)
+        return httpx.Response(200, json=body)
+
+    return handler
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        {"partialResult": True, "numGroupsLimitReached": True},
+        {"partialResult": True},
+        {"numGroupsLimitReached": True},
+        {"partialResult": True, "maxRowsInJoinReached": True},
+        {"maxRowsInWindowReached": True},
+    ],
+)
+def test_partial_result_is_an_error(flags: dict) -> None:
+    # Pinot answers HTTP 200 with no exception when it cuts a result short.
+    connector, _ = _connector(_flagged(**flags))
+    with pytest.raises(WrenError) as exc:
+        connector.query("SELECT n, count(*) FROM t GROUP BY n")
+    assert exc.value.error_code == ErrorCode.GENERIC_EXTERNAL_ERROR
+    assert exc.value.phase == ErrorPhase.SQL_EXECUTION
+    for flag in flags:
+        assert flag in str(exc.value)
+
+
+def test_complete_result_with_flags_false() -> None:
+    connector, _ = _connector(
+        _flagged(
+            partialResult=False,
+            numGroupsLimitReached=False,
+            # Only a warning: the result is still complete.
+            numGroupsWarningLimitReached=True,
+        )
+    )
+    assert connector.query("SELECT n FROM t").column("n").to_pylist() == [1]
 
 
 def test_pinot_timeout_raises_timeout_error() -> None:

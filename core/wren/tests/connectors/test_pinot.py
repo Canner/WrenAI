@@ -10,7 +10,8 @@ dialect: SQL must be written the way Pinot spells it (``STDDEV_SAMP``,
 ``DISTINCTCOUNTHLL``, three-argument ``DATEDIFF``) and keep its standard
 meaning (``CONCAT``, ``STRPOS``), and Pinot's broker also accepts
 ``INSERT INTO ... FROM FILE``, which Wren must refuse. A small ``nullable``
-table, queried through the connector directly, checks NULL semantics, and a
+table, queried through the connector directly, checks NULL semantics, a GROUP BY
+past numGroupsLimit must fail rather than return some of the groups, and a
 ``mixed`` table with camelCase columns (as Pinot schemas often have) and a
 BIG_DECIMAL column is queried through a model.
 """
@@ -397,5 +398,34 @@ def test_null_handling(_pinot_endpoint) -> None:
         assert table.to_pylist() == [{"n": 3, "nv": 1, "nulls": 2}]
         values = connector.query("SELECT k, v FROM nullable ORDER BY k")
         assert values.column("v").to_pylist() == [10, None, None]
+    finally:
+        connector.close()
+
+
+def test_group_by_past_num_groups_limit_is_an_error(_pinot_endpoint) -> None:
+    # Pinot answers HTTP 200 with no exception when a GROUP BY hits
+    # numGroupsLimit, and only flags the result as partial.
+    from wren.connector.pinot import PinotConnector  # noqa: PLC0415
+    from wren.model import PinotConnectionInfo  # noqa: PLC0415
+
+    host, port = _pinot_endpoint
+    sql = "SELECT o_orderkey, COUNT(*) AS n FROM orders GROUP BY o_orderkey"
+    limited = PinotConnector(
+        PinotConnectionInfo.model_validate(
+            {"host": host, "port": str(port), "query_options": {"numGroupsLimit": "2"}}
+        )
+    )
+    try:
+        with pytest.raises(WrenError) as exc:
+            limited.query(sql)
+        assert exc.value.error_code == ErrorCode.GENERIC_EXTERNAL_ERROR
+        assert "numGroupsLimitReached" in str(exc.value)
+    finally:
+        limited.close()
+    connector = PinotConnector(
+        PinotConnectionInfo.model_validate({"host": host, "port": str(port)})
+    )
+    try:
+        assert connector.query(sql).num_rows > 2
     finally:
         connector.close()
