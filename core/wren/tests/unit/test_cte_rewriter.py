@@ -1436,6 +1436,51 @@ class TestDialectMapping:
         assert get_sqlglot_dialect(DataSource.local_file) == "duckdb"
 
 
+_EXTRACT_COLUMN_MANIFEST = {
+    "catalog": "wren",
+    "schema": "public",
+    "models": [
+        {
+            "name": "orders",
+            "tableReference": {"schema": "main", "table": "orders"},
+            "columns": [
+                {"name": "o_orderkey", "type": "integer"},
+                {"name": "o_orderdate", "type": "timestamp"},
+                {
+                    "name": "order_year",
+                    "type": "integer",
+                    "expression": "EXTRACT(YEAR FROM o_orderdate)",
+                    "isCalculated": True,
+                },
+            ],
+            "primaryKey": "o_orderkey",
+        }
+    ],
+}
+
+
+class TestDatePartRendering:
+    """wren-core plans ``EXTRACT(part FROM x)`` as ``date_part('PART', x)``.
+
+    Trino has no ``date_part`` function (#1559), so a model CTE planned for
+    Trino must render it as ``EXTRACT``. Other dialects keep ``date_part``.
+    """
+
+    @pytest.mark.parametrize("data_source", [DataSource.trino, DataSource.canner])
+    def test_trino_model_cte_renders_extract(self, data_source):
+        with WrenEngine(_b64(_EXTRACT_COLUMN_MANIFEST), data_source, {}) as engine:
+            planned_sql = engine.dry_plan("SELECT order_year FROM orders")
+        assert "date_part" not in planned_sql.lower()
+        assert "EXTRACT(YEAR FROM orders.o_orderdate) AS order_year" in planned_sql
+
+    def test_postgres_model_cte_keeps_date_part(self):
+        with WrenEngine(
+            _b64(_EXTRACT_COLUMN_MANIFEST), DataSource.postgres, {}
+        ) as engine:
+            planned_sql = engine.dry_plan("SELECT order_year FROM orders")
+        assert "DATE_PART('YEAR', orders.o_orderdate) AS order_year" in planned_sql
+
+
 # ---------------------------------------------------------------------------
 # Tests: case-insensitive column & model binding
 # ---------------------------------------------------------------------------

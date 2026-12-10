@@ -50,6 +50,25 @@ def get_sqlglot_dialect(data_source: DataSource) -> str:
     return _SQLGLOT_DIALECT_MAP.get(data_source, data_source.name)
 
 
+# wren-core unparses ``EXTRACT(part FROM x)`` as ``date_part('PART', x)`` for
+# data sources without a dialect override in wren-core's ``inner_dialect.rs``.
+# Trino has no ``date_part`` function and rejects it with FUNCTION_NOT_FOUND.
+_DATE_PART_AS_EXTRACT_DIALECTS = frozenset({"trino"})
+
+
+def _date_part_to_extract(ast: exp.Expression) -> None:
+    """Rewrite engine-emitted ``date_part('PART', x)`` to ``EXTRACT(PART FROM x)``."""
+    for fn in list(ast.find_all(exp.Anonymous)):
+        args = fn.expressions
+        if (
+            fn.name.lower() == "date_part"
+            and len(args) == 2
+            and isinstance(args[0], exp.Literal)
+            and args[0].is_string
+        ):
+            fn.replace(exp.Extract(this=exp.var(args[0].name), expression=args[1]))
+
+
 # sqlglot dialects whose *physical column names* are case-sensitive — i.e. the
 # backing database can hold two columns differing only in case (``Year`` and
 # ``year``) and address them via quoting. Only these allow a model to declare
@@ -1185,6 +1204,8 @@ class CTERewriter:
             expanded = self.session_context.transform_sql(model_sql)
 
             expanded_ast = parse_one(expanded, dialect="wren")
+            if self.dialect in _DATE_PART_AS_EXTRACT_DIALECTS:
+                _date_part_to_extract(expanded_ast)
             # wren-core emits ``SELECT "<m>".col FROM (...) AS "<m>"`` using
             # the model name as the outermost subquery alias. Wrapping that
             # in ``WITH "<m>" AS (...)`` makes ``"<m>".col`` ambiguous to
