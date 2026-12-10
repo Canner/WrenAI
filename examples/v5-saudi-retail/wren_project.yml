@@ -1,0 +1,11 @@
+schema_version: 5
+name: saudi_retail
+version: "1.0"
+
+# Wren Engine namespace (NOT your database's catalog/schema).
+# The DuckDB file saudi_retail.duckdb is attached as catalog "saudi_retail";
+# see each model's table_reference.
+catalog: wren
+schema: public
+
+data_source: duckdb
