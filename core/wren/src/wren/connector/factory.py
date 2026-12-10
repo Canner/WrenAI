@@ -24,6 +24,7 @@ _REGISTRY: dict[DataSource, str] = {
     DataSource.trino: "wren.connector.trino",
     DataSource.clickhouse: "wren.connector.clickhouse",
     DataSource.oracle: "wren.connector.oracle",
+    DataSource.pinot: "wren.connector.pinot",
     DataSource.snowflake: "wren.connector.snowflake",
     DataSource.athena: "wren.connector.athena",
 }

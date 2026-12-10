@@ -524,6 +524,7 @@ _VALID_DIALECTS = {
     "mssql",
     "mysql",
     "oracle",
+    "pinot",
     "postgres",
     "redshift",
     "s3_file",

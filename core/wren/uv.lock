@@ -3687,6 +3687,7 @@ all = [
     { name = "databricks-sql-connector" },
     { name = "google-auth" },
     { name = "google-cloud-bigquery" },
+    { name = "httpx" },
     { name = "inquirerpy" },
     { name = "jinja2" },
     { name = "lancedb" },
@@ -3753,6 +3754,9 @@ mysql = [
 oracle = [
     { name = "oracledb" },
 ]
+pinot = [
+    { name = "httpx" },
+]
 postgres = [
     { name = "psycopg", extra = ["binary"] },
 ]
@@ -3796,6 +3800,7 @@ requires-dist = [
     { name = "duckdb", specifier = ">=1.5.0" },
     { name = "google-auth", marker = "extra == 'bigquery'" },
     { name = "google-cloud-bigquery", marker = "extra == 'bigquery'", specifier = ">=3.40,<4" },
+    { name = "httpx", marker = "extra == 'pinot'", specifier = ">=0.27" },
     { name = "huggingface-hub", marker = "extra == 'memory-onnx'", specifier = ">=0.25" },
     { name = "inquirerpy", marker = "extra == 'interactive'", specifier = ">=0.3.4" },
     { name = "jinja2", marker = "extra == 'ui'", specifier = ">=3.1" },
@@ -3837,9 +3842,9 @@ requires-dist = [
     { name = "uvicorn", marker = "extra == 'ui'", specifier = ">=0.29" },
     { name = "wren-core-py", specifier = ">=0.8.3" },
     { name = "wrenai", extras = ["interactive", "ui"], marker = "extra == 'main'" },
-    { name = "wrenai", extras = ["postgres", "mysql", "bigquery", "snowflake", "clickhouse", "trino", "mssql", "databricks", "redshift", "athena", "oracle", "spark", "main", "memory", "mcp"], marker = "extra == 'all'" },
+    { name = "wrenai", extras = ["postgres", "mysql", "bigquery", "snowflake", "clickhouse", "trino", "mssql", "databricks", "redshift", "athena", "oracle", "pinot", "spark", "main", "memory", "mcp"], marker = "extra == 'all'" },
 ]
-provides-extras = ["postgres", "mysql", "bigquery", "snowflake", "clickhouse", "trino", "mssql", "databricks", "redshift", "spark", "athena", "oracle", "memory", "memory-onnx", "interactive", "ui", "mcp", "main", "all"]
+provides-extras = ["postgres", "mysql", "bigquery", "snowflake", "clickhouse", "trino", "mssql", "databricks", "redshift", "spark", "athena", "oracle", "pinot", "memory", "memory-onnx", "interactive", "ui", "mcp", "main", "all"]
 
 [package.metadata.requires-dev]
 dev = [

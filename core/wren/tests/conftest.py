@@ -22,6 +22,9 @@ def pytest_configure(config: pytest.Config) -> None:
         "markers", "starrocks: StarRocks connector tests — requires Docker"
     )
     config.addinivalue_line(
+        "markers", "pinot: Apache Pinot connector tests — requires Docker"
+    )
+    config.addinivalue_line(
         "markers", "snowflake: Snowflake connector tests — mocked, no Docker required"
     )
     config.addinivalue_line(

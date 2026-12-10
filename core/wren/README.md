@@ -271,6 +271,7 @@ dependencies change, re-run an install recipe first.
 | `just test-postgres` | PostgreSQL connector tests | Yes |
 | `just test-mysql` | MySQL connector tests | Yes |
 | `just test-starrocks` | StarRocks connector tests (needs the `mysql` extra) | Yes |
+| `just test-pinot` | Apache Pinot connector tests (needs the `pinot` extra) | Yes |
 | `just test` | All tests | Yes |
 
 Profile web tests (`test_profile_web.py`) require `wrenai[ui]`:
