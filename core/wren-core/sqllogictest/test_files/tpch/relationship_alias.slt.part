@@ -1,0 +1,27 @@
+# Two relationships from orders to customer, on o_custkey and on o_orderkey. Both keys match customers, but
+# different ones, so each calculated field must read its own join.
+
+# to-one: each name matches the customer its own key points to
+query BB
+select
+  sum(case when (w.customer_name is not distinct from c1.c_name)
+            and (w.customer_name_by_orderkey is not distinct from c2.c_name) then 0 else 1 end) = 0,
+  sum(case when w.customer_name_by_orderkey <> w.customer_name then 1 else 0 end) > 0
+from (select o_orderkey, customer_name, customer_name_by_orderkey from wrenai.public.orders) w
+join datafusion.public.orders o on w.o_orderkey = o.o_orderkey
+left join datafusion.public.customer c1 on o.o_custkey = c1.c_custkey
+left join datafusion.public.customer c2 on o.o_orderkey = c2.c_custkey;
+----
+true true
+
+# to-many: each count matches the orders its own key points to
+query BB
+select
+  sum(case when w.order_count = coalesce(e1.cnt, 0)
+            and w.order_count_by_orderkey = coalesce(e2.cnt, 0) then 0 else 1 end) = 0,
+  sum(case when w.order_count <> w.order_count_by_orderkey then 1 else 0 end) > 0
+from (select c_custkey, order_count, order_count_by_orderkey from wrenai.public.customer) w
+left join (select o_custkey as k, count(*) as cnt from datafusion.public.orders group by o_custkey) e1 on w.c_custkey = e1.k
+left join (select o_orderkey as k, count(*) as cnt from datafusion.public.orders group by o_orderkey) e2 on w.c_custkey = e2.k;
+----
+true true

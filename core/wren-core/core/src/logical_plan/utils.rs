@@ -1,4 +1,4 @@
-use crate::mdl::lineage::DatasetLink;
+use crate::mdl::lineage::{DatasetLink, RelationNode};
 use crate::mdl::manifest::Column;
 use crate::mdl::utils::quoted;
 use crate::mdl::{manifest::Model, WrenMDL};
@@ -333,7 +333,7 @@ pub fn from_qualified_name_str(
 }
 
 /// Use to print the graph for debugging purposes
-pub fn print_graph(graph: &Graph<Dataset, DatasetLink>) {
+pub fn print_graph(graph: &Graph<RelationNode, DatasetLink>) {
     let dot = Dot::with_config(graph, &[Config::EdgeNoLabel]);
     println!("graph: {dot:?}");
 }

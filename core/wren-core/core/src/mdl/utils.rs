@@ -14,6 +14,7 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use crate::logical_plan::utils::{from_qualified_name, try_map_data_type};
+use crate::mdl::lineage::{aliased_column_name, RelationScope};
 use crate::mdl::manifest::Model;
 use crate::mdl::{AnalyzedWrenMDL, ColumnReference, Dataset, SessionStateRef, WrenMDL};
 
@@ -176,45 +177,66 @@ pub fn create_wren_calculated_field_expr(
         return plan_err!("Required fields not found for {}", qualified_col);
     };
 
-    // collect all required models.
-    let models = required_fields
-        .iter()
-        .map(|c| &c.relation)
-        .filter(|r| r.is_some())
-        .map(|r| r.clone().unwrap().table().to_string())
-        .collect::<BTreeSet<_>>() // Collect into a BTreeSet to remove duplicates
-        .into_iter() // Convert BTreeSet back into an iterator
-        .map(|m| m.to_string())
-        .collect::<Vec<String>>();
+    let wren_mdl = analyzed_wren_mdl.wren_mdl();
+    // collect every relation the expression reads, each under the alias it is joined as.
+    let relations = analyzed_wren_mdl
+        .lineage
+        .relation_fields_map
+        .get(&qualified_col)
+        .into_iter()
+        .flatten()
+        .filter_map(|field| {
+            let model = field.column.relation.as_ref()?.table().to_string();
+            Some((field.alias.clone(), model))
+        })
+        .collect::<BTreeSet<_>>();
+    if relations.is_empty() && !required_fields.is_empty() {
+        return plan_err!("Relation aliases not found for {}", qualified_col);
+    }
     // Remove all relationship fields from the expression. Only keep the target expression and its source table.
     let expr = column_rf.column.expression.clone().unwrap();
-    let base_model = column_rf.dataset.name();
     let session_state = session_state.read();
     let mut expr = session_state
         .sql_to_expr(&expr, &session_state.config_options().sql_parser.dialect)?;
+    let source_model = column_rf.dataset.name().to_string();
+    let conflicts = analyzed_wren_mdl
+        .lineage
+        .relation_alias_conflicts
+        .get(&source_model)
+        .cloned()
+        .unwrap_or_default();
     let _ = visit_expressions_mut(&mut expr, |e| {
         if let CompoundIdentifier(ids) = e {
-            if let Some(resolved) =
-                resolve_relationship_path(&analyzed_wren_mdl.wren_mdl, base_model, ids)
-            {
-                *e = CompoundIdentifier(resolved);
-            } else {
-                let name_size = ids.len();
-                if name_size > 2 {
-                    let slice = &ids[name_size - 2..name_size];
-                    *e = CompoundIdentifier(slice.to_vec());
-                }
+            let name_size = ids.len();
+            // Every identifier but the last is a relationship column; a path that reaches its model under an
+            // alias (see RelationScope) reads the column the alias renames.
+            let scope = (name_size >= 2)
+                .then(|| {
+                    resolve_relation_scope(
+                        &wren_mdl,
+                        RelationScope::root(&source_model, Arc::clone(&conflicts)),
+                        &ids[..name_size - 1],
+                    )
+                })
+                .flatten()
+                .filter(|scope| scope.is_aliased());
+            if let Some(scope) = scope {
+                *e = CompoundIdentifier(vec![
+                    quoted_ident(&scope.alias),
+                    quoted_ident(&scope.column_name(&ids[name_size - 1].value)),
+                ]);
+            } else if name_size > 2 {
+                let slice = &ids[name_size - 2..name_size];
+                *e = CompoundIdentifier(slice.to_vec());
             }
         }
         ControlFlow::<()>::Continue(())
     });
 
-    let Some(schema) = models
+    let Some(schema) = relations
         .into_iter()
-        .map(|m| analyzed_wren_mdl.wren_mdl().get_model(&m))
-        .filter(|m| m.is_some())
-        .map(|m| Dataset::Model(m.unwrap()))
-        .map(|m| m.to_qualified_schema(true))
+        .filter_map(|(alias, model)| Some((alias, wren_mdl.get_model(&model)?)))
+        .map(|(alias, model)| relation_schema(&alias, model))
         .reduce(|acc, schema| acc?.join(&schema?))
         .transpose()?
     else {
@@ -223,48 +245,38 @@ pub fn create_wren_calculated_field_expr(
     session_state.create_logical_expr(&expr.to_string(), &schema)
 }
 
-/// Rewrite a relationship path so that it is qualified by the model the path lands on.
-///
-/// A relationship column is a handle whose name is local to the model declaring it, so a
-/// handle `customer` on `orders` may point at the model `customers`. The schema the
-/// expression is planned against is built from the lineage's required fields and is
-/// therefore qualified by model name, so each handle has to be translated to the model it
-/// resolves to. On `orders`, `customer.name` becomes `customers.name`.
-///
-/// Every component before the column is a handle on the model reached so far, the first
-/// one included: [`crate::mdl::lineage`] walks the path the same way and rejects a leading
-/// component that is not a column of the base model, so a path cannot arrive here carrying
-/// its own model as a qualifier. A handle that shares a name with the model declaring it
-/// is therefore still a handle.
-///
-/// Returns `None` when the path traverses no relationship, leaving the identifier alone.
-fn resolve_relationship_path(
+/// The scope reached by walking `path`, relationship columns from `root` on, or None when a step is not one.
+fn resolve_relation_scope(
     wren_mdl: &WrenMDL,
-    base_model: &str,
-    ids: &[Ident],
-) -> Option<Vec<Ident>> {
-    let (column, path) = ids.split_last()?;
-    if path.is_empty() {
-        return None;
-    }
-    let mut relation = base_model.to_string();
+    root: RelationScope,
+    path: &[Ident],
+) -> Option<RelationScope> {
+    let mut scope = root;
     for ident in path {
-        let column_ref = wren_mdl.get_column_reference(&from_qualified_name(
-            wren_mdl,
-            &relation,
-            &ident.value,
-        ))?;
-        let relationship =
-            wren_mdl.get_relationship(column_ref.column.relationship.as_ref()?)?;
-        // Resolve the related model the way [`crate::mdl::lineage`] does, so the qualifier
-        // matches the schema built from the required fields it collected.
-        relation = relationship
-            .models
-            .iter()
-            .find(|model| *model != &relation)?
-            .clone();
+        let column = wren_mdl.get_model(&scope.model)?.get_column(&ident.value)?;
+        let relationship = wren_mdl.get_relationship(column.relationship.as_ref()?)?;
+        let target = relationship.models.iter().find(|m| **m != scope.model)?;
+        scope = scope.step(wren_mdl, &ident.value, target);
     }
-    Some(vec![quoted_ident(&relation), column.clone()])
+    Some(scope)
+}
+
+/// The schema of `model` as joined under `alias`.
+fn relation_schema(alias: &str, model: Arc<Model>) -> Result<DFSchema> {
+    let fields: Vec<_> =
+        model
+            .get_physical_columns(true)
+            .iter()
+            .map(|c| {
+                Ok(to_field(c)?.with_name(aliased_column_name(
+                    alias,
+                    model.name(),
+                    c.name(),
+                )))
+            })
+            .collect::<Result<_>>()?;
+    let arrow_schema = datafusion::arrow::datatypes::Schema::new(fields);
+    DFSchema::try_from_qualified_schema(quoted(alias), &arrow_schema)
 }
 
 /// Create the Logical Expr for the remote column.
@@ -408,6 +420,7 @@ mod tests {
         ColumnBuilder, ManifestBuilder, ModelBuilder, RelationshipBuilder,
     };
     use crate::mdl::context::Mode;
+    use crate::mdl::lineage::RelationScope;
     use crate::mdl::manifest::Manifest;
     use crate::mdl::AnalyzedWrenMDL;
 
@@ -508,9 +521,31 @@ mod tests {
             Arc::clone(&analyzed_mdl),
             ctx.state_ref(),
         )?;
-        // qualified by the related model, not by the handle that reached it
-        assert_eq!(expr.to_string(), "customers.name");
+        // read from `customers`, joined under the alias of the path through the handle
+        let scope = RelationScope::root("orders", Default::default()).step(
+            &analyzed_mdl.wren_mdl,
+            "customer",
+            "customers",
+        );
+        assert!(scope.is_aliased());
+        assert_eq!(
+            expr.to_string(),
+            format!("{}.{}", scope.alias, scope.column_name("name"))
+        );
         Ok(())
+    }
+
+    /// The `column` of the model reached by walking `path`, handle and target model per step, from `orders`.
+    fn expected_path_column(
+        analyzed_mdl: &AnalyzedWrenMDL,
+        path: &[(&str, &str)],
+        column: &str,
+    ) -> String {
+        let scope = path.iter().fold(
+            RelationScope::root("orders", Default::default()),
+            |scope, (handle, target)| scope.step(&analyzed_mdl.wren_mdl, handle, target),
+        );
+        format!("{}.{}", scope.alias, scope.column_name(column))
     }
 
     /// A handle may share a name with the model that declares it. It is still a handle:
@@ -614,10 +649,20 @@ mod tests {
             .to_string())
         };
         // the leading `orders` is the handle declared on `orders`, not the model itself
-        assert_eq!(resolve("customer_name")?, "customers.name");
+        assert_eq!(
+            resolve("customer_name")?,
+            expected_path_column(&analyzed_mdl, &[("orders", "customers")], "name")
+        );
         // `customers` has a `name` of its own, so stopping a hop short would plan against
         // a real but wrong column rather than fail
-        assert_eq!(resolve("customer_city")?, "cities.name");
+        assert_eq!(
+            resolve("customer_city")?,
+            expected_path_column(
+                &analyzed_mdl,
+                &[("orders", "customers"), ("customers", "cities")],
+                "name"
+            )
+        );
         Ok(())
     }
 

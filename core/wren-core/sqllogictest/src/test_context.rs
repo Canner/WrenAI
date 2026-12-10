@@ -246,6 +246,30 @@ async fn register_ecommerce_mdl(
                         .expression(r#""Customers"."City""#)
                         .build(),
                 )
+                // A second relationship to Customers, so its column is not named after the model.
+                .column(
+                    ColumnBuilder::new_relationship(
+                        "Customers_order_id",
+                        "Customers",
+                        "Orders_customer_by_order_id",
+                    )
+                    .build(),
+                )
+                .column(
+                    ColumnBuilder::new_calculated("Customer_state_by_order_id", "varchar")
+                        .expression(r#""Customers_order_id"."State""#)
+                        .build(),
+                )
+                // The same relationship as Customers, under a non-ASCII column name.
+                .column(
+                    ColumnBuilder::new_relationship("客戶", "Customers", "Orders_customer")
+                        .build(),
+                )
+                .column(
+                    ColumnBuilder::new_calculated("客戶州別", "varchar")
+                        .expression(r#""客戶"."State""#)
+                        .build(),
+                )
                 .primary_key("Order_id")
                 .build(),
         )
@@ -255,6 +279,14 @@ async fn register_ecommerce_mdl(
                 .model("Customers")
                 .join_type(JoinType::ManyToOne)
                 .condition(r#""Orders"."Customer_id" = "Customers"."Id""#)
+                .build(),
+        )
+        .relationship(
+            RelationshipBuilder::new("Orders_customer_by_order_id")
+                .model("Orders")
+                .model("Customers")
+                .join_type(JoinType::ManyToOne)
+                .condition(r#""Orders"."Order_id" = "Customers"."Id""#)
                 .build(),
         )
         .relationship(
@@ -355,6 +387,32 @@ async fn register_tpch_mdl(
                 .column(ColumnBuilder::new("c_acctbal", "decimal").build())
                 .column(ColumnBuilder::new("c_mktsegment", "varchar").build())
                 .column(ColumnBuilder::new("c_comment", "varchar").build())
+                .column(
+                    ColumnBuilder::new_relationship(
+                        "orders",
+                        "orders",
+                        "orders_customer",
+                    )
+                    .build(),
+                )
+                .column(
+                    ColumnBuilder::new_relationship(
+                        "orders_by_orderkey",
+                        "orders",
+                        "orders_customer_by_orderkey",
+                    )
+                    .build(),
+                )
+                .column(
+                    ColumnBuilder::new_calculated("order_count", "bigint")
+                        .expression("count(orders.o_orderkey)")
+                        .build(),
+                )
+                .column(
+                    ColumnBuilder::new_calculated("order_count_by_orderkey", "bigint")
+                        .expression("count(orders_by_orderkey.o_orderkey)")
+                        .build(),
+                )
                 .primary_key("c_custkey")
                 .build(),
         )
@@ -371,7 +429,50 @@ async fn register_tpch_mdl(
                 .column(ColumnBuilder::new("o_clerk", "varchar").build())
                 .column(ColumnBuilder::new("o_shippriority", "int").build())
                 .column(ColumnBuilder::new("o_comment", "varchar").build())
+                // Two relationships to customer whose keys both match customers, with different ones.
+                .column(
+                    ColumnBuilder::new_relationship(
+                        "customer",
+                        "customer",
+                        "orders_customer",
+                    )
+                    .build(),
+                )
+                .column(
+                    ColumnBuilder::new_relationship(
+                        "customer_by_orderkey",
+                        "customer",
+                        "orders_customer_by_orderkey",
+                    )
+                    .build(),
+                )
+                .column(
+                    ColumnBuilder::new_calculated("customer_name", "varchar")
+                        .expression("customer.c_name")
+                        .build(),
+                )
+                .column(
+                    ColumnBuilder::new_calculated("customer_name_by_orderkey", "varchar")
+                        .expression("customer_by_orderkey.c_name")
+                        .build(),
+                )
                 .primary_key("o_orderkey")
+                .build(),
+        )
+        .relationship(
+            RelationshipBuilder::new("orders_customer")
+                .model("orders")
+                .model("customer")
+                .join_type(JoinType::ManyToOne)
+                .condition("orders.o_custkey = customer.c_custkey")
+                .build(),
+        )
+        .relationship(
+            RelationshipBuilder::new("orders_customer_by_orderkey")
+                .model("orders")
+                .model("customer")
+                .join_type(JoinType::ManyToOne)
+                .condition("orders.o_orderkey = customer.c_custkey")
                 .build(),
         )
         // Lineitem

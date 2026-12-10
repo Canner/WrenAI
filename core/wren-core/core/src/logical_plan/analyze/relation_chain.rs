@@ -5,7 +5,7 @@ use crate::logical_plan::analyze::plan::{
 use crate::logical_plan::analyze::relation_chain::RelationChain::Start;
 use crate::logical_plan::utils::create_schema;
 use crate::mdl::context::SessionPropertiesRef;
-use crate::mdl::lineage::DatasetLink;
+use crate::mdl::lineage::{DatasetLink, RelationNode};
 use crate::mdl::manifest::JoinType;
 use crate::mdl::utils::{collect_join_keys, qualify_name_from_column_name, quoted};
 use crate::mdl::Dataset;
@@ -21,8 +21,9 @@ use datafusion::logical_expr::{
     UserDefinedLogicalNodeCore,
 };
 use petgraph::graph::NodeIndex;
-use petgraph::Graph;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use petgraph::visit::EdgeRef;
+use petgraph::{Direction, Graph};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 const ALIAS: &str = "__relation_";
@@ -100,12 +101,13 @@ impl RelationChain {
         })))
     }
 
+    /// Join every dataset of `directed_graph` reachable from `start` onto `source`. Each join waits for its
+    /// parent's, so its condition finds the parent already joined whether the relations form a path or branch.
     #[allow(clippy::too_many_arguments)]
     pub fn with_chain(
         source: Self,
         start: NodeIndex,
-        iter: impl Iterator<Item = NodeIndex>,
-        directed_graph: Graph<Dataset, DatasetLink>,
+        directed_graph: Graph<RelationNode, DatasetLink>,
         model_required_fields: &HashMap<TableReference, BTreeSet<OrdExpr>>,
         analyzed_wren_mdl: Arc<AnalyzedWrenMDL>,
         session_state_ref: SessionStateRef,
@@ -114,7 +116,6 @@ impl RelationChain {
         Self::with_chain_with_access_control(
             source,
             start,
-            iter,
             directed_graph,
             model_required_fields,
             analyzed_wren_mdl,
@@ -129,8 +130,7 @@ impl RelationChain {
     pub fn with_chain_with_access_control(
         source: Self,
         start: NodeIndex,
-        iter: impl Iterator<Item = NodeIndex>,
-        directed_graph: Graph<Dataset, DatasetLink>,
+        directed_graph: Graph<RelationNode, DatasetLink>,
         model_required_fields: &HashMap<TableReference, BTreeSet<OrdExpr>>,
         analyzed_wren_mdl: Arc<AnalyzedWrenMDL>,
         session_state_ref: SessionStateRef,
@@ -139,34 +139,56 @@ impl RelationChain {
         access_scope: AccessScope,
     ) -> Result<Self> {
         let mut relation_chain = source;
-        // Track the most recently visited node so that we can walk both linear
-        // chains (A -> B -> C, where each link starts from the previously
-        // visited node) and star fan-outs (A -> B and A -> C, both starting
-        // from the base model). At each step we prefer an edge from the
-        // previous node; if none exists we fall back to an edge from the
-        // original starting node. This lets a single model project calculated
-        // columns that span multiple distinct relationships without truncating
-        // the join chain.
-        let mut prev = start;
 
-        for next in iter {
-            let target = directed_graph.node_weight(next).unwrap();
-            let link_index = directed_graph
-                .find_edge(prev, next)
-                .or_else(|| directed_graph.find_edge(start, next));
-            let Some(link_index) = link_index else {
-                break;
+        // Expand each node once. A back edge is still collected, so a graph that is not a tree is refused below
+        // instead of looping here.
+        let mut queue = VecDeque::from([start]);
+        let mut expanded = HashSet::from([start]);
+        let mut edges = vec![];
+        while let Some(node) = queue.pop_front() {
+            for edge in directed_graph.edges_directed(node, Direction::Outgoing) {
+                if expanded.insert(edge.target()) {
+                    queue.push_back(edge.target());
+                }
+                edges.push(edge.id());
+            }
+        }
+        // `edges_directed` yields the newest edge first; joining in insertion order keeps the plan stable.
+        edges.sort();
+        edges.dedup();
+        let mut ordered = vec![];
+        let mut joined = HashSet::from([start]);
+        while ordered.len() < edges.len() {
+            let before = ordered.len();
+            for edge in &edges {
+                let Some((source, target)) = directed_graph.edge_endpoints(*edge) else {
+                    return internal_err!("Edge not found");
+                };
+                if joined.contains(&source) && !joined.contains(&target) {
+                    joined.insert(target);
+                    ordered.push(*edge);
+                }
+            }
+            if ordered.len() == before {
+                return internal_err!("relation graph is not a tree");
+            }
+        }
+
+        for edge in ordered {
+            let Some((_, next)) = directed_graph.edge_endpoints(edge) else {
+                return internal_err!("Edge not found");
             };
-            let link = directed_graph.edge_weight(link_index).unwrap();
+            let node = &directed_graph[next];
+            let Dataset::Model(target_model) = &node.dataset;
+            let link = &directed_graph[edge];
             let target_ref = TableReference::full(
                 analyzed_wren_mdl.wren_mdl().catalog(),
                 analyzed_wren_mdl.wren_mdl().schema(),
-                target.name(),
+                node.alias.as_str(),
             );
             let Some(fields) = model_required_fields.get(&target_ref) else {
                 return plan_err!("Required fields not found for {}", target_ref);
             };
-            let Dataset::Model(target_model) = target;
             let schema = create_schema(
                 fields
                     .iter()
@@ -194,7 +216,11 @@ impl RelationChain {
 
             let df_schema = DFSchemaRef::from(DFSchema::try_from(schema)?);
             let node = LogicalPlan::Extension(Extension {
-                node: Arc::new(PartialModelPlanNode::new(plan, df_schema)),
+                node: Arc::new(PartialModelPlanNode::new(
+                    plan,
+                    df_schema,
+                    node.alias.clone(),
+                )?),
             });
             relation_chain = RelationChain::Chain(
                 node,
@@ -202,7 +228,6 @@ impl RelationChain {
                 link.condition.clone(),
                 Box::new(relation_chain),
             );
-            prev = next;
         }
         Ok(relation_chain)
     }
@@ -333,7 +358,7 @@ impl RelationChain {
                                 .map(|field| {
                                     col(format!(
                                         "{}.{}",
-                                        quoted(partial_model_plan.model_node.plan_name()),
+                                        quoted(&partial_model_plan.alias),
                                         quoted(field.name()),
                                     ))
                                 })
@@ -448,5 +473,57 @@ impl RelationChain {
                 Ok((Some(generated), None, columns))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::RelationChain;
+    use crate::mdl::builder::ModelBuilder;
+    use crate::mdl::lineage::{DatasetLink, RelationNode};
+    use crate::mdl::manifest::JoinType;
+    use crate::mdl::{AnalyzedWrenMDL, Dataset};
+    use datafusion::logical_expr::LogicalPlanBuilder;
+    use petgraph::Graph;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn test_with_chain_refuses_a_cycle() {
+        let node = |name: &str| {
+            RelationNode::new(
+                Dataset::Model(ModelBuilder::new(name).build()),
+                name.to_string(),
+                vec![],
+            )
+        };
+        let link = || DatasetLink {
+            join_type: JoinType::ManyToOne,
+            condition: "a.id = b.id".to_string(),
+        };
+        let mut graph = Graph::new();
+        let a = graph.add_node(node("a"));
+        let b = graph.add_node(node("b"));
+        graph.add_edge(a, b, link());
+        graph.add_edge(b, a, link());
+
+        let session_state = datafusion::prelude::SessionContext::new().state_ref();
+        let source =
+            RelationChain::Start(LogicalPlanBuilder::empty(false).build().unwrap());
+        let Err(err) = RelationChain::with_chain(
+            source,
+            a,
+            graph,
+            &HashMap::new(),
+            Arc::new(AnalyzedWrenMDL::default()),
+            session_state,
+            Arc::new(HashMap::new()),
+        ) else {
+            panic!("a cyclic relation graph should not be joined");
+        };
+        assert!(
+            err.to_string().contains("relation graph is not a tree"),
+            "{err}"
+        );
     }
 }

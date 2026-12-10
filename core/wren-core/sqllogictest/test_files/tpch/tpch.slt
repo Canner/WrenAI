@@ -18,3 +18,5 @@
 # under the License.
 
 include ./q*.slt.part
+
+include ./relationship_alias.slt.part
