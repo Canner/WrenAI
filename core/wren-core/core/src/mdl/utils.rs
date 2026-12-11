@@ -14,7 +14,7 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use crate::logical_plan::utils::{from_qualified_name, try_map_data_type};
-use crate::mdl::lineage::{aliased_column_name, RelationScope};
+use crate::mdl::lineage::{aliased_column_names, RelationScope};
 use crate::mdl::manifest::Model;
 use crate::mdl::{AnalyzedWrenMDL, ColumnReference, Dataset, SessionStateRef, WrenMDL};
 
@@ -263,18 +263,14 @@ fn resolve_relation_scope(
 
 /// The schema of `model` as joined under `alias`.
 fn relation_schema(alias: &str, model: Arc<Model>) -> Result<DFSchema> {
-    let fields: Vec<_> =
-        model
-            .get_physical_columns(true)
-            .iter()
-            .map(|c| {
-                Ok(to_field(c)?.with_name(aliased_column_name(
-                    alias,
-                    model.name(),
-                    c.name(),
-                )))
-            })
-            .collect::<Result<_>>()?;
+    let columns = model.get_physical_columns(true);
+    let names =
+        aliased_column_names(alias, model.name(), columns.iter().map(|c| c.name()))?;
+    let fields: Vec<_> = columns
+        .iter()
+        .zip(names)
+        .map(|(c, (name, _))| Ok(to_field(c)?.with_name(name)))
+        .collect::<Result<_>>()?;
     let arrow_schema = datafusion::arrow::datatypes::Schema::new(fields);
     DFSchema::try_from_qualified_schema(quoted(alias), &arrow_schema)
 }

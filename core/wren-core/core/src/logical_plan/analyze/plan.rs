@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::fmt::{Debug, Formatter};
 use std::hash::Hash;
@@ -27,9 +27,7 @@ use crate::logical_plan::analyze::RelationChain::Start;
 use crate::logical_plan::utils::{from_qualified_name, try_map_data_type};
 use crate::mdl;
 use crate::mdl::context::SessionPropertiesRef;
-use crate::mdl::lineage::{
-    aliased_column_name, unaliased_column_name, DatasetLink, RelationNode,
-};
+use crate::mdl::lineage::{aliased_column_names, DatasetLink, RelationNode};
 use crate::mdl::manifest::{JoinType, Model};
 use crate::mdl::utils::{
     create_remote_expr_for_model, create_wren_calculated_field_expr,
@@ -1363,45 +1361,58 @@ pub(crate) struct PartialModelPlanNode {
     schema: DFSchemaRef,
     /// The relation alias the model is joined under, see [crate::mdl::lineage::RelationNode].
     pub alias: String,
+    /// The model's own name of each column of [Self::schema] that is renamed under [Self::alias].
+    source_columns: BTreeMap<String, String>,
 }
 
 impl PartialModelPlanNode {
     /// `schema` names the model's columns; under an alias other than the model's name they are renamed with
-    /// [aliased_column_name], so a model joined twice has distinct columns.
+    /// [crate::mdl::lineage::aliased_column_name], so a model joined twice has distinct columns.
     pub(crate) fn new(
         model_node: ModelPlanNode,
         schema: DFSchemaRef,
         alias: String,
     ) -> Result<Self> {
         let model = model_node.plan_name().to_string();
-        let schema = if alias == model {
-            schema
-        } else {
-            let fields: Vec<Field> = schema
-                .fields()
-                .iter()
-                .map(|f| {
-                    f.as_ref().clone().with_name(aliased_column_name(
-                        &alias,
-                        &model,
-                        f.name(),
-                    ))
-                })
-                .collect();
-            DFSchemaRef::new(DFSchema::try_from(
-                datafusion::arrow::datatypes::Schema::new(fields),
-            )?)
-        };
+        if alias == model {
+            return Ok(Self {
+                model_node,
+                schema,
+                alias,
+                source_columns: BTreeMap::new(),
+            });
+        }
+        let names = aliased_column_names(
+            &alias,
+            &model,
+            schema.fields().iter().map(|f| f.name().as_str()),
+        )?;
+        let fields: Vec<Field> = schema
+            .fields()
+            .iter()
+            .zip(&names)
+            .map(|(f, (name, _))| f.as_ref().clone().with_name(name))
+            .collect();
+        let source_columns = names
+            .iter()
+            .map(|(name, column)| (name.clone(), column.to_string()))
+            .collect();
         Ok(Self {
             model_node,
-            schema,
+            schema: DFSchemaRef::new(DFSchema::try_from(
+                datafusion::arrow::datatypes::Schema::new(fields),
+            )?),
             alias,
+            source_columns,
         })
     }
 
     /// The model's own name for a column of [Self::schema].
-    pub(crate) fn source_column_name<'a>(&self, column: &'a str) -> &'a str {
-        unaliased_column_name(&self.alias, self.model_node.plan_name(), column)
+    pub(crate) fn source_column_name<'a>(&'a self, column: &'a str) -> &'a str {
+        self.source_columns
+            .get(column)
+            .map(String::as_str)
+            .unwrap_or(column)
     }
 }
 
@@ -1445,6 +1456,7 @@ impl UserDefinedLogicalNodeCore for PartialModelPlanNode {
             model_node: self.model_node.clone(),
             schema: self.schema.clone(),
             alias: self.alias.clone(),
+            source_columns: self.source_columns.clone(),
         })
     }
 }
