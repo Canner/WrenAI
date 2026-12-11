@@ -39,6 +39,22 @@ from wren.model.error import ErrorCode, WrenError
 X_WREN_DB_STATEMENT_TIMEOUT = "x-wren-db-statement_timeout"
 
 
+def parse_clickhouse_secure(val: str) -> bool:
+    """Parse a ClickHouse ``secure`` string, rejecting unrecognised spellings.
+
+    Shared with ``wren.connector.clickhouse`` so a URL means the same on both paths.
+    """
+    normalized = val.strip().lower()
+    if normalized in {"1", "true", "yes", "y", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "n", "off"}:
+        return False
+    raise WrenError(
+        ErrorCode.INVALID_CONNECTION_INFO,
+        f"Invalid boolean value for ClickHouse 'secure': {val!r}",
+    )
+
+
 class DataSource(StrEnum):
     athena = auto()
     bigquery = auto()
@@ -198,12 +214,9 @@ class DataSource(StrEnum):
             kwargs["database"] = unquote(database)
         parsed_kwargs = dict(urllib.parse.parse_qsl(parsed.query))
         if "secure" in parsed_kwargs:
-            kwargs["secure"] = self._safe_strtobool(parsed_kwargs["secure"])
+            kwargs["secure"] = parse_clickhouse_secure(parsed_kwargs["secure"])
             parsed_kwargs.pop("secure")
         elif parsed.scheme == "clickhouse+https":
             kwargs["secure"] = True
         kwargs["kwargs"] = parsed_kwargs
         return ClickHouseConnectionInfo(**kwargs)
-
-    def _safe_strtobool(self, val: str) -> bool:
-        return val.lower() in {"1", "true", "yes", "y"}
