@@ -1,0 +1,23 @@
+{
+  "version": "worker-metric-definitions/2",
+  "confirmed_on": "2026-12-11",
+  "confirmation_source": "User confirmation in the Codex chat continuing the Notion worker investigation; not inferred from model scores.",
+  "decisions": {
+    "return_rate": "依事件月份，計算該月收到退貨件數 ÷ 該月售出件數",
+    "test_account_orders": "排除已取消訂單（310）",
+    "empty_months": "明確區分沒有資料（NULL）與零事件（0）"
+  },
+  "affected_cases": ["L4-02.s1", "L4-03.s1", "P-04.s1"],
+  "undefined_cases": {
+    "L4-04": "Order-level payments/refunds have no confirmed allocation rule to product categories.",
+    "L4-06": "The legacy-to-new customer cohort, migrated-copy treatment and incomplete identity mapping still need decisions."
+  },
+  "archive": {
+    "name": "usd-gate-evidence-20261202.zip",
+    "sha256": "73f6ec3e38fa21d73707abd7dc36698a07f090d7f6c3259805175176af9f3409",
+    "database_sha256": "9f3113a14ae17279bcc438ae7950c8d0cf9403ab67d5b7a6b07da551d307da07",
+    "cases_sha256": "35e302ac8a9e47af8b88738e0cd232e0e3891e0c6be9a1d17ce09fd0627ab43f",
+    "vocabulary_sha256": "01d691997644439331a670b5bc57c59850b9ab770506025cdea05f6cdeb035ad",
+    "truth_sha256": "2289edb224e1b33625cee50010fc58d78d2a9046202a1cfede962d51af77a755"
+  }
+}

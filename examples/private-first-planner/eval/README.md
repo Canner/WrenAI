@@ -172,6 +172,11 @@ their own runs. Previously recorded artifacts remain outside this source package
 
 For worker evidence classification, historical regression and isolated live worker runs, see [data verification](../host/DATA-VALIDATION.md). The worker v2 contract carries an explicit requested period and returns verification independently of execution completion.
 
+The [confirmed metric revision](routing/metric-definitions/README.md) records the
+2026-12-11 event-month return-rate, non-cancelled test-order and strict NULL/zero
+decisions. Its read-only oracle generator preserves original inputs and produces
+a separate three-case suite; unresolved allocation/cohort questions stay undefined.
+
 ## Dashboard planning versus frontend generation
 
 The cloud-planner command above is the legacy code-generation suite. For separate
