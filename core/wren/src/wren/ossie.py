@@ -732,6 +732,16 @@ def _convert_dataset(
     return (model, errors)
 
 
+# Ossie ``cardinality`` (from ``from`` to ``to``) → Wren ``join_type``. Wren's
+# ``models`` are ordered [from, to] and the condition is written the same way,
+# so the two read alike. An absent cardinality means ManyToOne (spec default).
+_OSSIE_CARDINALITY_TO_JOIN_TYPE = {
+    "ManyToOne": "MANY_TO_ONE",
+    "OneToOne": "ONE_TO_ONE",
+    "OneToMany": "ONE_TO_MANY",
+}
+
+
 def _convert_relationship(rel: dict) -> tuple[dict, list[ValidationError]]:
     errors: list[ValidationError] = []
     name = rel.get("name") if isinstance(rel.get("name"), str) else "<unnamed>"
@@ -789,13 +799,32 @@ def _convert_relationship(rel: dict) -> tuple[dict, list[ValidationError]]:
         )
         return ({}, errors)
 
+    cardinality = rel.get("cardinality")
+    join_type = (
+        _OSSIE_CARDINALITY_TO_JOIN_TYPE.get(cardinality)
+        if isinstance(cardinality, str)
+        else None
+    )
+    if cardinality is None:
+        join_type = "MANY_TO_ONE"
+    elif join_type is None:
+        errors.append(
+            ValidationError(
+                "error",
+                f"relationship '{name}'",
+                f"unknown cardinality {cardinality!r}; expected one of "
+                f"{', '.join(_OSSIE_CARDINALITY_TO_JOIN_TYPE)}",
+            )
+        )
+        return ({}, errors)
+
     parts = [f"{src}.{fc} = {dst}.{tc}" for fc, tc in zip(from_cols, to_cols)]
     condition = " AND ".join(parts)
 
     rel_dict: dict = {
         "name": name,
         "models": [src, dst],
-        "join_type": "MANY_TO_ONE",
+        "join_type": join_type,
         "condition": condition,
         "properties": {},
     }

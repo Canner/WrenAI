@@ -808,6 +808,81 @@ def test_relationship_non_string_join_columns_error(tmp_path: Path):
     assert "non-empty strings" in rel_errs[0].message
 
 
+def _two_datasets_with_relationship(rel_extra: dict) -> dict:
+    def dataset(name: str) -> dict:
+        return {
+            "name": name,
+            "source": f"c.s.{name}",
+            "primary_key": ["id"],
+            "custom_extensions": [
+                {"vendor_name": "WREN", "data": '{"column_types": {"id": "INTEGER"}}'}
+            ],
+            "fields": [{"name": "id", "expression": "id"}],
+        }
+
+    return {
+        "version": "0.2.0.dev0",
+        "name": "x",
+        "datasets": [dataset("a"), dataset("b")],
+        "relationships": [
+            {
+                "name": "a_to_b",
+                "from": "a",
+                "to": "b",
+                "from_columns": ["id"],
+                "to_columns": ["id"],
+                **rel_extra,
+            }
+        ],
+    }
+
+
+@pytest.mark.parametrize(
+    ("rel_extra", "expected"),
+    [
+        ({}, "MANY_TO_ONE"),  # absent means ManyToOne
+        ({"cardinality": "ManyToOne"}, "MANY_TO_ONE"),
+        ({"cardinality": "OneToOne"}, "ONE_TO_ONE"),
+        ({"cardinality": "OneToMany"}, "ONE_TO_MANY"),
+    ],
+)
+def test_relationship_cardinality_sets_join_type(
+    tmp_path: Path, rel_extra: dict, expected: str
+):
+    p = tmp_path / "card.json"
+    p.write_text(json.dumps(_two_datasets_with_relationship(rel_extra)))
+    manifest, errors = build_manifest_from_ossie(p, data_source="postgres")
+    assert not [e for e in errors if e.level == "error"]
+    rel = manifest["relationships"][0]
+    assert rel["join_type"] == expected
+    # [from, to] order and the condition are unchanged by the cardinality.
+    assert rel["models"] == ["a", "b"]
+    assert rel["condition"] == "a.id = b.id"
+
+
+def test_relationship_unknown_cardinality_errors(tmp_path: Path):
+    p = tmp_path / "card_bad.json"
+    p.write_text(
+        json.dumps(_two_datasets_with_relationship({"cardinality": "ManyToMany"}))
+    )
+    manifest, errors = build_manifest_from_ossie(p, data_source="postgres")
+    rel_errs = [e for e in errors if "relationship 'a_to_b'" in e.path]
+    assert rel_errs and rel_errs[0].level == "error"
+    assert "unknown cardinality 'ManyToMany'" in rel_errs[0].message
+    assert manifest["relationships"] == []
+
+
+@pytest.mark.parametrize("bad", [5, ["ManyToOne"], {"kind": "ManyToOne"}])
+def test_relationship_non_string_cardinality_errors(tmp_path: Path, bad):
+    p = tmp_path / "card_nonstr.json"
+    p.write_text(json.dumps(_two_datasets_with_relationship({"cardinality": bad})))
+    manifest, errors = build_manifest_from_ossie(p, data_source="postgres")
+    rel_errs = [e for e in errors if "relationship 'a_to_b'" in e.path]
+    assert rel_errs and rel_errs[0].level == "error"
+    assert "unknown cardinality" in rel_errs[0].message
+    assert manifest["relationships"] == []
+
+
 # ── CLI integration ──────────────────────────────────────────────────────
 
 
