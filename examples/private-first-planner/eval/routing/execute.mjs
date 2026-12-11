@@ -140,6 +140,26 @@ export function scorePlan(steps) {
   return { outcome, passed: outcome === 'match', matched: steps.filter(s => s === 'match').length, steps: steps.length };
 }
 
+// Execution and correctness are separate. Every admitted step needs its own trace and oracle; an
+// unsupported/blocked step never becomes a match because another step happened to return the final truth.
+export function scoreExecution(execution, expectedByStep) {
+  const steps = execution.decision.args.steps, trace = execution.trace;
+  requireThat(Array.isArray(trace) && new Set(trace.map(t => t.step_id)).size === trace.length
+    && trace.every(t => steps.some(s => s.id === t.step_id)));
+  const outcomes = steps.map(step => {
+    const record = trace.find(t => t.step_id === step.id);
+    if (!record || ['unsupported', 'blocked', 'cancelled'].includes(record.status)) return 'not_executed';
+    if (record.status !== 'completed') return 'worker_failed';
+    const expected = expectedByStep[step.id];
+    if (!expected) return 'missing';
+    return scoreAnswer(record.result, expected).passed ? 'match' : 'wrong';
+  });
+  const score = scorePlan(outcomes);
+  return { ...score, outcome: score.passed && execution.status !== 'completed' ? 'incomplete' : score.outcome,
+    passed: score.passed && execution.status === 'completed',
+    step_outcomes: Object.fromEntries(steps.map((s, i) => [s.id, outcomes[i]])) };
+}
+
 // Whether a completed result's applied scope contradicts the requested filters. Evidence alone cannot tell: a default
 // that a request overrides is reported `applicable` and `satisfied` both when the worker applied it and when the
 // worker overrode it (the default's own exemptions report satisfied too), so evidence never yields `mismatch`.
