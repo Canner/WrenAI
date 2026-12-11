@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.19.0](https://github.com/Canner/WrenAI/compare/wren-v0.18.1...wren-v0.19.0) (2026-12-11)
+
+
+### Features
+
+* **wren:** add Apache Pinot as a data source ([#2898](https://github.com/Canner/WrenAI/issues/2898)) ([29aaa2d](https://github.com/Canner/WrenAI/commit/29aaa2d288edb3ce7a3dc53b96e8fe0cd91b5aee))
+
+
+### Bug Fixes
+
+* **core:** stop ClickHouse ?secure=on from disabling TLS ([#2889](https://github.com/Canner/WrenAI/issues/2889)) ([2d0a3b0](https://github.com/Canner/WrenAI/commit/2d0a3b0eca3ee5c4a1e75a21ebf5cb6575496112))
+
 ## [0.18.1](https://github.com/Canner/WrenAI/compare/wren-v0.18.0...wren-v0.18.1) (2026-12-07)
 
 
