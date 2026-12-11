@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.6.0](https://github.com/Canner/WrenAI/compare/wren-semantic-core-v0.5.2...wren-semantic-core-v0.6.0) (2026-12-11)
+
+
+### Bug Fixes
+
+* **core:** compare numeric CLAC thresholds by value ([#2894](https://github.com/Canner/WrenAI/issues/2894)) ([c98eff2](https://github.com/Canner/WrenAI/commit/c98eff276d5a197bc7aa178ea8204cd19f557aff))
+* **core:** join each relationship path of a calculated field under its own alias ([#2921](https://github.com/Canner/WrenAI/issues/2921)) ([ecd593e](https://github.com/Canner/WrenAI/commit/ecd593ed64daf6c96d9854fc78a95aba3fa31368))
+* **core:** plan role-playing relationships to the same model ([#2731](https://github.com/Canner/WrenAI/issues/2731)) ([#2906](https://github.com/Canner/WrenAI/issues/2906)) ([2767095](https://github.com/Canner/WrenAI/commit/2767095d87172acd1be0f64348e4fd6fd97e65dd))
+
 ## [0.5.2](https://github.com/Canner/WrenAI/compare/wren-semantic-core-v0.5.1...wren-semantic-core-v0.5.2) (2026-11-25)
 
 
