@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/Canner/WrenAI/compare/wren-manifest-macro-v0.5.2...wren-manifest-macro-v0.6.0) (2026-12-11)
+
+
+### Features
+
+* **wren:** add Apache Pinot as a data source ([#2898](https://github.com/Canner/WrenAI/issues/2898)) ([29aaa2d](https://github.com/Canner/WrenAI/commit/29aaa2d288edb3ce7a3dc53b96e8fe0cd91b5aee))
+
 ## [0.5.2](https://github.com/Canner/WrenAI/compare/wren-manifest-macro-v0.5.1...wren-manifest-macro-v0.5.2) (2026-11-25)
 
 
