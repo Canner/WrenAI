@@ -8,6 +8,7 @@ import pytest
 from typer.testing import CliRunner
 
 from wren.cli import app
+from wren.genbi.composer import _format_model_inventory, compose_build_instruction
 
 runner = CliRunner()
 
@@ -71,7 +72,7 @@ def test_build_prints_instruction_and_writes_nothing(tmp_path: Path) -> None:
     assert result.exit_code == 0, result.output
     # Live project context: MDL path + target folder
     assert str(project / "target" / "mdl.json") in result.output
-    assert "apps/myapp" in result.output
+    assert str(project / "apps" / "myapp") in result.output
     # User prompt verbatim
     assert "show revenue by month" in result.output
     # Pure composer: nothing on disk changed
@@ -96,16 +97,12 @@ def test_build_includes_model_inventory(tmp_path: Path) -> None:
 
 def test_format_inventory_stringifies_non_string_column_names() -> None:
     """Non-string column names (YAML ``name: 3``) must not crash join."""
-    from wren.genbi.composer import _format_model_inventory
-
     models = [{"name": "customers", "columns": [{"name": 3}, {"name": "id"}]}]
     assert _format_model_inventory(models) == "- **customers**: 3, id"
 
 
 def test_build_inventory_stringifies_non_string_column_names(tmp_path: Path) -> None:
     """compose_build_instruction survives non-string column names."""
-    from wren.genbi.composer import compose_build_instruction
-
     models = [
         {"name": "customers", "columns": [{"name": 3}, {"name": "id"}]},
     ]
@@ -159,9 +156,37 @@ def test_build_snapshot_mode_gives_data_bundling_guidance(tmp_path: Path) -> Non
     )
 
     assert result.exit_code == 0, result.output
-    # snapshot: convert data to parquet/duckdb, ship as static asset, query client-side
     assert "parquet" in result.output.lower()
     assert "static" in result.output.lower()
+    assert "for every Parquet file required by the MDL" in result.output
+    assert "for (const [table, url] of tables)" in result.output
+    assert "await engine.registerParquet(table," in result.output
+    assert 'await engine.loadMDL(mdl, { source: "" })' in result.output
+    assert result.output.index("await engine.registerParquet(") < result.output.index(
+        "await engine.loadMDL("
+    )
+
+
+def test_build_live_mode_keeps_endpoint_wiring(tmp_path: Path) -> None:
+    project = _make_project(tmp_path)
+    result = runner.invoke(
+        app,
+        [
+            "genbi",
+            "build",
+            "myapp",
+            "--prompt",
+            "x",
+            "--data-mode",
+            "live",
+            "-p",
+            str(project),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "await engine.loadMDL(mdl, profile)" in result.output
+    assert "registerParquet" not in result.output
 
 
 def test_build_rejects_unknown_data_mode(tmp_path: Path) -> None:
