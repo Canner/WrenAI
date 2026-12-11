@@ -10,15 +10,20 @@ Two document layouts are accepted on import:
 
 * ``0.1.1`` (the released spec): ``semantic_model: [...]`` wrapper, no
   ``datatype`` on fields.
-* ``0.2.0.dev0`` (the current draft): ``name`` / ``datasets`` /
+* ``0.2.0.dev0`` (a draft): ``name`` / ``datasets`` /
   ``relationships`` / ``metrics`` at the document root, one model per
   document, ``datatype`` enum on fields and metrics.
+* ``0.3.0.dev0`` (the current draft): the same root-level layout as
+  ``0.2.0.dev0``; ``custom_extensions`` is renamed ``nonportable_extensions``
+  (its ``data`` is an object, not a JSON string) and an expression is
+  ``{sql: ..., nonportable_dialects: [...]}`` instead of ``{dialects: [...]}``.
 
 The Ossie file itself is the single source of truth — we never copy it into a
 parallel wren project. Wren-specific build hints (column types, dialect
 preference, metrics handling) live inside the Ossie file via the spec's
-``custom_extensions: [{vendor_name: WREN, data: '<json>'}]`` mechanism, which
-is Ossie's only sanctioned vendor escape hatch.
+``custom_extensions: [{vendor_name: WREN, data: '<json>'}]`` mechanism (from
+0.3.0.dev0, ``nonportable_extensions: [{vendor_name: WREN, data: {...}}]``),
+which is Ossie's only sanctioned vendor escape hatch.
 
 Resolution order for any setting (highest first):
   1. CLI flag / explicit kwarg
@@ -47,6 +52,8 @@ from wren.context import ValidationError, _convert_keys
 WREN_VENDOR_NAME = "WREN"
 SPEC_VERSION_RELEASED = "0.1.1"
 SPEC_VERSION_DRAFT = "0.2.0.dev0"
+# The importer keys on the document layout, not on ``version``, so it also
+# reads 0.3.0.dev0; export writes only these two.
 SUPPORTED_SPEC_VERSIONS = (SPEC_VERSION_RELEASED, SPEC_VERSION_DRAFT)
 DEFAULT_DIALECT = "ANSI_SQL"
 
@@ -116,6 +123,20 @@ def parse_ossie(text: str, *, suffix: str = ".yaml") -> dict:
 
 def load_ossie_file(path: Path) -> dict:
     return parse_ossie(path.read_text(encoding="utf-8"), suffix=path.suffix)
+
+
+def _extensions_of(obj: Any) -> Any:
+    """The vendor-extension list of an Ossie object, under either spelling.
+
+    ``nonportable_extensions`` is the 0.3.0.dev0 name, ``custom_extensions``
+    the 0.1.1 / 0.2.0.dev0 one. If both are present (not valid in either
+    version) the 0.3 key wins.
+    """
+    if not isinstance(obj, dict):
+        return None
+    if obj.get("nonportable_extensions") is not None:
+        return obj["nonportable_extensions"]
+    return obj.get("custom_extensions")
 
 
 def _extract_wren_block(custom_extensions: Any) -> dict:
@@ -201,7 +222,7 @@ def select_semantic_model(
         return (sm if isinstance(sm, dict) else {}, errors)
 
     # Fall back to root-level WREN.default_semantic_model
-    root_cfg = _extract_wren_block(osi.get("custom_extensions"))
+    root_cfg = _extract_wren_block(_extensions_of(osi))
     default = root_cfg.get("default_semantic_model")
     if isinstance(default, str):
         for sm in models:
@@ -238,8 +259,8 @@ def extract_wren_config(
     root. `column_types` and `primary_key` (when dict-shaped at SM level) are
     also overwritten as whole blocks — author them at one level only.
     """
-    root = _extract_wren_block(osi.get("custom_extensions"))
-    sm_local = _extract_wren_block(sm.get("custom_extensions"))
+    root = _extract_wren_block(_extensions_of(osi))
+    sm_local = _extract_wren_block(_extensions_of(sm))
     overrides = cli_overrides or {}
     merged: dict = {**root, **sm_local, **overrides}
     errors: list[ValidationError] = []
@@ -317,7 +338,8 @@ def _parse_source(source: Any) -> tuple[dict | None, str | None]:
 def _pick_expression(expr_field: Any, dialect_preference: str) -> str:
     """Extract SQL text from the preferred or first usable Ossie entry.
 
-    Order: preferred dialect → ANSI_SQL fallback → first available.
+    Order: preferred dialect → ``sql`` (0.3.0.dev0) → ANSI_SQL fallback →
+    first available.
     Ossie also permits a bare string for the expression (shorthand) — we honor
     that too. Dialect labels select text; the engine parses it as Wren SQL.
     """
@@ -325,9 +347,15 @@ def _pick_expression(expr_field: Any, dialect_preference: str) -> str:
         return expr_field
     if not isinstance(expr_field, dict):
         return ""
+    # 0.3.0.dev0 spells the list ``nonportable_dialects`` and moves the
+    # portable text out of it into ``sql``; 0.2.0.dev0 has only ``dialects``.
     dialects = expr_field.get("dialects")
+    if dialects is None:
+        dialects = expr_field.get("nonportable_dialects")
+    sql = expr_field.get("sql")
+    sql = sql if isinstance(sql, str) else ""
     if not isinstance(dialects, list) or not dialects:
-        return ""
+        return sql
     by_dialect: dict[str, str] = {}
     for d in dialects:
         if isinstance(d, dict):
@@ -342,6 +370,8 @@ def _pick_expression(expr_field: Any, dialect_preference: str) -> str:
     # field.
     if by_dialect.get(dialect_preference):
         return by_dialect[dialect_preference]
+    if sql:  # 0.3.0.dev0 portable baseline
+        return sql
     if by_dialect.get("ANSI_SQL"):
         return by_dialect["ANSI_SQL"]
     for d in dialects:
@@ -472,20 +502,46 @@ def _convert_field(
     return column
 
 
-def _format_column_types_snippet(dataset_name: str, field_names: list[str]) -> str:
-    """Produce a copy-pasteable column_types snippet for one dataset."""
+def _format_column_types_snippet(
+    dataset_name: str, field_names: list[str], ds: dict | None = None
+) -> str:
+    """Produce a copy-pasteable column_types snippet for one dataset.
+
+    The snippet uses the extension key the dataset already carries, because
+    ``_extensions_of`` prefers ``nonportable_extensions`` over
+    ``custom_extensions``; a block under the other key would be ignored.
+    """
     pairs = ",\n              ".join(f'"{fn}": "VARCHAR"' for fn in field_names)
-    return (
-        f"  Add to dataset '{dataset_name}' in the Ossie file:\n\n"
-        "    custom_extensions:\n"
-        "      - vendor_name: WREN\n"
-        "        data: |\n"
-        "          {\n"
-        '            "column_types": {\n'
-        f"              {pairs}\n"
-        "            }\n"
-        "          }"
-    )
+    key = "custom_extensions"
+    merge = ""
+    if isinstance(ds, dict) and ds.get("nonportable_extensions") is not None:
+        key = "nonportable_extensions"
+    if isinstance(ds, dict) and ds.get(key) is not None:
+        merge = (
+            f"\n  (If a WREN entry already exists under '{key}', merge "
+            "column_types into it.)"
+        )
+    if key == "nonportable_extensions":
+        # 0.3.0.dev0: ``data`` is an object, not a JSON string.
+        # YAML mapping form: one ``name: type`` line per field.
+        data = (
+            "        data:\n"
+            "          column_types:\n"
+            + "\n".join(f"            {fn}: VARCHAR" for fn in field_names)
+        )
+        body = f"    {key}:\n      - vendor_name: WREN\n{data}"
+    else:
+        body = (
+            f"    {key}:\n"
+            "      - vendor_name: WREN\n"
+            "        data: |\n"
+            "          {\n"
+            '            "column_types": {\n'
+            f"              {pairs}\n"
+            "            }\n"
+            "          }"
+        )
+    return f"  Add to dataset '{dataset_name}' in the Ossie file:\n\n{body}{merge}"
 
 
 def _format_fields_snippet(
@@ -553,7 +609,7 @@ def _convert_dataset(
         return ({}, errors)
 
     # Per-dataset WREN block overrides everything for this dataset's fields.
-    ds_wren = _extract_wren_block(ds.get("custom_extensions"))
+    ds_wren = _extract_wren_block(_extensions_of(ds))
     ds_column_types_local: dict[str, str] = {}
     if isinstance(ds_wren.get("column_types"), dict):
         ds_column_types_local = {
@@ -591,7 +647,7 @@ def _convert_dataset(
         fname = f.get("name")
         if not isinstance(fname, str) or not fname:
             continue
-        field_wren = _extract_wren_block(f.get("custom_extensions"))
+        field_wren = _extract_wren_block(_extensions_of(f))
         # Order: field WREN type > dataset WREN.column_types > SM WREN.column_types
         type_override = (
             field_wren.get("type")
@@ -648,7 +704,7 @@ def _convert_dataset(
                 "warning",
                 f"dataset '{name}'",
                 f"{len(untyped)} field(s) have no type — defaulted to VARCHAR.\n"
-                + _format_column_types_snippet(name, untyped),
+                + _format_column_types_snippet(name, untyped, ds),
             )
         )
 
@@ -920,8 +976,8 @@ def build_manifest_from_ossie(
     # If user didn't pin a dialect anywhere, see if data_source implies one.
     user_set_dialect = (
         bool(dialect_override)
-        or "dialect" in _extract_wren_block(osi.get("custom_extensions"))
-        or "dialect" in _extract_wren_block(sm.get("custom_extensions"))
+        or "dialect" in _extract_wren_block(_extensions_of(osi))
+        or "dialect" in _extract_wren_block(_extensions_of(sm))
     )
     if not user_set_dialect and (
         inferred := _DATA_SOURCE_TO_DIALECT.get(data_source.lower())

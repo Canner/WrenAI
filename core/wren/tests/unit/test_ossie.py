@@ -124,6 +124,22 @@ def test_extract_wren_block_tolerates_raw_dict():
     assert _extract_wren_block(ext) == {"dialect": "ANSI_SQL"}
 
 
+def test_extract_wren_block_reads_030_nonportable_extensions_via_config():
+    # 0.3.0.dev0 renames ``custom_extensions`` and makes ``data`` an object.
+    osi = {
+        "nonportable_extensions": [
+            {"vendor_name": "WREN", "data": {"dialect": "SNOWFLAKE"}}
+        ]
+    }
+    cfg, _ = extract_wren_config(osi, {})
+    assert cfg.dialect == "SNOWFLAKE"
+    sm = {
+        "nonportable_extensions": [{"vendor_name": "WREN", "data": {"metrics": "skip"}}]
+    }
+    cfg, _ = extract_wren_config({}, sm)
+    assert cfg.metrics_mode == "skip"
+
+
 def test_extract_wren_block_no_match_returns_empty():
     ext = [{"vendor_name": "DBT", "data": "{}"}]
     assert _extract_wren_block(ext) == {}
@@ -270,6 +286,29 @@ def test_pick_expression_skips_empty_ansi_and_uses_first_nonempty():
         ]
     }
     assert _pick_expression(expr, "SNOWFLAKE") == "[x]"
+
+
+def test_pick_expression_reads_030_sql():
+    # 0.3.0.dev0: the portable text is ``sql``, not a ``dialects`` entry.
+    assert _pick_expression({"sql": "x + 1"}, "ANSI_SQL") == "x + 1"
+    assert _pick_expression({"sql": "x + 1"}, "SNOWFLAKE") == "x + 1"
+
+
+def test_pick_expression_030_nonportable_dialect_beats_sql_when_preferred():
+    expr = {
+        "sql": "lower(x)",
+        "nonportable_dialects": [
+            {"dialect": "SNOWFLAKE", "expression": "LOWER(x)::VARCHAR"},
+            {"dialect": "MDX", "expression": "[x]"},
+        ],
+    }
+    assert _pick_expression(expr, "SNOWFLAKE") == "LOWER(x)::VARCHAR"
+    assert _pick_expression(expr, "ANSI_SQL") == "lower(x)"
+
+
+def test_pick_expression_030_only_nonportable_dialects_falls_back_to_first():
+    expr = {"nonportable_dialects": [{"dialect": "MDX", "expression": "[x]"}]}
+    assert _pick_expression(expr, "ANSI_SQL") == "[x]"
 
 
 def test_pick_expression_shorthand_string():
@@ -806,6 +845,120 @@ def test_relationship_non_string_join_columns_error(tmp_path: Path):
     rel_errs = [e for e in errors if "relationship 'a_to_b'" in e.path]
     assert rel_errs and rel_errs[0].level == "error"
     assert "non-empty strings" in rel_errs[0].message
+
+
+def test_build_030_document_matches_the_020_equivalent(tmp_path: Path):
+    """The same model written in 0.2.0.dev0 and 0.3.0.dev0 builds one manifest."""
+    doc_020 = {
+        "version": "0.2.0.dev0",
+        "name": "shop",
+        "datasets": [
+            {
+                "name": "customers",
+                "source": "shop.public.customers",
+                "primary_key": ["customer_id"],
+                "custom_extensions": [
+                    {
+                        "vendor_name": "WREN",
+                        "data": '{"column_types": {"customer_id": "BIGINT", '
+                        '"full_name": "VARCHAR"}}',
+                    }
+                ],
+                "fields": [
+                    {
+                        "name": "customer_id",
+                        "expression": {
+                            "dialects": [
+                                {"dialect": "ANSI_SQL", "expression": "customer_id"}
+                            ]
+                        },
+                    },
+                    {
+                        "name": "full_name",
+                        "expression": {
+                            "dialects": [
+                                {
+                                    "dialect": "ANSI_SQL",
+                                    "expression": "first_name || ' ' || last_name",
+                                }
+                            ]
+                        },
+                        "custom_extensions": [
+                            {"vendor_name": "WREN", "data": '{"type": "VARCHAR"}'}
+                        ],
+                    },
+                ],
+            }
+        ],
+    }
+    doc_030 = {
+        "version": "0.3.0.dev0",
+        "name": "shop",
+        "datasets": [
+            {
+                "name": "customers",
+                "source": "shop.public.customers",
+                "primary_key": ["customer_id"],
+                "nonportable_extensions": [
+                    {
+                        "vendor_name": "WREN",
+                        "data": {
+                            "column_types": {
+                                "customer_id": "BIGINT",
+                                "full_name": "VARCHAR",
+                            }
+                        },
+                    }
+                ],
+                "fields": [
+                    {"name": "customer_id", "expression": {"sql": "customer_id"}},
+                    {
+                        "name": "full_name",
+                        "expression": {"sql": "first_name || ' ' || last_name"},
+                        "nonportable_extensions": [
+                            {"vendor_name": "WREN", "data": {"type": "VARCHAR"}}
+                        ],
+                    },
+                ],
+            }
+        ],
+    }
+    p20 = tmp_path / "v020.json"
+    p20.write_text(json.dumps(doc_020))
+    p30 = tmp_path / "v030.json"
+    p30.write_text(json.dumps(doc_030))
+    m20, e20 = build_manifest_from_ossie(p20, data_source="postgres")
+    m30, e30 = build_manifest_from_ossie(p30, data_source="postgres")
+    assert m30 == m20
+    assert [e.message for e in e30] == [e.message for e in e20]
+    full_name = next(c for c in m30["models"][0]["columns"] if c["name"] == "full_name")
+    assert full_name["is_calculated"] is True
+    assert full_name["expression"] == "first_name || ' ' || last_name"
+    assert full_name["type"] == "VARCHAR"
+
+
+def test_untyped_snippet_uses_the_datasets_030_extension_key(tmp_path: Path):
+    doc = {
+        "version": "0.3.0.dev0",
+        "name": "shop",
+        "datasets": [
+            {
+                "name": "customers",
+                "source": "shop.public.customers",
+                "nonportable_extensions": [
+                    {"vendor_name": "WREN", "data": {"dialect": "SNOWFLAKE"}}
+                ],
+                "fields": [{"name": "customer_id", "expression": {"sql": "customer_id"}}],
+            }
+        ],
+    }
+    p = tmp_path / "v030.json"
+    p.write_text(json.dumps(doc))
+    _, errors = build_manifest_from_ossie(p, data_source="postgres")
+    warn = next(e for e in errors if "have no type" in e.message)
+    assert "nonportable_extensions:" in warn.message
+    assert "custom_extensions:" not in warn.message
+    assert "merge" in warn.message
 
 
 # ── CLI integration ──────────────────────────────────────────────────────
