@@ -302,6 +302,7 @@ def _parse_byte_range(header: str, file_size: int) -> tuple[int, int] | str | No
 
 def _make_preview_server(app_dir, host: str = "127.0.0.1", port: int = 0):
     """Build a threaded static preview server with HTTP byte-Range support."""
+    import email.utils  # noqa: PLC0415
     import http.server  # noqa: PLC0415
     import os  # noqa: PLC0415
     import urllib.parse  # noqa: PLC0415
@@ -333,7 +334,7 @@ def _make_preview_server(app_dir, host: str = "127.0.0.1", port: int = 0):
                 parts = urllib.parse.urlsplit(self.path)
                 if not parts.path.endswith(("/", "%2f", "%2F")):
                     return super().send_head()
-                for index in self.index_pages:
+                for index in getattr(self, "index_pages", ("index.html", "index.htm")):
                     candidate = os.path.join(path, index)
                     if os.path.isfile(candidate):
                         path = candidate
@@ -350,6 +351,23 @@ def _make_preview_server(app_dir, host: str = "127.0.0.1", port: int = 0):
 
             try:
                 fs = os.fstat(f.fileno())
+                if_range = self.headers.get("If-Range")
+                if if_range:
+                    if_range = if_range.strip()
+                    if if_range.startswith(('"', "W/")):
+                        f.close()
+                        return super().send_head()
+                    try:
+                        dt = email.utils.parsedate_to_datetime(if_range)
+                    except (TypeError, ValueError):
+                        dt = None
+                    if (
+                        dt is None
+                        or dt.tzinfo is None
+                        or int(dt.timestamp()) != int(fs.st_mtime)
+                    ):
+                        f.close()
+                        return super().send_head()
                 parsed = _parse_byte_range(range_header, fs.st_size)
                 if parsed is None:
                     f.close()

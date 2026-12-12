@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.client
+import http.server
 import json
 import threading
 from contextlib import contextmanager
@@ -317,6 +318,75 @@ def test_open_preview_server_supports_byte_ranges(tmp_path: Path) -> None:
             assert oob.status == 416
             assert oob.getheader("Content-Range") == "bytes */16"
             oob.read()
+        finally:
+            conn.close()
+
+
+def test_open_preview_server_directory_range_without_index_pages_attr(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # Python 3.11 SimpleHTTPRequestHandler lacks index_pages (added in 3.12).
+    (tmp_path / "index.html").write_text("<html>ok</html>")
+    monkeypatch.delattr(
+        http.server.SimpleHTTPRequestHandler, "index_pages", raising=False
+    )
+
+    with _serve_in_thread(tmp_path) as (host, port):
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        try:
+            conn.request("GET", "/", headers={"Range": "bytes=0-4"})
+            resp = conn.getresponse()
+            assert resp.status == 206
+            assert resp.getheader("Content-Range") == "bytes 0-4/15"
+            assert resp.read() == b"<html"
+        finally:
+            conn.close()
+
+
+def test_open_preview_server_if_range_validation(tmp_path: Path) -> None:
+    payload = b"0123456789ABCDEF"
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "orders.parquet").write_bytes(payload)
+
+    with _serve_in_thread(tmp_path) as (host, port):
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        try:
+            conn.request("HEAD", "/data/orders.parquet")
+            head = conn.getresponse()
+            head.read()
+            last_modified = head.getheader("Last-Modified")
+            assert last_modified is not None
+
+            conn.request(
+                "GET",
+                "/data/orders.parquet",
+                headers={"Range": "bytes=0-3", "If-Range": last_modified},
+            )
+            matched = conn.getresponse()
+            assert matched.status == 206
+            assert matched.getheader("Content-Range") == "bytes 0-3/16"
+            assert matched.read() == b"0123"
+
+            conn.request(
+                "GET",
+                "/data/orders.parquet",
+                headers={
+                    "Range": "bytes=0-3",
+                    "If-Range": "Wed, 21 Oct 2015 07:28:00 GMT",
+                },
+            )
+            stale = conn.getresponse()
+            assert stale.status == 200
+            assert stale.read() == payload
+
+            conn.request(
+                "GET",
+                "/data/orders.parquet",
+                headers={"Range": "bytes=0-3", "If-Range": '"etag-unsupported"'},
+            )
+            etag = conn.getresponse()
+            assert etag.status == 200
+            assert etag.read() == payload
         finally:
             conn.close()
 
