@@ -490,6 +490,12 @@ class TestNullCast:
             "SELECT CAST(NULL AS LowCardinality(Nullable(String))) AS x"
         )
 
+    def test_null_cast_to_nothing_wraps_in_nullable(self):
+        # ClickHouse natively allows Nullable(Nothing).
+        assert _clickhouse("SELECT CAST(NULL AS Nothing) AS x") == (
+            "SELECT CAST(NULL AS Nullable(Nothing)) AS x"
+        )
+
     def test_null_cast_to_already_nullable_is_unchanged(self):
         assert _clickhouse("SELECT CAST(NULL AS Nullable(Int32)) AS x") == (
             "SELECT CAST(NULL AS Nullable(Int32)) AS x"
@@ -537,10 +543,6 @@ class TestNullCast:
             (
                 "SELECT CAST(NULL AS LowCardinality(Array(String))) AS x",
                 "SELECT CAST(NULL AS LowCardinality(Array(String))) AS x",
-            ),
-            (
-                "SELECT CAST(NULL AS Nothing) AS x",
-                "SELECT CAST(NULL AS Nothing) AS x",
             ),
         ],
     )

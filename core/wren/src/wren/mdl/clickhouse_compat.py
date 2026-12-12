@@ -66,13 +66,12 @@ _NOT_NULLABLE = frozenset(
 )
 
 # Types ClickHouse rejects inside ``Nullable(...)`` (ILLEGAL_TYPE_OF_ARGUMENT):
-# composite, aggregate-state, semi-structured, geo, and Nothing types.
+# composite, aggregate-state, semi-structured, and geo types.
 _CANNOT_BE_INSIDE_NULLABLE = _NOT_NULLABLE | frozenset(
     {
         exp.DataType.Type.STRUCT,
         exp.DataType.Type.JSON,
         exp.DataType.Type.SIMPLEAGGREGATEFUNCTION,
-        exp.DataType.Type.NOTHING,
         exp.DataType.Type.LOWCARDINALITY,
         exp.DataType.Type.POINT,
         exp.DataType.Type.GEOMETRY,
