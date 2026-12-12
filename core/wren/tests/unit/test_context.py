@@ -2615,10 +2615,15 @@ def test_validate_manifest_reports_cube_measure_cycle_without_views():
                 "baseObject": "orders",
                 "measures": [
                     {
-                        "name": "o_orderkey",
-                        "expression": "SUM(o_orderkey)",
+                        "name": "a",
+                        "expression": "b + 1",
                         "type": "DOUBLE",
-                    }
+                    },
+                    {
+                        "name": "b",
+                        "expression": "a + 1",
+                        "type": "DOUBLE",
+                    },
                 ],
                 "dimensions": [
                     {

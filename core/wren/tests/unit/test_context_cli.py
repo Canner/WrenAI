@@ -1478,7 +1478,8 @@ def test_validate_fails_on_cube_measure_cycle_without_views(tmp_path):
         "name: order_metrics\n"
         "base_object: orders\n"
         "measures:\n"
-        "  - {name: amount, expression: 'SUM(amount)', type: DOUBLE}\n"
+        '  - {name: a, expression: "b + 1", type: DOUBLE}\n'
+        '  - {name: b, expression: "a + 1", type: DOUBLE}\n'
         "dimensions:\n"
         "  - {name: order_id, expression: order_id, type: INTEGER}\n"
     )
