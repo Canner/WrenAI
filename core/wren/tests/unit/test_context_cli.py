@@ -1454,3 +1454,36 @@ def test_validate_strict_fails_on_missing_pinned_profile(tmp_path, monkeypatch):
     )
     assert result.exit_code == 1
     assert "ghost" in result.output
+
+
+def test_validate_fails_on_cube_measure_cycle_without_views(tmp_path):
+    """Cube measure-cycle / self-ref errors from wren-core must fail validate even when no views exist."""
+    (tmp_path / "wren_project.yml").write_text(
+        'schema_version: 5\nname: repro\nversion: "1.0"\n'
+        "catalog: wren\nschema: public\ndata_source: duckdb\n"
+    )
+    model_dir = tmp_path / "models" / "orders"
+    model_dir.mkdir(parents=True)
+    (model_dir / "metadata.yml").write_text(
+        "name: orders\n"
+        "table_reference: {catalog: shop, schema: main, table: orders}\n"
+        "primary_key: order_id\n"
+        "columns:\n"
+        "  - {name: order_id, type: INTEGER}\n"
+        "  - {name: amount, type: DECIMAL}\n"
+    )
+    cube_dir = tmp_path / "cubes" / "order_metrics"
+    cube_dir.mkdir(parents=True)
+    (cube_dir / "metadata.yml").write_text(
+        "name: order_metrics\n"
+        "base_object: orders\n"
+        "measures:\n"
+        '  - {name: a, expression: "b + 1", type: DOUBLE}\n'
+        '  - {name: b, expression: "a + 1", type: DOUBLE}\n'
+        "dimensions:\n"
+        "  - {name: order_id, expression: order_id, type: INTEGER}\n"
+    )
+
+    result = runner.invoke(app, ["context", "validate", "--path", str(tmp_path)])
+    assert result.exit_code == 1, result.output
+    assert "circular dependency" in result.output

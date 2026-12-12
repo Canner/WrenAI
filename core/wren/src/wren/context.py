@@ -2195,28 +2195,40 @@ def validate_manifest(
         errors.append(f"Failed to decode manifest: {e}")
         return {"errors": errors, "warnings": warnings}
 
-    # View SQL dry-plan — always checked (failures are errors)
+    # View SQL dry-plan and cube/MDL analysis — always checked (failures are errors).
+    # Model-only manifests without views or cubes skip full MDL analysis here.
     views = manifest.get("views", [])
-    if views:
+    cubes = manifest.get("cubes", [])
+    if views or cubes:
         if isinstance(data_source, str):
             try:
                 data_source = DataSource(data_source)
             except ValueError:
                 errors.append(f"Invalid datasource '{data_source}'")
                 return {"errors": errors, "warnings": warnings}
-        with WrenEngine(
-            manifest_str=manifest_str, data_source=data_source, connection_info={}
-        ) as engine:
-            for view in views:
-                name = view.get("name", "<unknown>")
-                stmt = (view.get("statement") or "").strip()
-                if not stmt:
-                    errors.append(f"View '{name}': empty statement")
-                    continue
-                try:
-                    engine.dry_plan(stmt)
-                except Exception as e:
-                    errors.append(f"View '{name}': dry-plan failed — {e}")
+        if cubes:
+            from wren.mdl import get_session_context  # noqa: PLC0415
+
+            try:
+                get_session_context(manifest_str, None, None, data_source.name)
+            except Exception as e:
+                msg = str(e) or type(e).__name__
+                if not any(msg in err for err in errors):
+                    errors.append(f"MDL analysis failed: {msg}")
+        if views:
+            with WrenEngine(
+                manifest_str=manifest_str, data_source=data_source, connection_info={}
+            ) as engine:
+                for view in views:
+                    name = view.get("name", "<unknown>")
+                    stmt = (view.get("statement") or "").strip()
+                    if not stmt:
+                        errors.append(f"View '{name}': empty statement")
+                        continue
+                    try:
+                        engine.dry_plan(stmt)
+                    except Exception as e:
+                        errors.append(f"View '{name}': dry-plan failed — {e}")
 
     # Description checks — only at warning/strict level
     if level in ("warning", "strict"):
