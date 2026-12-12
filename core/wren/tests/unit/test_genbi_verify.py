@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import http.client
+import http.server
 import json
+import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -10,6 +14,7 @@ import yaml
 from typer.testing import CliRunner
 
 from wren.cli import app
+from wren.genbi.cli import _make_preview_server
 from wren.genbi.verify import verify_app
 
 runner = CliRunner()
@@ -244,3 +249,191 @@ def test_verify_scans_utf8_files_for_secrets_with_non_utf8_default_encoding(
 
     assert not result.passed
     assert any("config.js" in f for f in result.failures), result.failures
+
+
+def _serve_in_thread(app_dir: Path, host: str = "127.0.0.1"):
+    @contextmanager
+    def _ctx():
+        server = _make_preview_server(app_dir, host=host, port=0)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield server.server_address
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    return _ctx()
+
+
+def test_open_preview_server_supports_byte_ranges(tmp_path: Path) -> None:
+    payload = b"0123456789ABCDEF"
+    (tmp_path / "index.html").write_text("<html>ok</html>")
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "orders.parquet").write_bytes(payload)
+
+    with _serve_in_thread(tmp_path) as (host, port):
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        try:
+            conn.request("GET", "/data/orders.parquet")
+            full = conn.getresponse()
+            assert full.status == 200
+            assert full.getheader("Accept-Ranges") == "bytes"
+            assert full.read() == payload
+
+            conn.request("GET", "/data/orders.parquet", headers={"Range": "bytes=4-9"})
+            partial = conn.getresponse()
+            assert partial.status == 206
+            assert partial.getheader("Content-Range") == "bytes 4-9/16"
+            assert partial.getheader("Content-Length") == "6"
+            assert partial.getheader("Accept-Ranges") == "bytes"
+            assert partial.read() == b"456789"
+
+            conn.request("GET", "/data/orders.parquet", headers={"Range": "bytes=-4"})
+            suffix = conn.getresponse()
+            assert suffix.status == 206
+            assert suffix.getheader("Content-Range") == "bytes 12-15/16"
+            assert suffix.read() == b"CDEF"
+
+            conn.request(
+                "GET", "/data/orders.parquet", headers={"Range": "bytes=12-999"}
+            )
+            clamped = conn.getresponse()
+            assert clamped.status == 206
+            assert clamped.getheader("Content-Range") == "bytes 12-15/16"
+            assert clamped.read() == b"CDEF"
+
+            conn.request("HEAD", "/data/orders.parquet", headers={"Range": "bytes=0-3"})
+            head = conn.getresponse()
+            assert head.status == 206
+            assert head.getheader("Content-Range") == "bytes 0-3/16"
+            assert head.getheader("Content-Length") == "4"
+            assert head.read() == b""
+
+            conn.request(
+                "GET", "/data/orders.parquet", headers={"Range": "bytes=100-105"}
+            )
+            oob = conn.getresponse()
+            assert oob.status == 416
+            assert oob.getheader("Content-Range") == "bytes */16"
+            oob.read()
+        finally:
+            conn.close()
+
+
+def test_open_preview_server_directory_range_without_index_pages_attr(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # Python 3.11 SimpleHTTPRequestHandler lacks index_pages (added in 3.12).
+    (tmp_path / "index.html").write_text("<html>ok</html>")
+    monkeypatch.delattr(
+        http.server.SimpleHTTPRequestHandler, "index_pages", raising=False
+    )
+
+    with _serve_in_thread(tmp_path) as (host, port):
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        try:
+            conn.request("GET", "/", headers={"Range": "bytes=0-4"})
+            resp = conn.getresponse()
+            assert resp.status == 206
+            assert resp.getheader("Content-Range") == "bytes 0-4/15"
+            assert resp.read() == b"<html"
+        finally:
+            conn.close()
+
+
+def test_open_preview_server_if_range_validation(tmp_path: Path) -> None:
+    payload = b"0123456789ABCDEF"
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "orders.parquet").write_bytes(payload)
+
+    with _serve_in_thread(tmp_path) as (host, port):
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        try:
+            conn.request("HEAD", "/data/orders.parquet")
+            head = conn.getresponse()
+            head.read()
+            last_modified = head.getheader("Last-Modified")
+            assert last_modified is not None
+
+            conn.request(
+                "GET",
+                "/data/orders.parquet",
+                headers={"Range": "bytes=0-3", "If-Range": last_modified},
+            )
+            matched = conn.getresponse()
+            assert matched.status == 206
+            assert matched.getheader("Content-Range") == "bytes 0-3/16"
+            assert matched.read() == b"0123"
+
+            conn.request(
+                "GET",
+                "/data/orders.parquet",
+                headers={
+                    "Range": "bytes=0-3",
+                    "If-Range": "Wed, 21 Oct 2015 07:28:00 GMT",
+                },
+            )
+            stale = conn.getresponse()
+            assert stale.status == 200
+            assert stale.read() == payload
+
+            conn.request(
+                "GET",
+                "/data/orders.parquet",
+                headers={"Range": "bytes=0-3", "If-Range": '"etag-unsupported"'},
+            )
+            etag = conn.getresponse()
+            assert etag.status == 200
+            assert etag.read() == payload
+        finally:
+            conn.close()
+
+
+def test_open_cli_forwards_host_and_port(tmp_path: Path, monkeypatch) -> None:
+    project = _make_project_with_app(tmp_path)
+    recorded: dict[str, object] = {}
+
+    class _FakeServer:
+        server_address = ("0.0.0.0", 4321)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def serve_forever(self):
+            raise KeyboardInterrupt
+
+    def _fake_make_server(app_dir, *, host: str = "127.0.0.1", port: int = 0):
+        recorded["app_dir"] = app_dir
+        recorded["host"] = host
+        recorded["port"] = port
+        return _FakeServer()
+
+    monkeypatch.setattr("wren.genbi.cli._make_preview_server", _fake_make_server)
+
+    result = runner.invoke(
+        app,
+        [
+            "genbi",
+            "open",
+            "myapp",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "4321",
+            "-p",
+            str(project),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert recorded == {
+        "app_dir": project / "apps" / "myapp",
+        "host": "0.0.0.0",
+        "port": 4321,
+    }
+    assert "http://0.0.0.0:4321/" in result.output
