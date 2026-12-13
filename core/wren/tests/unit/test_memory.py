@@ -805,6 +805,70 @@ class _FailingEmbedFn:
 
 
 @pytest.mark.unit
+class TestSchemaReplacement:
+    @pytest.fixture
+    def store(self, tmp_path, monkeypatch):
+        pytest.importorskip("lancedb", reason="wren[memory] extras not installed")
+        from wren.memory.store import MemoryStore  # noqa: PLC0415
+
+        monkeypatch.setattr(
+            "wren.memory.store.get_embedding_function", lambda _name: _StubEmbedFn()
+        )
+        store = MemoryStore(path=tmp_path)
+        store.index_schema(_MANIFEST, seed_queries=False)
+        return store
+
+    def test_reader_can_search_until_replacement_is_published(self, store, monkeypatch):
+        from wren.memory.store import MemoryStore  # noqa: PLC0415
+
+        reader = MemoryStore(path=store._path)
+        create_table = store._db.create_table
+        observed = []
+
+        def publish(*args, **kwargs):
+            observed.extend(
+                reader.get_context(_MANIFEST, "orders", threshold=0)["results"]
+            )
+            return create_table(*args, **kwargs)
+
+        monkeypatch.setattr(store._db, "create_table", publish)
+        replacement = {**_MANIFEST, "catalog": "replacement"}
+        store.index_schema(replacement, seed_queries=False)
+
+        assert observed, "reader lost the live schema before replacement was published"
+        assert reader.schema_is_current(replacement)
+        assert reader.get_context(replacement, "orders", threshold=0)["results"]
+        assert reader.get_context(_MANIFEST, "orders", threshold=0)["results"] == []
+
+    def test_failed_publication_preserves_previous_schema(self, store, monkeypatch):
+        def fail_publication(*args, **kwargs):
+            raise OSError("replacement write failed")
+
+        monkeypatch.setattr(store._db, "create_table", fail_publication)
+        with pytest.raises(OSError, match="replacement write failed"):
+            store.index_schema(
+                {**_MANIFEST, "catalog": "replacement"}, seed_queries=False
+            )
+
+        assert store.schema_is_current(_MANIFEST)
+        assert store.get_context(_MANIFEST, "orders", threshold=0)["results"]
+
+    def test_append_preserves_previous_schema(self, store):
+        replacement = {**_MANIFEST, "catalog": "replacement"}
+        store.index_schema(replacement, replace=False, seed_queries=False)
+
+        assert store.get_context(_MANIFEST, "orders", threshold=0)["results"]
+        assert store.get_context(replacement, "orders", threshold=0)["results"]
+        assert store.status()["tables"]["schema_items"] == 22
+
+    def test_empty_replacement_removes_previous_schema(self, store):
+        result = store.index_schema({}, seed_queries=False)
+
+        assert result == {"schema_items": 0, "seed_queries": 0}
+        assert store.get_context(_MANIFEST, "orders", threshold=0)["results"] == []
+
+
+@pytest.mark.unit
 class TestMemoryStoreLazyModelLoad:
     def test_status_reset_list_never_touch_model(self, tmp_path, monkeypatch):
         pytest.importorskip("lancedb", reason="wren[memory] extras not installed")
