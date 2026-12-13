@@ -23,7 +23,7 @@ use datafusion::logical_expr::{
 };
 use datafusion::optimizer::AnalyzerRule;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Debug;
 use std::sync::Arc;
 
@@ -1056,12 +1056,14 @@ impl ModelAnalyzeRule {
         match expr {
             Expr::Column(Column { relation, name, .. }) => {
                 if let Some(relation) = relation {
-                    Ok(self.rewrite_column_qualifier(relation, name, alias_model))
+                    Ok(self.rewrite_column_qualifier(
+                        relation,
+                        name,
+                        alias_model,
+                        &schema,
+                    ))
                 } else {
-                    let name = name.replace(
-                        self.analyzed_wren_mdl.wren_mdl().catalog_schema_prefix(),
-                        "",
-                    );
+                    let name = self.resolve_name_without_prefix(name, &schema, &[]);
                     let ident = ident(&name);
                     Ok(Transformed::yes(ident))
                 }
@@ -1087,11 +1089,55 @@ impl ModelAnalyzeRule {
         }
     }
 
+    /// Find the input field a column *name* refers to, removing the MDL
+    /// catalog/schema prefix only where the input removed it.
+    ///
+    /// The display name of a column derived from an expression embeds the
+    /// qualifiers of its inputs (`sum(wrenai.public.orders.price)`). Once the
+    /// input plan is rewritten, those qualifiers lose the prefix, so the outer
+    /// reference must lose it too. A name can also hold the prefix as data: the
+    /// literal in `SELECT 'test.test.x'` names its column `Utf8("test.test.x")`,
+    /// which the input keeps as is, and one name can hold both
+    /// (`test.test.customer.c_name || Utf8("test.test.z")`). The name format is
+    /// ambiguous (DataFusion does not escape quotes inside a literal's display
+    /// name), so instead of parsing it, the name is matched against the input
+    /// schema: the one field (under one of `qualifiers`, or any field when there
+    /// are none) that equals the name once the prefix is removed from both. With
+    /// no such single field, every occurrence of the prefix is removed, as before.
+    fn resolve_name_without_prefix(
+        &self,
+        name: String,
+        schema: &DFSchemaRef,
+        qualifiers: &[&TableReference],
+    ) -> String {
+        let mdl = self.analyzed_wren_mdl.wren_mdl();
+        let prefix = mdl.catalog_schema_prefix();
+        if prefix.is_empty() || !name.contains(prefix) {
+            return name;
+        }
+        let stripped = name.replace(prefix, "");
+        let mut matches = schema
+            .iter()
+            .filter(|(qualifier, _)| {
+                qualifiers.is_empty()
+                    || qualifier.is_some_and(|qualifier| qualifiers.contains(&qualifier))
+            })
+            .map(|(_, field)| field.name())
+            .filter(|field_name| field_name.replace(prefix, "") == stripped)
+            .collect::<BTreeSet<_>>()
+            .into_iter();
+        match (matches.next(), matches.next()) {
+            (Some(field_name), None) => field_name.clone(),
+            _ => stripped,
+        }
+    }
+
     fn rewrite_column_qualifier(
         &self,
         relation: TableReference,
         name: String,
         alias_model: &str,
+        schema: &DFSchemaRef,
     ) -> Transformed<Expr> {
         if belong_to_mdl(
             &self.analyzed_wren_mdl.wren_mdl(),
@@ -1106,15 +1152,15 @@ impl ModelAnalyzeRule {
             {
                 Transformed::yes(col(format!("{}.{}", alias_model, quoted(&name))))
             } else {
-                // handle Wren View
-                let name = name.replace(
-                    self.analyzed_wren_mdl.wren_mdl().catalog_schema_prefix(),
-                    "",
+                // handle Wren View or a derived table
+                // The input may still carry the full `catalog.schema.view` qualifier.
+                let qualifier = TableReference::bare(relation.table());
+                let name = self.resolve_name_without_prefix(
+                    name,
+                    schema,
+                    &[&relation, &qualifier],
                 );
-                Transformed::yes(Expr::Column(Column::new(
-                    Some(TableReference::bare(relation.table())),
-                    &name,
-                )))
+                Transformed::yes(Expr::Column(Column::new(Some(qualifier), &name)))
             }
         } else {
             Transformed::no(Expr::Column(Column {

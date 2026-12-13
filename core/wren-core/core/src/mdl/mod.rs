@@ -1154,6 +1154,51 @@ mod test {
         .await
     }
 
+    /// A manifest whose views produce columns named after expressions: one
+    /// embeds the MDL prefix as data (`'test.test.z'`), one holds an odd
+    /// number of `"` (DataFusion does not escape it in the display name).
+    fn derived_column_name_manifest() -> Manifest {
+        use crate::mdl::builder::ViewBuilder;
+        ManifestBuilder::new()
+            .catalog("test")
+            .schema("test")
+            .model(
+                ModelBuilder::new("customer")
+                    .table_reference("customer")
+                    .column(ColumnBuilder::new("c_custkey", "int").build())
+                    .column(ColumnBuilder::new("c_name", "string").build())
+                    .primary_key("c_custkey")
+                    .build(),
+            )
+            .view(
+                ViewBuilder::new("v_prefix_literal")
+                    .statement("select c_name || 'test.test.z' from test.test.customer")
+                    .build(),
+            )
+            .view(
+                ViewBuilder::new("v_quote_literal")
+                    .statement("select 'a\"' || c_name from test.test.customer")
+                    .build(),
+            )
+            .build()
+    }
+
+    async fn transform_derived_column_name_sql(sql: &str) -> Result<String> {
+        let analyzed_mdl = Arc::new(AnalyzedWrenMDL::analyze(
+            derived_column_name_manifest(),
+            Arc::new(HashMap::default()),
+            Mode::Unparse,
+        )?);
+        transform_sql_with_ctx(
+            &create_wren_ctx(None, None),
+            Arc::clone(&analyzed_mdl),
+            &[],
+            Arc::new(HashMap::new()),
+            sql,
+        )
+        .await
+    }
+
     #[tokio::test]
     async fn test_unsupported_join_condition_fails_only_where_planned() -> Result<()> {
         let manifest = ManifestBuilder::new()
@@ -1427,6 +1472,56 @@ mod test {
         )
         .await?;
         assert_snapshot!(result, @"SELECT customer.order_count, customer.order_count_by_key FROM (SELECT __relation__2.order_count AS order_count, __relation__2.order_count_by_key AS order_count_by_key FROM (SELECT __relation__1.__column__1 AS __column__1, __relation__1.__column__2 AS __column__2, __relation__1.order_count AS order_count, order_count_by_key.c_custkey AS __column__3, order_count_by_key.order_count_by_key AS order_count_by_key FROM (SELECT __relation__1.c_custkey AS c_custkey, count(__relation__1.__rel_101hu8sh51gp7__o_orderkey) AS order_count_by_key FROM (SELECT __rel_101hu8sh51gp7.__rel_101hu8sh51gp7__o_orderkey AS __rel_101hu8sh51gp7__o_orderkey, customer.c_custkey AS c_custkey FROM (SELECT orders.o_orderkey AS __rel_101hu8sh51gp7__o_orderkey FROM (SELECT orders.o_orderkey FROM (SELECT __source.o_orderkey AS o_orderkey FROM orders AS __source) AS orders) AS orders) AS __rel_101hu8sh51gp7 RIGHT OUTER JOIN (SELECT __source.c_custkey AS c_custkey FROM customer AS __source) AS customer ON __rel_101hu8sh51gp7.__rel_101hu8sh51gp7__o_orderkey = customer.c_custkey) AS __relation__1 GROUP BY __relation__1.c_custkey) AS order_count_by_key RIGHT OUTER JOIN (SELECT customer.c_custkey AS __column__1, order_count.c_custkey AS __column__2, order_count.order_count AS order_count FROM (SELECT __relation__1.c_custkey AS c_custkey, count(__relation__1.o_orderkey) AS order_count FROM (SELECT customer.c_custkey AS c_custkey, orders.o_custkey AS o_custkey, orders.o_orderkey AS o_orderkey FROM (SELECT orders.o_custkey, orders.o_orderkey FROM (SELECT orders.o_custkey, orders.o_orderkey FROM (SELECT __source.o_custkey AS o_custkey, __source.o_orderkey AS o_orderkey FROM orders AS __source) AS orders) AS orders) AS orders RIGHT OUTER JOIN (SELECT __source.c_custkey AS c_custkey FROM customer AS __source) AS customer ON orders.o_custkey = customer.c_custkey) AS __relation__1 GROUP BY __relation__1.c_custkey) AS order_count RIGHT OUTER JOIN (SELECT __source.c_custkey AS c_custkey FROM customer AS __source) AS customer ON order_count.c_custkey = customer.c_custkey) AS __relation__1 ON order_count_by_key.c_custkey = __relation__1.__column__1) AS __relation__2) AS customer");
+        Ok(())
+    }
+
+    /// https://github.com/Canner/WrenAI/issues/2772: a derived column whose
+    /// generated name contains the MDL catalog/schema prefix as data must keep
+    /// that name; only qualifiers the analyzer rewrote may lose the prefix.
+    #[tokio::test]
+    async fn test_derived_literal_column_keeps_catalog_prefix_in_name() -> Result<()> {
+        let actual = transform_derived_column_name_sql(
+            "SELECT * FROM (SELECT 'test.test.x' FROM test.test.customer) t",
+        )
+        .await?;
+        assert_sql_valid_executable(&actual).await?;
+        assert_snapshot!(actual, @r#"SELECT t."Utf8(""test.test.x"")" FROM (SELECT 'test.test.x' FROM (SELECT __source.c_custkey AS c_custkey, __source.c_name AS c_name FROM customer AS __source) AS customer) AS t"#);
+
+        // The prefix and an unbalanced quote in the same literal.
+        let actual = transform_derived_column_name_sql(
+            "SELECT * FROM (SELECT 'a\"test.test.x' FROM test.test.customer) t",
+        )
+        .await?;
+        assert_snapshot!(actual, @r#"SELECT t."Utf8(""a""test.test.x"")" FROM (SELECT 'a"test.test.x' FROM (SELECT __source.c_custkey AS c_custkey, __source.c_name AS c_name FROM customer AS __source) AS customer) AS t"#);
+        Ok(())
+    }
+
+    /// A derived column whose name holds an odd number of `"` and a real,
+    /// rewritten qualifier: the qualifier must still lose the prefix.
+    #[tokio::test]
+    async fn test_derived_column_with_quote_still_strips_rewritten_qualifier(
+    ) -> Result<()> {
+        let actual = transform_derived_column_name_sql(
+            "SELECT * FROM (SELECT 'a\"' || c_name FROM test.test.customer) t",
+        )
+        .await?;
+        assert_snapshot!(actual, @r#"SELECT t."Utf8(""a"") || customer.c_name" FROM (SELECT 'a"' || customer.c_name FROM (SELECT customer.c_name FROM (SELECT __source.c_name AS c_name FROM customer AS __source) AS customer) AS customer) AS t"#);
+        Ok(())
+    }
+
+    /// The Wren View shape of #2772: a view column named after an expression
+    /// that holds both a rewritten qualifier and the prefix as data.
+    #[tokio::test]
+    async fn test_view_column_named_after_expression_with_catalog_prefix() -> Result<()> {
+        let actual =
+            transform_derived_column_name_sql("SELECT * FROM test.test.v_prefix_literal")
+                .await?;
+        assert_snapshot!(actual, @r#"SELECT v_prefix_literal."customer.c_name || Utf8(""test.test.z"")" FROM (SELECT customer.c_name || 'test.test.z' FROM (SELECT customer.c_name FROM (SELECT __source.c_name AS c_name FROM customer AS __source) AS customer) AS customer) AS v_prefix_literal"#);
+
+        let actual =
+            transform_derived_column_name_sql("SELECT * FROM test.test.v_quote_literal")
+                .await?;
+        assert_snapshot!(actual, @r#"SELECT v_quote_literal."Utf8(""a"") || customer.c_name" FROM (SELECT 'a"' || customer.c_name FROM (SELECT customer.c_name FROM (SELECT __source.c_name AS c_name FROM customer AS __source) AS customer) AS customer) AS v_quote_literal"#);
         Ok(())
     }
 
