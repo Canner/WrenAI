@@ -274,6 +274,15 @@ def verify(
 _BYTE_RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 
 
+def _parse_decimal_capped(raw: str, cap: int) -> int:
+    """Parse a non-negative decimal string, clamping values above ``cap``."""
+    norm = raw.lstrip("0") or "0"
+    cap_s = str(cap)
+    if len(norm) > len(cap_s) or (len(norm) == len(cap_s) and norm > cap_s):
+        return cap
+    return int(norm)
+
+
 def _parse_byte_range(header: str, file_size: int) -> tuple[int, int] | str | None:
     """Parse a single ``Range: bytes=...`` header against ``file_size``.
 
@@ -287,14 +296,14 @@ def _parse_byte_range(header: str, file_size: int) -> tuple[int, int] | str | No
     if (not start_s and not end_s) or file_size <= 0:
         return "unsatisfiable"
     if not start_s:
-        suffix = int(end_s)
+        suffix = _parse_decimal_capped(end_s, file_size)
         if suffix <= 0:
             return "unsatisfiable"
         return max(0, file_size - suffix), file_size - 1
-    start = int(start_s)
+    start = _parse_decimal_capped(start_s, file_size)
     if start >= file_size:
         return "unsatisfiable"
-    end = min(int(end_s), file_size - 1) if end_s else file_size - 1
+    end = _parse_decimal_capped(end_s, file_size - 1) if end_s else file_size - 1
     if start > end:
         return "unsatisfiable"
     return start, end

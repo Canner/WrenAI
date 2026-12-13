@@ -322,6 +322,69 @@ def test_open_preview_server_supports_byte_ranges(tmp_path: Path) -> None:
             conn.close()
 
 
+def test_open_preview_server_handles_huge_byte_range_bounds(tmp_path: Path) -> None:
+    payload = b"0123456789ABCDEF"
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "orders.parquet").write_bytes(payload)
+    huge_nines = "9" * 4305
+    huge_zeros = "0" * 4305
+
+    with _serve_in_thread(tmp_path) as (host, port):
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        try:
+            conn.request(
+                "GET",
+                "/data/orders.parquet",
+                headers={"Range": f"bytes=0-{huge_nines}"},
+            )
+            clamped_end = conn.getresponse()
+            assert clamped_end.status == 206
+            assert clamped_end.getheader("Content-Range") == "bytes 0-15/16"
+            assert clamped_end.read() == payload
+
+            conn.request(
+                "GET",
+                "/data/orders.parquet",
+                headers={"Range": f"bytes={huge_zeros}-3"},
+            )
+            zero_padded = conn.getresponse()
+            assert zero_padded.status == 206
+            assert zero_padded.getheader("Content-Range") == "bytes 0-3/16"
+            assert zero_padded.read() == b"0123"
+
+            conn.request(
+                "GET",
+                "/data/orders.parquet",
+                headers={"Range": f"bytes=-{huge_nines}"},
+            )
+            huge_suffix = conn.getresponse()
+            assert huge_suffix.status == 206
+            assert huge_suffix.getheader("Content-Range") == "bytes 0-15/16"
+            assert huge_suffix.read() == payload
+
+            conn.request(
+                "GET",
+                "/data/orders.parquet",
+                headers={"Range": f"bytes={huge_nines}-"},
+            )
+            huge_start = conn.getresponse()
+            assert huge_start.status == 416
+            assert huge_start.getheader("Content-Range") == "bytes */16"
+            huge_start.read()
+
+            conn.request(
+                "GET",
+                "/data/orders.parquet",
+                headers={"Range": f"bytes=-{huge_zeros}"},
+            )
+            zero_suffix = conn.getresponse()
+            assert zero_suffix.status == 416
+            assert zero_suffix.getheader("Content-Range") == "bytes */16"
+            zero_suffix.read()
+        finally:
+            conn.close()
+
+
 def test_open_preview_server_directory_range_without_index_pages_attr(
     tmp_path: Path, monkeypatch
 ) -> None:
