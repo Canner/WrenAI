@@ -127,6 +127,28 @@ struct ModelPlanNodeBuilder {
 }
 
 impl ModelPlanNodeBuilder {
+    /// A plain physical column (no expression) the caller may read, used to scan
+    /// the source when no other source field is required. `None` if there is none.
+    fn row_retaining_column(&self, model: &Model) -> Result<Option<String>> {
+        for column in model.get_physical_columns(false) {
+            if column.is_calculated
+                || column.expression.as_ref().is_some_and(|e| !e.trim().is_empty())
+            {
+                continue;
+            }
+            let decision = self.access_control.column_access(
+                model.name(),
+                &column,
+                &self.properties,
+                Some(Arc::clone(&self.analyzed_wren_mdl)),
+            )?;
+            if !matches!(decision, ColumnAccessDecision::Deny { .. }) {
+                return Ok(Some(column.name().to_string()));
+            }
+        }
+        Ok(None)
+    }
+
     fn new(
         analyzed_wren_mdl: Arc<AnalyzedWrenMDL>,
         session_state: SessionStateRef,
@@ -369,6 +391,17 @@ impl ModelPlanNodeBuilder {
             || required_fields.is_empty()
             || self.required_calculation.is_empty()
         {
+            if source_required_fields.is_empty() && !required_fields.is_empty() {
+                // Only literal calculated columns are read: keep the source rows
+                // through one plain, accessible physical column. A wildcard would
+                // plan every non-calculated expression, even unrelated ones the
+                // query never reads.
+                if let Some(column) = self.row_retaining_column(&model)? {
+                    source_required_fields.push(Expr::Column(
+                        datafusion::common::Column::from_name(column),
+                    ));
+                }
+            }
             if required_fields.is_empty() || source_required_fields.is_empty() {
                 source_required_fields.insert(
                     0,
