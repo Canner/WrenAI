@@ -872,6 +872,17 @@ def test_relationship_unknown_cardinality_errors(tmp_path: Path):
     assert manifest["relationships"] == []
 
 
+@pytest.mark.parametrize("bad", [[], {}, ["ManyToOne"], 1])
+def test_relationship_non_string_cardinality_errors(tmp_path: Path, bad):
+    p = tmp_path / "card_container.json"
+    p.write_text(json.dumps(_two_datasets_with_relationship({"cardinality": bad})))
+    manifest, errors = build_manifest_from_ossie(p, data_source="postgres")
+    rel_errs = [e for e in errors if "relationship 'a_to_b'" in e.path]
+    assert rel_errs and rel_errs[0].level == "error"
+    assert "unknown cardinality" in rel_errs[0].message
+    assert manifest["relationships"] == []
+
+
 # ── CLI integration ──────────────────────────────────────────────────────
 
 
