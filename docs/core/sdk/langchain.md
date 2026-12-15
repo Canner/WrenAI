@@ -42,6 +42,12 @@ If `wrenai` is already installed (e.g. you use the CLI), the bare `pip install w
 
 ## Quickstart
 
+The examples on this page use an OpenAI model. Install its LangChain integration in the same environment and set `OPENAI_API_KEY` in your shell:
+
+```bash
+pip install langchain-openai
+```
+
 ```python
 from wren_langchain import WrenToolkit
 from langchain.agents import create_agent
