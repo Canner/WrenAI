@@ -29,6 +29,7 @@ import pyarrow as pa
 from sqlglot import exp, parse_one
 
 from wren.config import WrenConfig
+from wren.connector.base import strip_trailing_semicolon
 from wren.connector.factory import get_connector
 from wren.mdl import get_manifest_extractor, get_session_context, to_json_base64
 from wren.mdl.cte_rewriter import CTERewriter, get_sqlglot_dialect
@@ -110,7 +111,8 @@ class WrenEngine:
               → sqlglot generate (target dialect)
               → output SQL with model CTEs in target dialect
         """
-        return self._plan(sql, properties)
+        dialect = get_sqlglot_dialect(self.data_source)
+        return self._plan(strip_trailing_semicolon(sql, dialect), properties)
 
     # ------------------------------------------------------------------
     # SQL execution
@@ -125,6 +127,9 @@ class WrenEngine:
         read_only: bool = False,
     ) -> pa.Table:
         """Transpile and execute SQL, return results as an Arrow table."""
+        # sqlglot parses a comment after the terminating ``;`` as a second,
+        # empty statement, which the single-statement checks below reject.
+        sql = strip_trailing_semicolon(sql, get_sqlglot_dialect(self.data_source))
         if read_only:
             validate_read_only_query(sql, get_sqlglot_dialect(self.data_source))
             statement = parse_one(sql, dialect=get_sqlglot_dialect(self.data_source))

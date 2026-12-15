@@ -153,6 +153,18 @@ def _customers_engine():
     return engine
 
 
+def test_governed_query_admits_a_comment_after_the_terminating_semicolon():
+    engine = _customers_engine()
+    connector = Mock()
+    connector.query.return_value = pa.table({"id": [1]})
+    engine.dry_plan = Mock(return_value="SELECT id FROM customers")
+    engine._get_connector = Mock(return_value=connector)
+    assert engine.query(
+        "SELECT id FROM customers; -- note", read_only=True
+    ).to_pylist() == [{"id": 1}]
+    engine.dry_plan.assert_called_once_with("SELECT id FROM customers", None)
+
+
 @pytest.mark.parametrize(
     "sql",
     [
