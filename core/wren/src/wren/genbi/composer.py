@@ -35,12 +35,27 @@ warehouse/API at query time:
 _SNAPSHOT_GUIDANCE = """\
 **Snapshot mode** — fully serverless; data ships with the app:
 
-1. Export the project's data (e.g. the dlt pipeline's DuckDB output) to
-   parquet (or a .duckdb file) and place it inside the target folder as a
-   static asset (e.g. `data/*.parquet`).
-2. Point the engine profile's `source` at those static assets so the browser
-   queries them client-side via wren-core-wasm. No backend is involved.
+1. Export the tables the app needs as Parquet files and place them inside
+   the target folder as static assets (e.g. `data/*.parquet`).
+2. Fetch each complete file and register it with `registerParquet` before
+   calling `loadMDL`. The registered name must match the table referenced
+   by the corresponding MDL model.
+3. Pass an empty `source` to load the registered tables in memory. This
+   lets the preview serve the files with ordinary HTTP requests.
 """
+
+_SNAPSHOT_WIRING = """\
+  // Replace this example with one [physical table name, file URL] pair
+  // for every Parquet file required by the MDL.
+  const tables = [["orders", "./data/orders.parquet"]];
+  for (const [table, url] of tables) {
+    const response = await fetch(url);
+    if (!response.ok) {
+      throw new Error(`Could not load ${url} (HTTP ${response.status})`);
+    }
+    await engine.registerParquet(table, await response.arrayBuffer());
+  }
+  await engine.loadMDL(mdl, { source: "" });"""
 
 
 def _data_mode_guidance(data_mode: str) -> str:
@@ -80,6 +95,12 @@ def compose_build_instruction(
     data_source: str,
 ) -> str:
     """Return the full build instruction for the agent. Pure — no IO."""
+    guidance = _data_mode_guidance(data_mode)
+    wiring = (
+        _SNAPSHOT_WIRING
+        if data_mode == "snapshot"
+        else '  await engine.loadMDL(mdl, profile);   // profile: { source: "<endpoint-url>" }'
+    )
     return f"""\
 # GenBI App Build Instruction
 
@@ -97,7 +118,7 @@ the app folder:
   import {{ WrenEngine }} from
     "https://unpkg.com/@wrenai/wren-core-wasm@{WREN_CORE_WASM_VERSION}/dist/index.js";
   const engine = await WrenEngine.init();
-  await engine.loadMDL(mdl, profile);   // profile: {{ source: "<url-prefix-or-empty>" }}
+{wiring}
   const result = await engine.query(sql);
 </script>
 ```
@@ -115,7 +136,7 @@ the app folder:
 
 ## Data handling ({data_mode})
 
-{_data_mode_guidance(data_mode)}
+{guidance}
 
 ## Acceptance criteria
 
