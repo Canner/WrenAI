@@ -1691,6 +1691,28 @@ class TestMixedSpellingBinding:
         assert {(t.name, bool(t.this.quoted)) for t in refs} == ctes
 
     @pytest.mark.parametrize(
+        "sql",
+        [
+            'SELECT id FROM "CaseModel" UNION ALL SELECT x.id FROM ('
+            'WITH "CaseModel" AS (SELECT 99 AS id) SELECT id FROM casemodel n) x',
+            'WITH "CASEMODEL" AS (SELECT 0 AS id) '
+            'SELECT id FROM "CaseModel" UNION ALL SELECT x.id FROM ('
+            'WITH "CaseModel" AS (SELECT 99 AS id) SELECT id FROM casemodel n) x',
+        ],
+    )
+    def test_nested_user_cte_does_not_capture_the_reference(self, sql):
+        """Postgres reads ``casemodel`` as the model, not as the nested CTE
+        ``"CaseModel"``; rewriting it to that spelling would bind it there."""
+        out = _make_rewriter(_MIXED_CASE_MODEL_MANIFEST, DataSource.postgres).rewrite(
+            sql
+        )
+        ast = sqlglot.parse_one(out, dialect="postgres")
+        generated = ast.args["with_"].expressions[0].alias
+        assert [cte.alias for cte in ast.find_all(exp.CTE)].count(generated) == 1
+        refs = _refs_outside_generated_ctes(out, "postgres")
+        assert [ref.name for ref in refs] == [generated, generated]
+
+    @pytest.mark.parametrize(
         ("sql", "name", "quoted"),
         [
             ('SELECT id FROM "CaseModel"', "CaseModel", True),

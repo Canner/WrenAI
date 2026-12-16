@@ -344,7 +344,7 @@ class CTERewriter:
             clickhouse_compat.type_window_values(ast, self.schema)
         model_ctes = self._build_model_ctes(used_columns, user_table_refs, col_quoting)
         view_ctes = self._build_view_ctes(view_refs)
-        self._bind_refs_to_generated_ctes(ast, view_ctes, user_table_refs, view_refs)
+        self._bind_refs_to_generated_ctes(ast, model_ctes, view_ctes)
         self._avoid_cte_collisions(ast, model_ctes, view_ctes, user_cte_names)
         self._inject_ctes(ast, model_ctes + view_ctes)
         return self._render(ast, identify)
@@ -1438,9 +1438,8 @@ class CTERewriter:
     def _bind_refs_to_generated_ctes(
         self,
         ast: exp.Expression,
+        model_ctes: list[exp.CTE],
         view_ctes: list[exp.CTE],
-        user_table_refs: dict[str, tuple[str, bool]],
-        view_refs: dict[str, tuple[str, bool]],
     ) -> None:
         """Point every model or view reference at its generated CTE.
 
@@ -1451,16 +1450,30 @@ class CTERewriter:
         to a physical relation instead. Rewrite such a reference to the CTE's
         spelling, keeping what the user wrote as its alias so column
         qualifiers still resolve.
+
+        Where a user CTE at any depth has that spelling, the rewritten
+        reference could bind to it instead, so the generated CTE is given a
+        name of its own first.
         """
-        spellings = {
-            name: exp.to_identifier(written, quoted=quoted)
-            for refs in (view_refs, user_table_refs)
-            for name, (written, quoted) in refs.items()
-        }
-        # View bodies reference the generated model CTEs; model bodies hold
-        # physical tables and are left alone.
-        for body in [ast, *(cte.this for cte in view_ctes)]:
+        queryable_names = self.model_dict.keys() | self.view_names
+        generated: dict[str, exp.CTE] = {}
+        for cte in model_ctes + view_ctes:
+            identifier = cte.args["alias"].this
+            canonical = resolve_model_name(
+                identifier.name, identifier.quoted, queryable_names
+            )
+            generated.setdefault(canonical, cte)
+
+        # Resolve every reference before any identifier changes: the scope
+        # analysis that tells a model from a user CTE reads the names as
+        # written. View bodies reference the generated model CTEs; model
+        # bodies hold physical tables and are left alone.
+        bodies = [ast, *(cte.this for cte in view_ctes)]
+        user_cte_names: set[str] = set()
+        refs: list[tuple[exp.Table, exp.CTE]] = []
+        for body in bodies:
             names = self._collect_user_cte_names(body)
+            user_cte_names |= names
             for _, tables in self._scoped_table_sources(body, names):
                 for table in tables:
                     identifier = table.this
@@ -1475,15 +1488,48 @@ class CTERewriter:
                     ) or resolve_model_name(
                         identifier.name, identifier.quoted, self.view_names
                     )
-                    spelling = spellings.get(canonical)
-                    if spelling is None or (
-                        spelling.name == identifier.name
-                        and bool(spelling.quoted) == bool(identifier.quoted)
-                    ):
-                        continue
-                    if not table.alias:
-                        table.set("alias", exp.TableAlias(this=identifier.copy()))
-                    table.set("this", spelling.copy())
+                    cte = generated.get(canonical)
+                    if cte is not None:
+                        refs.append((table, cte))
+
+        def differs(table: exp.Table, cte: exp.CTE) -> bool:
+            spelling = cte.args["alias"].this
+            return spelling.name != table.name or bool(spelling.quoted) != bool(
+                table.this.quoted
+            )
+
+        reserved = (
+            user_cte_names
+            | {cte.alias.lower() for cte in generated.values()}
+            | {
+                table.name.lower()
+                for body in [*bodies, *(cte.this for cte in model_ctes)]
+                for table in body.find_all(exp.Table)
+            }
+        )
+        renamed: set[int] = set()
+        for table, cte in refs:
+            if (
+                id(cte) in renamed
+                or not differs(table, cte)
+                or cte.alias.lower() not in user_cte_names
+            ):
+                continue
+            renamed.add(id(cte))
+            base = f"wren_model_{cte.alias}"
+            name, suffix = base, 1
+            while name.lower() in reserved:
+                name = f"{base}_{suffix}"
+                suffix += 1
+            reserved.add(name.lower())
+            cte.args["alias"].set("this", exp.to_identifier(name, quoted=True))
+
+        for table, cte in refs:
+            if not differs(table, cte):
+                continue
+            if not table.alias:
+                table.set("alias", exp.TableAlias(this=table.this.copy()))
+            table.set("this", cte.args["alias"].this.copy())
 
     def _inject_ctes(self, ast: exp.Expression, model_ctes: list[exp.CTE]) -> None:
         """Prepend *model_ctes* before any existing user CTEs in *ast*."""

@@ -610,6 +610,8 @@ class TestPostgresMixedCaseModelBinding:
             'SELECT a.label, b.label AS other FROM orders a JOIN "Orders" b ON a.id = b.id',
             'SELECT label FROM "Orders" UNION ALL SELECT orders.label FROM orders',
             'SELECT label FROM orders WHERE label IN (SELECT label FROM "Orders")',
+            'SELECT label FROM "Orders" UNION ALL SELECT x.label FROM ('
+            "WITH \"Orders\" AS (SELECT 'decoy' AS label) SELECT label FROM orders n) x",
         ],
     )
     def test_reads_only_the_model(self, engine: WrenEngine, sql: str) -> None:
