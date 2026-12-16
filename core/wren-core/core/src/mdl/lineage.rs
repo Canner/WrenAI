@@ -800,9 +800,8 @@ impl Display for DatasetLink {
 /// 3. Every level in each hierarchy must reference a defined dimension or time_dimension.
 pub(super) fn validate_cubes(mdl: &WrenMDL) -> Result<()> {
     for cube in mdl.manifest.cubes.iter() {
-        if mdl.get_model(&cube.base_object).is_none()
-            && mdl.get_view(&cube.base_object).is_none()
-        {
+        let base_model = mdl.get_model(&cube.base_object);
+        if base_model.is_none() && mdl.get_view(&cube.base_object).is_none() {
             return plan_err!(
                 "Cube '{}': baseObject '{}' is not a defined Model or View",
                 cube.name,
@@ -810,7 +809,7 @@ pub(super) fn validate_cubes(mdl: &WrenMDL) -> Result<()> {
             );
         }
 
-        validate_measure_cycles(cube, mdl.get_model(&cube.base_object).as_deref())?;
+        validate_measure_cycles(cube, base_model.as_deref())?;
 
         let all_dim_names: HashSet<&str> = cube
             .dimensions
@@ -1648,6 +1647,44 @@ mod test {
                     .dimension(
                         CubeDimensionBuilder::new("order_id", "order_id", "INTEGER")
                             .build(),
+                    )
+                    .build(),
+            )
+            .build();
+        if let Err(err) = AnalyzedWrenMDL::analyze(
+            manifest,
+            Arc::new(HashMap::default()),
+            Mode::Unparse,
+        ) {
+            panic!("expected Ok, got error: {err}");
+        }
+    }
+
+    #[test]
+    fn test_validate_cube_measure_named_like_base_column_reads_other_measure() {
+        // `amount` reads the base column; `order_count` is an edge to another
+        // measure that does not lead back, so there is no cycle.
+        let manifest = ManifestBuilder::new()
+            .model(
+                ModelBuilder::new("orders")
+                    .table_reference("orders")
+                    .column(ColumnBuilder::new("order_id", "integer").build())
+                    .column(ColumnBuilder::new("amount", "double").build())
+                    .build(),
+            )
+            .cube(
+                CubeBuilder::new("order_metrics", "orders")
+                    .measure(
+                        MeasureBuilder::new("order_count", "COUNT(order_id)", "BIGINT")
+                            .build(),
+                    )
+                    .measure(
+                        MeasureBuilder::new(
+                            "amount",
+                            "SUM(amount) + order_count",
+                            "DOUBLE",
+                        )
+                        .build(),
                     )
                     .build(),
             )
