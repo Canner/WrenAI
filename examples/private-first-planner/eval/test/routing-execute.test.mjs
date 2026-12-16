@@ -87,6 +87,26 @@ test('a scalar passes only as exactly one row and one column', () => {
   assert.equal(scoreAnswer(table(['a'], [[100.5]]), expected).passed, true);
 });
 
+test('NULL matches only explicit NULL, independently of zero and numeric tolerance', () => {
+  const missing = { match: 'scalar', rows: [[null]], tolerance: { numeric: 100 } };
+  assert.equal(scoreAnswer(table(['v'], [[null]]), missing).passed, true);
+  for (const value of [0, '0', '', undefined, 'NULL', NaN]) {
+    assert.equal(scoreAnswer(table(['v'], [[value]]), missing).passed, false);
+  }
+  assert.equal(scoreAnswer(table(['v'], [[null]]), { match: 'scalar', rows: [[0]] }).passed, false);
+  assert.equal(scoreAnswer(table(['v'], [[0]]), { match: 'scalar', rows: [[0]] }).passed, true);
+  assert.equal(scoreAnswer(table(['v', 'extra'], [[null, null]]), missing).passed, false);
+});
+
+for (const match of ['ordered', 'set']) test(`${match} tables preserve NULL and zero in their column positions`, () => {
+  const expected = { match, rows: [['2024-01-01', null], ['2024-02-01', 0]],
+    tolerance: { numeric: 100 }, scales: [1, 0.01] };
+  assert.equal(scoreAnswer(table(['month', 'value'], expected.rows), expected).passed, true);
+  assert.equal(scoreAnswer(table(['month', 'value'], [['2024-01-01', 0], ['2024-02-01', null]]), expected).passed, false);
+  assert.equal(scoreAnswer(table(['month', 'value'], [['2024-01-01', undefined], ['2024-02-01', 0]]), expected).passed, false);
+  assert.equal(scoreAnswer(table(['value', 'month'], [[null, '2024-01-01'], [0, '2024-02-01']]), expected).passed, false);
+});
+
 test('table cells are matched by column position, and the column count must equal the expected width', () => {
   const rows = [['2025-01-01', 120, 100], ['2025-04-01', 130, 90]];
   assert.equal(scoreAnswer(table(['q', 'cur', 'prev'], [['2025-01-01', 120, 100], ['2025-04-01', 130, 90]]), { match: 'ordered', rows }).passed, true);
@@ -179,7 +199,7 @@ test('a filter value without a binding is not rendered as a bare token', () => {
 
 test('a step without filters renders the same text with or without bindings', () => {
   const step = fullStep({ metric: 'orders_count', grain: 'month', dimensions: ['channel'], compare: 'year_over_year', period: ['2025-01-01', '2026-01-01'] }, 0);
-  const text = "Metric: orders_count (Orders). Count of orders placed in the period.\nPeriod: 2025-01-01 inclusive to 2026-01-01 exclusive, UTC.\nGrain: one value per calendar month.\nBreak down by: channel (Marketing channel).\nFilters: none beyond the project declared defaults.\nComparison: year_over_year; also return the comparison period's value.\nRequired shape: One row per calendar month (UTC, native date of the bucket start) and channel (Marketing channel), with one numeric column for the metric. Columns in this order: 1) the calendar month bucket start date, 2) channel (Marketing channel), 3) the metric value, 4) the comparison period's metric value.\nUse the project definition and declared defaults of the metric. Execute only this retrieval step.";
+  const text = "Metric: orders_count (Orders). Count of non-cancelled orders placed in the period; test accounts excluded by default. A test-accounts-only request replaces only the account filter and still excludes cancelled orders.\nPeriod: 2025-01-01 inclusive to 2026-01-01 exclusive, UTC.\nGrain: one value per calendar month.\nBreak down by: channel (Marketing channel).\nFilters: none beyond the project declared defaults.\nComparison: year_over_year; also return the comparison period's value.\nRequired shape: One row per calendar month (UTC, native date of the bucket start) and channel (Marketing channel), with one numeric column for the metric. Columns in this order: 1) the calendar month bucket start date, 2) channel (Marketing channel), 3) the metric value, 4) the comparison period's metric value.\nUse the project definition and declared defaults of the metric. Execute only this retrieval step.";
   assert.equal(stepQuestion(step, vocabulary), text);
   assert.equal(stepQuestion(step, vocabulary, admitBindings(bindingsJson)), text);
 });

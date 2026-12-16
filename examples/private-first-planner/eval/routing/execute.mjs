@@ -92,6 +92,7 @@ const text = value => typeof value !== 'string' || number(value) !== null ? null
 // pass: a series fails, and `checks.evaluator_derived_would_match` only reports whether its mean would have matched.
 // `scales` lists factors under which the numbers are the same answer (a ratio as a percentage or a fraction).
 // Column names are never compared: the host, not the worker, labels columns.
+// Explicit expected NULL matches only an actual NULL; zero, missing cells and strings are distinct.
 export function scoreAnswer(result, expected, options = {}) {
   const scales = expected.scales ?? [1]; let last;
   for (const scale of scales) {
@@ -104,7 +105,9 @@ export function scoreAnswer(result, expected, options = {}) {
 function scoreTable(result, expected, { reduce = null } = {}) {
   if (result?.kind !== 'table' || !Array.isArray(result.columns) || !Array.isArray(result.rows)) return { passed: false, checks: { table: false } };
   const keys = result.columns.map(c => c.key), rows = result.rows.map(row => keys.map(k => row[k]));
-  const tolerance = (expected.tolerance?.numeric ?? 0) + 1e-9, close = (a, b) => a !== null && Math.abs(a - b) <= tolerance;
+  const tolerance = (expected.tolerance?.numeric ?? 0) + 1e-9;
+  const close = (a, b) => a !== null && typeof b === 'number' && Number.isFinite(b) && Math.abs(a - b) <= tolerance;
+  const matchesNumber = (value, want) => want === null ? value === null : close(number(value), want);
   if (expected.match === 'scalar') {
     const want = expected.rows[0][0];
     if (reduce === 'mean' && rows.length > 1) {
@@ -113,12 +116,12 @@ function scoreTable(result, expected, { reduce = null } = {}) {
       return { passed: false, checks: { table: true, value: false, shape: false, evaluator_derived_would_match: derived } };
     }
     // `value` reports whether the lone row holds the number anywhere; only the one-row, one-column shape passes.
-    const value = rows.length === 1 && rows[0].some(cell => close(number(cell), want)), shape = rows.length === 1 && keys.length === 1;
+    const value = rows.length === 1 && rows[0].some(cell => matchesNumber(cell, want)), shape = rows.length === 1 && keys.length === 1;
     return { passed: value && shape, checks: { table: true, value, shape } };
   }
   requireThat(['set', 'ordered'].includes(expected.match));
   const fits = (row, want) => row.length === want.length
-    && want.every((cell, i) => typeof cell === 'number' ? close(number(row[i]), cell) : text(row[i]) !== null && text(row[i]) === text(cell));
+    && want.every((cell, i) => cell === null || typeof cell === 'number' ? matchesNumber(row[i], cell) : text(row[i]) !== null && text(row[i]) === text(cell));
   const count = rows.length === expected.rows.length;
   let value = count;
   if (value && expected.match === 'ordered') value = expected.rows.every((want, i) => fits(rows[i], want));
