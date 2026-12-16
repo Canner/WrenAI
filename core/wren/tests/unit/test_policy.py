@@ -520,6 +520,49 @@ def test_column_named_like_a_reader_is_not_a_reader_call(column, config):
     validate_sql_policy(parse_one(sql, dialect="postgres"), _MODELS, config)
 
 
+@pytest.mark.parametrize(
+    ("sql", "config"),
+    [
+        (
+            'WITH "/etc/data.csv" AS (SELECT o.o_orderkey FROM orders o, '
+            "'/etc/data.csv' r) SELECT * FROM \"/etc/data.csv\"",
+            _READER_GUARD,
+        ),
+        (
+            "WITH raw_events AS (SELECT * FROM raw_events) SELECT * FROM raw_events",
+            WrenConfig(strict_mode=True),
+        ),
+        (
+            "WITH a AS (SELECT * FROM raw_events), raw_events AS (SELECT 1 AS x) "
+            "SELECT * FROM a",
+            WrenConfig(strict_mode=True),
+        ),
+    ],
+)
+def test_cte_name_does_not_cover_a_reference_inside_its_own_definition(sql, config):
+    with pytest.raises(WrenError) as exc_info:
+        validate_sql_policy(parse_one(sql, dialect="duckdb"), _MODELS, config)
+    assert exc_info.value.error_code == ErrorCode.MODEL_NOT_FOUND
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "WITH a AS (SELECT * FROM orders), b AS (SELECT * FROM a) SELECT * FROM b",
+        "WITH a AS (SELECT * FROM orders) "
+        "SELECT * FROM (WITH b AS (SELECT * FROM a) SELECT * FROM b) t",
+        "WITH a AS (SELECT * FROM orders), "
+        "b AS (SELECT * FROM (SELECT * FROM a) s) SELECT * FROM b",
+        "WITH RECURSIVE r AS (SELECT o_orderkey FROM orders UNION ALL "
+        "SELECT o_orderkey FROM r) SELECT * FROM r",
+    ],
+)
+def test_cte_references_in_scope_still_pass_strict_mode(sql):
+    validate_sql_policy(
+        parse_one(sql, dialect="duckdb"), _MODELS, WrenConfig(strict_mode=True)
+    )
+
+
 def test_reader_can_never_be_opted_in_as_source_func():
     # allowed_source_functions must NEVER unblock a data reader — only
     # generators are opt-in-able. A reader on the allowlist is still blocked.

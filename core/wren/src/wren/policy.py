@@ -339,14 +339,27 @@ def validate_sql_policy(
 
 
 def _visible_cte_names(node: exp.Expression) -> set[str]:
-    """Return CTE names visible at *node*'s scope by walking up the AST."""
+    """Return CTE names visible at *node*'s scope by walking up the AST.
+
+    Inside a CTE's own definition only the CTEs declared before it are in
+    scope (all of them under ``WITH RECURSIVE``). There the CTE's own name, or
+    a later sibling's, binds to a physical relation of that name.
+    """
     names: set[str] = set()
-    cursor = node.parent
+    child, cursor = node, node.parent
+    enclosing_cte = None
     while cursor is not None:
-        # A WITH clause is visible to its parent SELECT and siblings.
+        if isinstance(cursor, exp.CTE):
+            enclosing_cte = cursor
         with_clause = cursor.args.get("with_") if hasattr(cursor, "args") else None
         if isinstance(with_clause, exp.With):
-            for cte in with_clause.expressions:
+            ctes = with_clause.expressions
+            if child is with_clause and not with_clause.args.get("recursive"):
+                position = next(
+                    (i for i, cte in enumerate(ctes) if cte is enclosing_cte), 0
+                )
+                ctes = ctes[:position]
+            for cte in ctes:
                 alias = cte.args.get("alias")
                 if alias:
                     cte_name = (
@@ -355,7 +368,7 @@ def _visible_cte_names(node: exp.Expression) -> set[str]:
                         else str(alias.this)
                     )
                     names.add(cte_name.lower())
-        cursor = cursor.parent
+        child, cursor = cursor, cursor.parent
     return names
 
 
