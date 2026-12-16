@@ -308,6 +308,7 @@ def validate_sql_policy(
     ast: exp.Expression,
     model_names: set[str],
     config: WrenConfig,
+    dialect: str | None = None,
 ) -> None:
     """Raise ``WrenError`` if the SQL violates strict-mode policies.
 
@@ -319,6 +320,9 @@ def validate_sql_policy(
         Set of model names defined in the MDL manifest.
     config:
         Wren configuration with strict_mode and denied_functions settings.
+    dialect:
+        sqlglot dialect the query was parsed in. Decides whether a CTE may
+        name itself without ``WITH RECURSIVE``.
     """
     # Always on, independent of strict mode: strict mode governs *which tables*
     # may be named, not *what may be done to them*.
@@ -331,20 +335,27 @@ def validate_sql_policy(
         # source-only table scan below.
         _check_data_readers(ast)
     if config.strict_mode:
-        _check_tables(ast, model_names, config.allowed_source_functions)
+        _check_tables(ast, model_names, config.allowed_source_functions, dialect)
     elif config.deny_data_readers:
-        _check_file_tables(ast, model_names)
+        _check_file_tables(ast, model_names, dialect)
     if config.denied_functions:
         _check_functions(ast, config.denied_functions)
 
 
-def _visible_cte_names(node: exp.Expression) -> set[str]:
+# Dialects where a CTE that names itself is recursive without the keyword.
+# Elsewhere such a reference binds to a physical relation of that name.
+_IMPLICIT_RECURSION_DIALECTS = frozenset({"tsql", "oracle", "snowflake"})
+
+
+def _visible_cte_names(node: exp.Expression, dialect: str | None = None) -> set[str]:
     """Return CTE names visible at *node*'s scope by walking up the AST.
 
     Inside a CTE's own definition only the CTEs declared before it are in
-    scope (all of them under ``WITH RECURSIVE``). There the CTE's own name, or
-    a later sibling's, binds to a physical relation of that name.
+    scope (all of them under ``WITH RECURSIVE``), plus the CTE itself in a
+    dialect with implicit recursion. Otherwise the CTE's own name, or a later
+    sibling's, binds to a physical relation of that name.
     """
+    own_name_in_scope = dialect in _IMPLICIT_RECURSION_DIALECTS
     names: set[str] = set()
     child, cursor = node, node.parent
     enclosing_cte = None
@@ -358,7 +369,7 @@ def _visible_cte_names(node: exp.Expression) -> set[str]:
                 position = next(
                     (i for i, cte in enumerate(ctes) if cte is enclosing_cte), 0
                 )
-                ctes = ctes[:position]
+                ctes = ctes[: position + own_name_in_scope]
             for cte in ctes:
                 alias = cte.args.get("alias")
                 if alias:
@@ -378,7 +389,9 @@ def _visible_cte_names(node: exp.Expression) -> set[str]:
 _FILE_TABLE_CHARS = frozenset("./\\:")
 
 
-def _check_file_tables(ast: exp.Expression, model_names: set[str]) -> None:
+def _check_file_tables(
+    ast: exp.Expression, model_names: set[str], dialect: str | None = None
+) -> None:
     """Block table names that are file paths or URLs, outside strict mode.
 
     Strict mode needs no such check: there every table must be an MDL model.
@@ -392,7 +405,7 @@ def _check_file_tables(ast: exp.Expression, model_names: set[str]) -> None:
         )
         if resolve_model_name(name, quoted, model_names) is not None:
             continue
-        if name.lower() in _visible_cte_names(table):
+        if name.lower() in _visible_cte_names(table, dialect):
             continue
         # The name is the target, so it stays out of the message.
         raise WrenError(
@@ -408,6 +421,7 @@ def _check_tables(
     ast: exp.Expression,
     model_names: set[str],
     allowed_source_functions: frozenset[str] = frozenset(),
+    dialect: str | None = None,
 ) -> None:
     for table in ast.find_all(exp.Table):
         name = table.name
@@ -437,7 +451,7 @@ def _check_tables(
         )
         if resolve_model_name(name, quoted, model_names) is not None:
             continue
-        if name.lower() in _visible_cte_names(table):
+        if name.lower() in _visible_cte_names(table, dialect):
             continue
         raise WrenError(
             ErrorCode.MODEL_NOT_FOUND,

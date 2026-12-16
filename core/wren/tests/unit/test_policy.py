@@ -563,6 +563,33 @@ def test_cte_references_in_scope_still_pass_strict_mode(sql):
     )
 
 
+_SELF_NAMING_CTE = (
+    "WITH r AS (SELECT o_orderkey FROM orders UNION ALL "
+    "SELECT o_orderkey FROM r) SELECT * FROM r"
+)
+
+
+@pytest.mark.parametrize("dialect", ["tsql", "oracle", "snowflake"])
+def test_cte_naming_itself_is_recursive_without_the_keyword(dialect):
+    validate_sql_policy(
+        parse_one(_SELF_NAMING_CTE, dialect=dialect),
+        _MODELS,
+        WrenConfig(strict_mode=True),
+        dialect,
+    )
+
+
+@pytest.mark.parametrize("dialect", ["duckdb", "postgres", "mysql", "bigquery", None])
+def test_cte_naming_itself_reads_a_table_where_recursion_needs_the_keyword(dialect):
+    with pytest.raises(WrenError, match="'r' is not defined"):
+        validate_sql_policy(
+            parse_one(_SELF_NAMING_CTE, dialect=dialect),
+            _MODELS,
+            WrenConfig(strict_mode=True),
+            dialect,
+        )
+
+
 def test_reader_can_never_be_opted_in_as_source_func():
     # allowed_source_functions must NEVER unblock a data reader — only
     # generators are opt-in-able. A reader on the allowlist is still blocked.

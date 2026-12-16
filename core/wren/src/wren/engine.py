@@ -238,7 +238,7 @@ class WrenEngine:
             # statement check inside it is not gated on strict mode, which
             # governs which tables may be named rather than what may be done to
             # them.
-            validate_sql_policy(ast, queryable_names, self._config)
+            validate_sql_policy(ast, queryable_names, self._config, dialect)
 
             # Resolve table refs to canonical manifest names so that
             # ``extract_by`` (case-sensitive in Rust) finds them under SQL's
