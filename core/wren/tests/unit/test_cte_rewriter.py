@@ -9,6 +9,7 @@ import duckdb
 import orjson
 import pytest
 import sqlglot
+from sqlglot import exp
 
 from wren.config import WrenConfig
 from wren.engine import WrenEngine
@@ -1602,3 +1603,115 @@ class TestCaseSensitiveBinding:
         # Output is force-quoted; the manifest-case column survives.
         assert "Amount" in out
         assert "select 1" not in out.lower()
+
+
+_MIXED_CASE_VIEW_MANIFEST = {
+    **_MIXED_CASE_MODEL_MANIFEST,
+    "views": [{"name": "CaseView", "statement": 'SELECT id FROM "CaseModel"'}],
+}
+
+
+def _refs_outside_generated_ctes(sql: str, dialect: str) -> list[exp.Table]:
+    """Return the unqualified table references in *sql*.
+
+    A model CTE body reads its physical table by a schema-qualified name, so
+    what is left is every reference that has to bind to a generated CTE.
+    """
+    ast = sqlglot.parse_one(sql, dialect=dialect)
+    return [t for t in ast.find_all(exp.Table) if t.name and not t.db]
+
+
+def _cte_spellings(sql: str, dialect: str) -> set[tuple[str, bool]]:
+    ast = sqlglot.parse_one(sql, dialect=dialect)
+    return {
+        (cte.args["alias"].this.name, bool(cte.args["alias"].this.quoted))
+        for cte in ast.args["with_"].expressions
+    }
+
+
+class TestMixedSpellingBinding:
+    """Two spellings of one model in a query bind to the same generated CTE."""
+
+    @pytest.mark.parametrize(
+        "data_source",
+        [DataSource.postgres, DataSource.snowflake, DataSource.duckdb],
+    )
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            'SELECT a.id, b.id FROM "CaseModel" a JOIN casemodel b ON a.id = b.id',
+            'SELECT a.id, b.id FROM casemodel a JOIN "CaseModel" b ON a.id = b.id',
+            'SELECT id FROM "CaseModel" UNION ALL SELECT id FROM casemodel',
+            'SELECT id FROM "CaseModel" WHERE id IN (SELECT id FROM CASEMODEL)',
+            "WITH u AS (SELECT id FROM casemodel) "
+            'SELECT u.id FROM u JOIN "CaseModel" c ON u.id = c.id',
+        ],
+    )
+    def test_every_reference_uses_the_cte_spelling(self, data_source, sql):
+        dialect = get_sqlglot_dialect(data_source)
+        out = _make_rewriter(_MIXED_CASE_MODEL_MANIFEST, data_source).rewrite(sql)
+
+        model_ctes = _cte_spellings(out, dialect) - {("u", False), ("u", True)}
+        assert len(model_ctes) == 1
+        refs = [
+            (t.name, bool(t.this.quoted))
+            for t in _refs_outside_generated_ctes(out, dialect)
+            if t.name != "u"
+        ]
+        assert len(refs) == 2
+        assert set(refs) == model_ctes
+
+    def test_unaliased_reference_keeps_its_qualifier(self):
+        """The rewritten reference is aliased as written, so ``casemodel.id``
+        still resolves."""
+        out = _make_rewriter(_MIXED_CASE_MODEL_MANIFEST, DataSource.postgres).rewrite(
+            'SELECT "CaseModel".id FROM "CaseModel" '
+            "UNION ALL SELECT casemodel.id FROM casemodel"
+        )
+        first, second = _refs_outside_generated_ctes(out, "postgres")
+        assert (first.name, first.alias) == ("CaseModel", "")
+        assert (second.name, second.this.quoted) == ("CaseModel", True)
+        assert (second.alias, second.args["alias"].this.quoted) == ("casemodel", False)
+
+    @pytest.mark.parametrize(
+        "data_source",
+        [DataSource.postgres, DataSource.snowflake, DataSource.duckdb],
+    )
+    def test_view_body_reference_uses_the_cte_spelling(self, data_source):
+        """A view statement names the model its own way; the model CTE is
+        named after the query's reference, and the view body has to follow."""
+        dialect = get_sqlglot_dialect(data_source)
+        out = _make_rewriter(_MIXED_CASE_VIEW_MANIFEST, data_source).rewrite(
+            'SELECT m.id FROM casemodel m JOIN "CaseView" v ON m.id = v.id'
+        )
+        ctes = _cte_spellings(out, dialect)
+        assert {name for name, _ in ctes} == {"casemodel", "CaseView"}
+        refs = _refs_outside_generated_ctes(out, dialect)
+        assert len(refs) == 3
+        assert {(t.name, bool(t.this.quoted)) for t in refs} == ctes
+
+    @pytest.mark.parametrize(
+        ("sql", "name", "quoted"),
+        [
+            ('SELECT id FROM "CaseModel"', "CaseModel", True),
+            ("SELECT id FROM casemodel", "casemodel", False),
+            (
+                "SELECT a.id FROM casemodel a JOIN casemodel b ON a.id = b.id",
+                "casemodel",
+                False,
+            ),
+        ],
+    )
+    def test_single_spelling_is_left_as_written(self, sql, name, quoted):
+        out = _make_rewriter(_MIXED_CASE_MODEL_MANIFEST, DataSource.postgres).rewrite(
+            sql
+        )
+        assert _cte_spellings(out, "postgres") == {(name, quoted)}
+        for ref in _refs_outside_generated_ctes(out, "postgres"):
+            assert (ref.name, bool(ref.this.quoted)) == (name, quoted)
+        # No alias is added to a reference that already matches.
+        assert parse_one_from(out).alias == parse_one_from(sql).alias
+
+
+def parse_one_from(sql: str) -> exp.Table:
+    return sqlglot.parse_one(sql, dialect="postgres").find(exp.From).this

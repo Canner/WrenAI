@@ -344,6 +344,7 @@ class CTERewriter:
             clickhouse_compat.type_window_values(ast, self.schema)
         model_ctes = self._build_model_ctes(used_columns, user_table_refs, col_quoting)
         view_ctes = self._build_view_ctes(view_refs)
+        self._bind_refs_to_generated_ctes(ast, view_ctes, user_table_refs, view_refs)
         self._avoid_cte_collisions(ast, model_ctes, view_ctes, user_cte_names)
         self._inject_ctes(ast, model_ctes + view_ctes)
         return self._render(ast, identify)
@@ -1433,6 +1434,56 @@ class CTERewriter:
                     if not table.alias:
                         table.set("alias", exp.TableAlias(this=identifier.copy()))
                     table.set("this", replacement.copy())
+
+    def _bind_refs_to_generated_ctes(
+        self,
+        ast: exp.Expression,
+        view_ctes: list[exp.CTE],
+        user_table_refs: dict[str, tuple[str, bool]],
+        view_refs: dict[str, tuple[str, bool]],
+    ) -> None:
+        """Point every model or view reference at its generated CTE.
+
+        One CTE is generated per model or view, named as its first reference
+        is written. A later reference written differently (``"Orders"`` then
+        ``orders``) resolves to the same model, but the database compares the
+        two spellings by its own identifier rules and can bind the second one
+        to a physical relation instead. Rewrite such a reference to the CTE's
+        spelling, keeping what the user wrote as its alias so column
+        qualifiers still resolve.
+        """
+        spellings = {
+            name: exp.to_identifier(written, quoted=quoted)
+            for refs in (view_refs, user_table_refs)
+            for name, (written, quoted) in refs.items()
+        }
+        # View bodies reference the generated model CTEs; model bodies hold
+        # physical tables and are left alone.
+        for body in [ast, *(cte.this for cte in view_ctes)]:
+            names = self._collect_user_cte_names(body)
+            for _, tables in self._scoped_table_sources(body, names):
+                for table in tables:
+                    identifier = table.this
+                    if (
+                        table.db
+                        or table.catalog
+                        or not isinstance(identifier, exp.Identifier)
+                    ):
+                        continue
+                    canonical = resolve_model_name(
+                        identifier.name, identifier.quoted, self.model_dict
+                    ) or resolve_model_name(
+                        identifier.name, identifier.quoted, self.view_names
+                    )
+                    spelling = spellings.get(canonical)
+                    if spelling is None or (
+                        spelling.name == identifier.name
+                        and bool(spelling.quoted) == bool(identifier.quoted)
+                    ):
+                        continue
+                    if not table.alias:
+                        table.set("alias", exp.TableAlias(this=identifier.copy()))
+                    table.set("this", spelling.copy())
 
     def _inject_ctes(self, ast: exp.Expression, model_ctes: list[exp.CTE]) -> None:
         """Prepend *model_ctes* before any existing user CTEs in *ast*."""
