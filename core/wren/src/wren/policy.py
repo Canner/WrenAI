@@ -16,6 +16,7 @@ from functools import lru_cache
 from typing import Iterable
 
 from sqlglot import exp, parse_one
+from sqlglot.dialects.dialect import Dialect
 from sqlglot.errors import SqlglotError
 
 from wren.config import WrenConfig
@@ -342,6 +343,21 @@ def validate_sql_policy(
         _check_functions(ast, config.denied_functions)
 
 
+def _folded_name(identifier: exp.Expression, dialect: str | None) -> str:
+    """Return an identifier's name as *dialect* compares it.
+
+    A quoted identifier keeps its case where the database does, so
+    ``"Sales"`` and ``sales`` are two names in Postgres and one in DuckDB.
+    """
+    if not isinstance(identifier, exp.Identifier):
+        return str(identifier).lower()
+    try:
+        rules = Dialect.get_or_raise(dialect)
+    except ValueError:
+        rules = Dialect()
+    return rules.normalize_identifier(identifier.copy()).name
+
+
 # Dialects where a CTE that names itself is recursive without the keyword.
 # Elsewhere such a reference binds to a physical relation of that name.
 _IMPLICIT_RECURSION_DIALECTS = frozenset({"tsql", "oracle", "snowflake"})
@@ -373,12 +389,7 @@ def _visible_cte_names(node: exp.Expression, dialect: str | None = None) -> set[
             for cte in ctes:
                 alias = cte.args.get("alias")
                 if alias:
-                    cte_name = (
-                        alias.this.name
-                        if isinstance(alias.this, exp.Identifier)
-                        else str(alias.this)
-                    )
-                    names.add(cte_name.lower())
+                    names.add(_folded_name(alias.this, dialect))
         child, cursor = cursor, cursor.parent
     return names
 
@@ -405,7 +416,7 @@ def _check_file_tables(
         )
         if resolve_model_name(name, quoted, model_names) is not None:
             continue
-        if name.lower() in _visible_cte_names(table, dialect):
+        if _folded_name(table.this, dialect) in _visible_cte_names(table, dialect):
             continue
         # The name is the target, so it stays out of the message.
         raise WrenError(
@@ -461,7 +472,7 @@ def _check_tables(
         )
         if resolve_model_name(name, quoted, model_names) is not None:
             continue
-        if name.lower() in _visible_cte_names(table, dialect):
+        if _folded_name(table.this, dialect) in _visible_cte_names(table, dialect):
             continue
         raise WrenError(
             ErrorCode.MODEL_NOT_FOUND,

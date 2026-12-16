@@ -606,6 +606,40 @@ def test_strict_mode_rejects_a_qualified_name_that_ends_in_a_model_name(sql):
         )
 
 
+_CTE_OF_ANOTHER_CASE = (
+    'WITH "Raw_Events" AS (SELECT 1 AS x) '
+    "SELECT o.o_orderkey, r.note FROM orders o, raw_events r"
+)
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "oracle", "snowflake"])
+def test_quoted_cte_does_not_cover_a_name_of_another_case(dialect):
+    with pytest.raises(WrenError, match="not defined in the MDL manifest"):
+        validate_sql_policy(
+            parse_one(_CTE_OF_ANOTHER_CASE, dialect=dialect),
+            _MODELS,
+            WrenConfig(strict_mode=True),
+            dialect,
+        )
+
+
+@pytest.mark.parametrize(
+    ("sql", "dialect"),
+    [
+        ('WITH "Recent" AS (SELECT * FROM orders) SELECT * FROM "Recent"', "postgres"),
+        ("WITH recent AS (SELECT * FROM orders) SELECT * FROM Recent", "postgres"),
+        ("WITH Recent AS (SELECT * FROM orders) SELECT * FROM RECENT", "snowflake"),
+        ('WITH "Recent" AS (SELECT * FROM orders) SELECT * FROM recent', "duckdb"),
+        ("WITH Recent AS (SELECT * FROM orders) SELECT * FROM recent", "tsql"),
+        ('WITH "Recent" AS (SELECT * FROM orders) SELECT * FROM recent', "trino"),
+    ],
+)
+def test_cte_reference_the_database_would_bind_passes_strict_mode(sql, dialect):
+    validate_sql_policy(
+        parse_one(sql, dialect=dialect), _MODELS, WrenConfig(strict_mode=True), dialect
+    )
+
+
 def test_reader_can_never_be_opted_in_as_source_func():
     # allowed_source_functions must NEVER unblock a data reader — only
     # generators are opt-in-able. A reader on the allowlist is still blocked.
