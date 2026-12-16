@@ -10,7 +10,7 @@ use petgraph::Graph;
 use crate::logical_plan::utils::from_qualified_name;
 use crate::mdl::{utils, WrenMDL};
 
-use super::manifest::{Cube, JoinType, Relationship};
+use super::manifest::{Cube, JoinType, Model, Relationship};
 use super::utils::{
     collect_identifiers, collect_join_keys, qualify_name_from_column_name, quoted,
     to_expr_queue,
@@ -810,7 +810,7 @@ pub(super) fn validate_cubes(mdl: &WrenMDL) -> Result<()> {
             );
         }
 
-        validate_measure_cycles(cube)?;
+        validate_measure_cycles(cube, mdl.get_model(&cube.base_object).as_deref())?;
 
         let all_dim_names: HashSet<&str> = cube
             .dimensions
@@ -834,7 +834,8 @@ pub(super) fn validate_cubes(mdl: &WrenMDL) -> Result<()> {
     Ok(())
 }
 
-fn validate_measure_cycles(cube: &Cube) -> Result<()> {
+/// `base_model` is the cube's base model, or `None` when the base object is a view.
+fn validate_measure_cycles(cube: &Cube, base_model: Option<&Model>) -> Result<()> {
     let mut graph: Graph<&str, ()> = Graph::new();
     let mut node_map: HashMap<&str, _> = HashMap::new();
     for measure in cube.measures.iter() {
@@ -847,7 +848,12 @@ fn validate_measure_cycles(cube: &Cube) -> Result<()> {
     for measure in cube.measures.iter() {
         let identifiers = collect_identifiers(&measure.expression)?;
         for ident in &identifiers {
-            if measure_names.contains(ident.name.as_str()) {
+            // A measure's own name inside its expression reads the base object's
+            // column, as `cube::find_measure_refs` resolves it at query time. Views
+            // declare no columns, so the reference is assumed to be a view column.
+            let reads_base_column = ident.name == measure.name
+                && base_model.is_none_or(|model| model.get_column(&ident.name).is_some());
+            if measure_names.contains(ident.name.as_str()) && !reads_base_column {
                 let from = node_map[measure.name.as_str()];
                 let to = node_map[ident.name.as_str()];
                 graph.add_edge(from, to, ());
@@ -891,6 +897,7 @@ mod test {
     use crate::mdl::builder::{
         ColumnBuilder, CubeBuilder, CubeDimensionBuilder, ManifestBuilder,
         MeasureBuilder, ModelBuilder, RelationshipBuilder, TimeDimensionBuilder,
+        ViewBuilder,
     };
     use crate::mdl::context::Mode;
     use crate::mdl::lineage::{relation_path_alias, Lineage, RelationNode};
@@ -1614,6 +1621,138 @@ mod test {
         );
         let Err(err) = result else {
             panic!("expected error for self-referential measure");
+        };
+        assert!(
+            err.to_string().contains("circular dependency"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_validate_cube_measure_named_like_base_column() {
+        // Issue #2916: `amount` inside measure `amount` reads the base model's
+        // column, as the query-time expander in `cube.rs` resolves it.
+        let manifest = ManifestBuilder::new()
+            .model(
+                ModelBuilder::new("orders")
+                    .table_reference("orders")
+                    .column(ColumnBuilder::new("order_id", "integer").build())
+                    .column(ColumnBuilder::new("amount", "double").build())
+                    .build(),
+            )
+            .cube(
+                CubeBuilder::new("order_metrics", "orders")
+                    .measure(
+                        MeasureBuilder::new("amount", "SUM(amount)", "DOUBLE").build(),
+                    )
+                    .dimension(
+                        CubeDimensionBuilder::new("order_id", "order_id", "INTEGER")
+                            .build(),
+                    )
+                    .build(),
+            )
+            .build();
+        if let Err(err) = AnalyzedWrenMDL::analyze(
+            manifest,
+            Arc::new(HashMap::default()),
+            Mode::Unparse,
+        ) {
+            panic!("expected Ok, got error: {err}");
+        }
+    }
+
+    #[test]
+    fn test_validate_cube_measure_cycle_named_like_base_columns() {
+        // Only a measure's reference to its own name reads the base column; a
+        // reference to another measure is still an edge, so this is a cycle.
+        let manifest = ManifestBuilder::new()
+            .model(
+                ModelBuilder::new("orders")
+                    .table_reference("orders")
+                    .column(ColumnBuilder::new("a", "double").build())
+                    .column(ColumnBuilder::new("b", "double").build())
+                    .build(),
+            )
+            .cube(
+                CubeBuilder::new("cycle_cube", "orders")
+                    .measure(MeasureBuilder::new("a", "b + 1", "DOUBLE").build())
+                    .measure(MeasureBuilder::new("b", "a + 1", "DOUBLE").build())
+                    .build(),
+            )
+            .build();
+        let result = AnalyzedWrenMDL::analyze(
+            manifest,
+            Arc::new(HashMap::default()),
+            Mode::Unparse,
+        );
+        let Err(err) = result else {
+            panic!("expected error for measure cycle");
+        };
+        assert!(
+            err.to_string().contains("circular dependency"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_validate_cube_on_view_measure_named_like_column() {
+        let manifest = ManifestBuilder::new()
+            .model(
+                ModelBuilder::new("orders")
+                    .table_reference("orders")
+                    .column(ColumnBuilder::new("amount", "double").build())
+                    .build(),
+            )
+            .view(
+                ViewBuilder::new("orders_view")
+                    .statement("SELECT amount FROM orders")
+                    .build(),
+            )
+            .cube(
+                CubeBuilder::new("view_metrics", "orders_view")
+                    .measure(
+                        MeasureBuilder::new("amount", "SUM(amount)", "DOUBLE").build(),
+                    )
+                    .build(),
+            )
+            .build();
+        if let Err(err) = AnalyzedWrenMDL::analyze(
+            manifest,
+            Arc::new(HashMap::default()),
+            Mode::Unparse,
+        ) {
+            panic!("expected Ok, got error: {err}");
+        }
+    }
+
+    #[test]
+    fn test_validate_cube_on_view_measure_cycle() {
+        let manifest = ManifestBuilder::new()
+            .model(
+                ModelBuilder::new("orders")
+                    .table_reference("orders")
+                    .column(ColumnBuilder::new("amount", "double").build())
+                    .build(),
+            )
+            .view(
+                ViewBuilder::new("orders_view")
+                    .statement("SELECT amount FROM orders")
+                    .build(),
+            )
+            .cube(
+                CubeBuilder::new("view_cycle", "orders_view")
+                    .measure(MeasureBuilder::new("a", "b + 1", "DOUBLE").build())
+                    .measure(MeasureBuilder::new("b", "a + 1", "DOUBLE").build())
+                    .build(),
+            )
+            .build();
+        let result = AnalyzedWrenMDL::analyze(
+            manifest,
+            Arc::new(HashMap::default()),
+            Mode::Unparse,
+        );
+        let Err(err) = result else {
+            panic!("expected error for measure cycle");
         };
         assert!(
             err.to_string().contains("circular dependency"),
