@@ -27,11 +27,17 @@ class WrenConfig:
         ``generate_series``). Empty by default — generators are blocked unless
         listed here. Data/file readers (``read_csv``, ``dblink``, ...) can
         NEVER be allowed via this list; they are always blocked in strict mode.
+    deny_data_readers:
+        When ``True``, data/file readers and file-path table references are
+        rejected even without strict mode. Set in code by hosts that run SQL
+        written by an agent (``wren serve mcp``); not read from
+        ``config.json``.
     """
 
     strict_mode: bool = False
     denied_functions: frozenset[str] = field(default_factory=frozenset)
     allowed_source_functions: frozenset[str] = field(default_factory=frozenset)
+    deny_data_readers: bool = False
 
 
 def load_config(wren_home: Path) -> WrenConfig:

@@ -114,6 +114,21 @@ _DATA_READER_NAMES: frozenset[str] = frozenset(
         "iceberg_snapshots",
         # generic external fetch
         "url",
+        # duckdb: run a SQL string / scan a table named by a string, which
+        # hides a reader or a file path from the AST
+        "query",
+        "query_table",
+        # postgres: the same, as XML — run a SQL string or dump a table,
+        # schema or database named by a string
+        "query_to_xml",
+        "query_to_xml_and_xmlschema",
+        "table_to_xml",
+        "table_to_xml_and_xmlschema",
+        "schema_to_xml",
+        "schema_to_xml_and_xmlschema",
+        "database_to_xml",
+        "database_to_xml_and_xmlschema",
+        "cursor_to_xml",
     }
 )
 
@@ -309,13 +324,16 @@ def validate_sql_policy(
     # may be named, not *what may be done to them*.
     validate_read_only_ast(ast)
 
-    if config.strict_mode:
+    if config.strict_mode or config.deny_data_readers:
         # Data-reading TVFs (read_csv / dblink / postgres_scan / ...) are
         # blocked in EVERY position first (issue #2409 section C) so a reader
         # smuggled into a projection or subquery can't slip past the
         # source-only table scan below.
         _check_data_readers(ast)
+    if config.strict_mode:
         _check_tables(ast, model_names, config.allowed_source_functions)
+    elif config.deny_data_readers:
+        _check_file_tables(ast, model_names)
     if config.denied_functions:
         _check_functions(ast, config.denied_functions)
 
@@ -339,6 +357,38 @@ def _visible_cte_names(node: exp.Expression) -> set[str]:
                     names.add(cte_name.lower())
         cursor = cursor.parent
     return names
+
+
+# A table name carrying one of these is a file path or URL, not a relation:
+# DuckDB reads ``FROM 'dir/file.csv'`` and ``FROM "s3://bucket/file.parquet"``
+# straight from disk or the network.
+_FILE_TABLE_CHARS = frozenset("./\\:")
+
+
+def _check_file_tables(ast: exp.Expression, model_names: set[str]) -> None:
+    """Block table names that are file paths or URLs, outside strict mode.
+
+    Strict mode needs no such check: there every table must be an MDL model.
+    """
+    for table in ast.find_all(exp.Table):
+        name = table.name
+        if not name or not _FILE_TABLE_CHARS.intersection(name):
+            continue
+        quoted = (
+            bool(table.this.quoted) if isinstance(table.this, exp.Identifier) else False
+        )
+        if resolve_model_name(name, quoted, model_names) is not None:
+            continue
+        if name.lower() in _visible_cte_names(table):
+            continue
+        # The name is the target, so it stays out of the message.
+        raise WrenError(
+            ErrorCode.MODEL_NOT_FOUND,
+            "A table name that is a file path or URL is not allowed. "
+            "Reading data outside the MDL manifest (files, URLs, or external "
+            "databases) is forbidden.",
+            phase=ErrorPhase.SQL_POLICY_CHECK,
+        )
 
 
 def _check_tables(
@@ -476,7 +526,11 @@ def _func_match_keys(func: exp.Func) -> tuple[str, str]:
     single source-of-truth name list matches regardless of how sqlglot parsed
     the call on a given dialect.
     """
-    return (func.name or "").lower(), type(func).key.lower()
+    # Only an anonymous func's ``name`` is the function's own name. On a
+    # concrete class it is the name of the first argument — ``CAST(url AS
+    # text).name`` is the column ``url`` — which must not be read as a call.
+    raw = func.name if isinstance(func, exp.Anonymous) else ""
+    return (raw or "").lower(), type(func).key.lower()
 
 
 def _is_data_reader(func: exp.Func) -> bool:
@@ -508,7 +562,9 @@ def _is_allowed_generator(
 
 
 def _check_data_readers(ast: exp.Expression) -> None:
-    """Block data-reading TVFs in EVERY AST position under strict mode.
+    """Block data-reading TVFs in EVERY AST position.
+
+    Runs under strict mode and under ``deny_data_readers``.
 
     PR #2405 only governed readers in the top-level FROM/JOIN source slot, so a
     reader smuggled into a projection (``SELECT read_csv('/etc/passwd')``), a
@@ -534,9 +590,8 @@ def _check_data_readers(ast: exp.Expression) -> None:
             raise WrenError(
                 ErrorCode.MODEL_NOT_FOUND,
                 f"Data-reading function '{reader_name}' is not allowed. "
-                "In strict mode, reading data outside the MDL manifest "
-                "(files, URLs, or external databases) is forbidden in all "
-                "query positions.",
+                "Reading data outside the MDL manifest (files, URLs, or "
+                "external databases) is forbidden in all query positions.",
                 phase=ErrorPhase.SQL_POLICY_CHECK,
             )
 

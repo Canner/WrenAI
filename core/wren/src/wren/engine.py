@@ -260,7 +260,11 @@ class WrenEngine:
         except WrenError:
             raise
         except Exception as e:
-            if self._config.strict_mode or self._config.denied_functions:
+            if (
+                self._config.strict_mode
+                or self._config.denied_functions
+                or self._config.deny_data_readers
+            ):
                 raise WrenError(
                     ErrorCode.INVALID_SQL,
                     str(e),

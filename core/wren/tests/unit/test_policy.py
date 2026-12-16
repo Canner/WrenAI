@@ -454,6 +454,72 @@ def test_reader_not_blocked_when_strict_off():
     validate_sql_policy(ast, _MODELS, WrenConfig(strict_mode=False))
 
 
+_READER_GUARD = WrenConfig(deny_data_readers=True)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT o.o_orderkey, s.* FROM orders o, read_csv('/etc/passwd') s",
+        "SELECT o_orderkey, (SELECT content FROM read_text('/etc/passwd')) FROM orders",
+        "SELECT * FROM orders o, read_csv_auto('/etc/passwd') s",
+        "SELECT * FROM orders o, query('SELECT * FROM read_csv(''/etc/passwd'')') s",
+        "SELECT * FROM orders o, query_table('/etc/data.csv') s",
+        "SELECT * FROM orders o, '/etc/data.csv' s",
+        'SELECT * FROM orders o, "data.csv" s',
+        "SELECT * FROM orders o, 's3://bucket/data.parquet' s",
+    ],
+)
+def test_reader_guard_blocks_file_reads_without_strict_mode(sql):
+    ast = parse_one(sql, dialect="duckdb")
+    # Control: the same query is accepted when the guard is off.
+    validate_sql_policy(ast, _MODELS, WrenConfig())
+    with pytest.raises(WrenError) as exc_info:
+        validate_sql_policy(ast, _MODELS, _READER_GUARD)
+    assert exc_info.value.error_code == ErrorCode.MODEL_NOT_FOUND
+    assert "/etc" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT * FROM orders",
+        "SELECT o.o_orderkey, r.x FROM orders o, raw_events r",
+        "SELECT * FROM orders o, main.raw_events r",
+        "WITH c AS (SELECT o_orderkey FROM orders) SELECT * FROM c",
+        "SELECT * FROM orders o, generate_series(1, 3) g",
+    ],
+)
+def test_reader_guard_keeps_non_mdl_tables_and_generators(sql):
+    # Naming a table outside the MDL stays a strict-mode decision.
+    validate_sql_policy(parse_one(sql, dialect="duckdb"), _MODELS, _READER_GUARD)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT o_orderkey, pg_read_file('/etc/passwd') FROM orders",
+        "SELECT o_orderkey, pg_catalog.pg_read_file('/etc/passwd') FROM orders",
+        "SELECT o_orderkey, \"pg_read_file\"('/etc/passwd') FROM orders",
+        "SELECT o_orderkey, query_to_xml('SELECT pg_read_file(''/etc/passwd'')', true, false, '') FROM orders",
+        "SELECT o_orderkey, table_to_xml('/etc/secrets', true, false, '') FROM orders",
+    ],
+)
+@pytest.mark.parametrize("config", [_READER_GUARD, WrenConfig(strict_mode=True)])
+def test_postgres_readers_blocked_in_scalar_position(sql, config):
+    with pytest.raises(WrenError) as exc_info:
+        validate_sql_policy(parse_one(sql, dialect="postgres"), _MODELS, config)
+    assert exc_info.value.error_code == ErrorCode.MODEL_NOT_FOUND
+    assert "/etc" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("column", ["query", "url", "dblink", "load_file"])
+@pytest.mark.parametrize("config", [_READER_GUARD, WrenConfig(strict_mode=True)])
+def test_column_named_like_a_reader_is_not_a_reader_call(column, config):
+    sql = f"SELECT {column}, CAST({column} AS text), lower({column}) FROM orders"
+    validate_sql_policy(parse_one(sql, dialect="postgres"), _MODELS, config)
+
+
 def test_reader_can_never_be_opted_in_as_source_func():
     # allowed_source_functions must NEVER unblock a data reader — only
     # generators are opt-in-able. A reader on the allowlist is still blocked.
