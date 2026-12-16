@@ -1,7 +1,7 @@
 {
   "version": "worker-metric-definitions/2",
   "confirmed_on": "2026-12-11",
-  "confirmation_source": "User confirmation in the Codex chat continuing the Notion worker investigation; not inferred from model scores.",
+  "confirmation_source": "User confirmation in the implementation discussion on 2026-12-11; not inferred from model scores.",
   "decisions": {
     "return_rate": "依事件月份，計算該月收到退貨件數 ÷ 該月售出件數",
     "test_account_orders": "排除已取消訂單（310）",

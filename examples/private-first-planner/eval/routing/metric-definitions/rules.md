@@ -1,8 +1,8 @@
 # Confirmed worker evaluation definitions, 2026-12-11
 
-Version: `worker-metric-definitions/2`. Confirmation source: the user in the
-Codex chat continuing the Notion worker investigation. The exact decisions and
-archive identities are retained in `decisions.json`.
+Version: `worker-metric-definitions/2`. The requester confirmed these definitions
+on 2026-12-11. The exact decisions, confirmation source and archive identities are
+retained in `decisions.json`.
 
 - Return rate is an **event-month** ratio: merchandise units received in UTC
   during that month (`returns.received_at`) divided by units sold on

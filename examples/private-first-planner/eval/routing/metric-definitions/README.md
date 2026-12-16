@@ -1,8 +1,9 @@
 # Confirmed metric oracle revision
 
-This is the three-case revision for the [metric-definition investigation](https://app.notion.com/p/canner/Worker-42892976d0bf8117ac32dafa8a130e95),
-based on the user's explicit decisions on 2026-12-11. Exact decisions, source and
-archive hashes are in `decisions.json`; the authored metric rules are in `rules.md`.
+This three-case revision defines event-month return rates, non-cancelled
+test-account order counts and distinct NULL/zero results. The definitions were
+confirmed on 2026-12-11. Exact decisions, confirmation source and archive hashes
+are in `decisions.json`; the metric rules are in `rules.md`.
 
 | Topic | Confirmed definition | Cases |
 | --- | --- | --- |
@@ -89,5 +90,5 @@ preservation. No source-text assertions stand in for execution.
 categories. **L4-06** still needs an agreed legacy-to-new cohort and treatment of
 migrated copies and incomplete customer identity links. They remain explicitly
 undefined and outside this revision's answer denominator. L4-01's dependent
-member replay is also not added by this revision. No whole Notion task is marked
-complete merely because these three definitions have been confirmed.
+member replay also remains outstanding. These three confirmed definitions do
+not establish complete coverage of the remaining metric and execution cases.
