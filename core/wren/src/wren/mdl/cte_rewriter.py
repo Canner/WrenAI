@@ -1455,14 +1455,19 @@ class CTERewriter:
         reference could bind to it instead, so the generated CTE is given a
         name of its own first.
         """
-        queryable_names = self.model_dict.keys() | self.view_names
+        # Each kind is resolved against its own names, models first as in
+        # ``_collect_view_refs``: a view may differ from a model only by case.
         generated: dict[str, exp.CTE] = {}
-        for cte in model_ctes + view_ctes:
-            identifier = cte.args["alias"].this
-            canonical = resolve_model_name(
-                identifier.name, identifier.quoted, queryable_names
-            )
-            generated.setdefault(canonical, cte)
+        for ctes, names in (
+            (model_ctes, self.model_dict),
+            (view_ctes, self.view_names),
+        ):
+            for cte in ctes:
+                identifier = cte.args["alias"].this
+                canonical = resolve_model_name(
+                    identifier.name, identifier.quoted, names
+                )
+                generated.setdefault(canonical, cte)
 
         # Resolve every reference before any identifier changes: the scope
         # analysis that tells a model from a user CTE reads the names as

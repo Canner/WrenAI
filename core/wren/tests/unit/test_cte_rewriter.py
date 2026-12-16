@@ -1712,6 +1712,22 @@ class TestMixedSpellingBinding:
         refs = _refs_outside_generated_ctes(out, "postgres")
         assert [ref.name for ref in refs] == [generated, generated]
 
+    def test_view_named_like_a_model_spelling_does_not_hide_the_model(self):
+        """``casemodel`` is the model here (a model wins over a view), even
+        though a view has exactly that name."""
+        manifest = {
+            **_MIXED_CASE_MODEL_MANIFEST,
+            "views": [{"name": "casemodel", "statement": 'SELECT id FROM "CaseModel"'}],
+        }
+        out = _make_rewriter(manifest, DataSource.postgres).rewrite(
+            'SELECT a.id, b.id FROM casemodel a JOIN "CaseModel" b ON a.id = b.id'
+        )
+        assert _cte_spellings(out, "postgres") == {("casemodel", False)}
+        refs = _refs_outside_generated_ctes(out, "postgres")
+        assert [(t.name, bool(t.this.quoted)) for t in refs] == [
+            ("casemodel", False)
+        ] * 2
+
     @pytest.mark.parametrize(
         ("sql", "name", "quoted"),
         [
