@@ -1699,6 +1699,45 @@ mod test {
     }
 
     #[test]
+    fn test_validate_cube_measure_named_like_base_column_in_cycle() {
+        // `amount` inside measure `amount` reads the base column, but `amount` also
+        // reads measure `doubled`, which reads measure `amount`, so this is a cycle.
+        // `doubled` is a base column too: only a measure's own name reads the column.
+        let manifest = ManifestBuilder::new()
+            .model(
+                ModelBuilder::new("orders")
+                    .table_reference("orders")
+                    .column(ColumnBuilder::new("amount", "double").build())
+                    .column(ColumnBuilder::new("doubled", "double").build())
+                    .build(),
+            )
+            .cube(
+                CubeBuilder::new("cycle_cube", "orders")
+                    .measure(
+                        MeasureBuilder::new("amount", "SUM(amount) + doubled", "DOUBLE")
+                            .build(),
+                    )
+                    .measure(
+                        MeasureBuilder::new("doubled", "amount * 2", "DOUBLE").build(),
+                    )
+                    .build(),
+            )
+            .build();
+        let result = AnalyzedWrenMDL::analyze(
+            manifest,
+            Arc::new(HashMap::default()),
+            Mode::Unparse,
+        );
+        let Err(err) = result else {
+            panic!("expected error for measure cycle");
+        };
+        assert!(
+            err.to_string().contains("circular dependency"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
     fn test_validate_cube_measure_cycle_named_like_base_columns() {
         // Only a measure's reference to its own name reads the base column; a
         // reference to another measure is still an edge, so this is a cycle.
@@ -1780,6 +1819,48 @@ mod test {
                 CubeBuilder::new("view_cycle", "orders_view")
                     .measure(MeasureBuilder::new("a", "b + 1", "DOUBLE").build())
                     .measure(MeasureBuilder::new("b", "a + 1", "DOUBLE").build())
+                    .build(),
+            )
+            .build();
+        let result = AnalyzedWrenMDL::analyze(
+            manifest,
+            Arc::new(HashMap::default()),
+            Mode::Unparse,
+        );
+        let Err(err) = result else {
+            panic!("expected error for measure cycle");
+        };
+        assert!(
+            err.to_string().contains("circular dependency"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_validate_cube_on_view_measure_named_like_column_in_cycle() {
+        // On a view, `amount` inside measure `amount` reads the view column, but
+        // `amount` and `doubled` still read each other, so this is a cycle.
+        let manifest = ManifestBuilder::new()
+            .model(
+                ModelBuilder::new("orders")
+                    .table_reference("orders")
+                    .column(ColumnBuilder::new("amount", "double").build())
+                    .build(),
+            )
+            .view(
+                ViewBuilder::new("orders_view")
+                    .statement("SELECT amount FROM orders")
+                    .build(),
+            )
+            .cube(
+                CubeBuilder::new("view_cycle", "orders_view")
+                    .measure(
+                        MeasureBuilder::new("amount", "SUM(amount) + doubled", "DOUBLE")
+                            .build(),
+                    )
+                    .measure(
+                        MeasureBuilder::new("doubled", "amount * 2", "DOUBLE").build(),
+                    )
                     .build(),
             )
             .build();
