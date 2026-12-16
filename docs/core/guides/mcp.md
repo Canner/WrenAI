@@ -47,7 +47,8 @@ by text in the data it reads. So the server limits what a query can reach:
   table names that are a file path or URL (`FROM 'data.csv'`).
 - **Default:** a query may still name a table in the connected database that the
   MDL does not define.
-- **With `--strict`:** every table must be an MDL model or view.
+- **With `--strict`:** every table must be an MDL model or view, named
+  without a schema or catalog.
 
 ```bash
 wren serve mcp --strict

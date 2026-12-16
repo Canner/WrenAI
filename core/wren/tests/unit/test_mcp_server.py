@@ -581,6 +581,8 @@ def _serve_tool(tmp_path, monkeypatch, name: str, *flags: str):
     con = duckdb.connect(str(db_dir / "t.duckdb"))
     con.execute("CREATE TABLE orders AS SELECT 1 AS o_orderkey")
     con.execute("CREATE TABLE raw_events AS SELECT 'outside-mdl' AS note")
+    con.execute("CREATE SCHEMA other")
+    con.execute("CREATE TABLE other.orders AS SELECT 999 AS o_orderkey")
     con.close()
     manifest = {
         "catalog": "wren",
@@ -657,6 +659,8 @@ def test_serve_mcp_default_still_reads_tables_outside_the_mdl(tmp_path, monkeypa
 
 def test_serve_mcp_strict_refuses_tables_outside_the_mdl(tmp_path, monkeypatch):
     run_sql = _serve_tool(tmp_path, monkeypatch, "run_sql", "--strict")
-    with pytest.raises(Exception, match="not defined in the MDL manifest"):
+    with pytest.raises(Exception, match="Qualified table name"):
         run_sql(_NON_MDL_TABLE)
+    with pytest.raises(Exception, match="Qualified table name"):
+        run_sql("SELECT * FROM t.other.orders")
     assert run_sql("SELECT * FROM orders")["rows"] == [{"o_orderkey": 1}]

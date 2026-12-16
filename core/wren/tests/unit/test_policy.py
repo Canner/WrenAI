@@ -590,6 +590,22 @@ def test_cte_naming_itself_reads_a_table_where_recursion_needs_the_keyword(diale
         )
 
 
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT * FROM other.orders",
+        "SELECT * FROM db.other.orders",
+        "SELECT o.o_orderkey FROM orders o JOIN other.customers c ON true",
+        "WITH c AS (SELECT * FROM other.orders) SELECT * FROM c",
+    ],
+)
+def test_strict_mode_rejects_a_qualified_name_that_ends_in_a_model_name(sql):
+    with pytest.raises(WrenError, match="Qualified table name"):
+        validate_sql_policy(
+            parse_one(sql, dialect="duckdb"), _MODELS, WrenConfig(strict_mode=True)
+        )
+
+
 def test_reader_can_never_be_opted_in_as_source_func():
     # allowed_source_functions must NEVER unblock a data reader — only
     # generators are opt-in-able. A reader on the allowlist is still blocked.

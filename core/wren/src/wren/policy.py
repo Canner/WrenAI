@@ -446,6 +446,16 @@ def _check_tables(
                     phase=ErrorPhase.SQL_POLICY_CHECK,
                 )
             continue
+        # A qualified name never resolves to a model or a CTE: the planner
+        # passes it through to the connector as a physical table, whatever
+        # its last part is called.
+        if table.db or table.catalog:
+            raise WrenError(
+                ErrorCode.MODEL_NOT_FOUND,
+                f"Qualified table name ending in '{name}' is not allowed. "
+                "In strict mode, name MDL models without a schema or catalog.",
+                phase=ErrorPhase.SQL_POLICY_CHECK,
+            )
         quoted = (
             bool(table.this.quoted) if isinstance(table.this, exp.Identifier) else False
         )
