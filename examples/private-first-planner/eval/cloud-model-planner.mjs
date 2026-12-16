@@ -1,3 +1,8 @@
+import {
+  retryTool,
+  retryPlannerTools,
+  checkPlannerRetry,
+} from "./planner-retry-policy.mjs";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 const object = (properties) => ({
@@ -61,7 +66,7 @@ export class CloudModelPlannerTransport {
       observeResponse,
     });
   }
-  async decide({ input, instructions, signal }) {
+  async decide({ input, instructions, signal, tools = plannerTools }) {
     const started = performance.now(),
       record = { status: "started", model: this.model };
     this.calls.push(record);
@@ -69,7 +74,7 @@ export class CloudModelPlannerTransport {
       model: this.model,
       instructions,
       input,
-      tools: plannerTools,
+      tools,
       tool_choice: "required",
       parallel_tool_calls: false,
       store: false,
@@ -121,12 +126,12 @@ export class CloudModelPlannerTransport {
       if (body.status !== "completed" || calls?.length !== 1)
         throw Error("planner_invalid_tool_output");
       const call = calls[0];
-      if (!plannerTools.some((t) => t.name === call.name))
-        throw Error("planner_unknown_tool");
+      const definition =
+        tools.find((t) => t.name === call.name) ??
+        plannerTools.find((t) => t.name === call.name);
+      if (!definition) throw Error("planner_unknown_tool");
       const args = JSON.parse(call.arguments);
-      const fields = Object.keys(
-        plannerTools.find((t) => t.name === call.name).parameters.properties,
-      );
+      const fields = Object.keys(definition.parameters.properties);
       if (
         !args ||
         Object.keys(args).length !== fields.length ||
@@ -164,13 +169,16 @@ export async function runPlannerCase({
   maxTurns = 6,
   maxWorkerRequests = 3,
   asOf = "2026-06-30",
+  retryGate = false,
   observeStep,
 }) {
   let session,
     revision = 0,
     outputContract;
   const steps = [],
-    results = new Map();
+    results = new Map(),
+    observations = new Map(),
+    acceptedRepairs = new Set();
   try {
     const capabilities = await port.call(
       "capabilities",
@@ -201,6 +209,16 @@ export async function runPlannerCase({
     for (let turn = 0; turn < maxTurns; turn++) {
       signal?.throwIfAborted();
       const { output, call } = await planner.decide({
+        ...(retryGate
+          ? {
+              tools: retryPlannerTools({
+                tools: plannerTools,
+                observations,
+                question,
+                outputContract,
+              }),
+            }
+          : {}),
         input: history,
         instructions,
         signal,
@@ -209,6 +227,9 @@ export async function runPlannerCase({
       const step = { turn: turn + 1, tool: call.name, args: call.args };
       steps.push(step);
       observeStep?.(step);
+      if (!retryGate && call.name === retryTool.name)
+        throw Error("planner_unknown_tool");
+
       if (call.name === "request_clarification")
         return {
           status: "planner_clarification",
@@ -256,6 +277,39 @@ export async function runPlannerCase({
           worker_requests: workerRequests,
           first_completed: [...results.values()][0] ?? null,
         };
+      }
+      if (retryGate && (observations.size || call.name === retryTool.name)) {
+        const judgment =
+          call.name === retryTool.name && observations.size
+            ? checkPlannerRetry({
+                args: call.args,
+                observations,
+                question,
+                metadata,
+                outputContract,
+                acceptedRepairs,
+              })
+            : { ok: false, error: "retry_reason_required" };
+        step.retry_check = judgment;
+        if (!judgment.ok) {
+          step.rejected = judgment.error;
+          history.push({
+            type: "function_call_output",
+            call_id: call.call_id,
+            output: JSON.stringify({
+              error: judgment.error,
+              instruction:
+                "Use retry_data only for an observed, grounded correction. No cosmetic retries. Existing candidates remain available; do not invent a problem or change the original task.",
+              candidates: [...results.keys()],
+              remaining_worker_requests: Math.max(
+                0,
+                maxWorkerRequests - workerRequests,
+              ),
+            }),
+          });
+          continue;
+        }
+        acceptedRepairs.add(judgment.fingerprint);
       }
       if (
         !Array.isArray(call.args.output_columns) ||
@@ -328,6 +382,16 @@ export async function runPlannerCase({
           outputContract,
         );
         results.set(response.result_ref, reply);
+      }
+      if (retryGate) {
+        const target = response.result_ref ?? `attempt:${workerRequests}`;
+        observations.set(target, reply);
+        reply.retry_policy = {
+          target_ref: target,
+          retry_tool: "retry_data",
+          instruction:
+            "Any further retrieval requires a concrete issue grounded in this authorized result/evidence, an expected change, and unchanged task requirements. Unknown flags alone or column renaming do not justify a retry. Existing candidates remain selectable.",
+        };
       }
       step.worker_response = reply;
       if (["denied", "needs_clarification"].includes(response.status))
