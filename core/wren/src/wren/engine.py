@@ -158,6 +158,7 @@ class WrenEngine:
                 replace(
                     self._config, strict_mode=True, allowed_source_functions=frozenset()
                 ),
+                get_sqlglot_dialect(self.data_source),
             )
         dialect_sql = self.dry_plan(sql, properties)
         connector = self._get_connector()
