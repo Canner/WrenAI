@@ -32,6 +32,7 @@ from wren.agent_sql import model_schema, read_view_bodies, view_output_columns
 from wren.context import build_json
 from wren.declared_defaults import (
     ExcludeRows,
+    QueryRule,
     RequireRateJoin,
     SaleStatuses,
     load_declarations_from_rules,
@@ -819,6 +820,8 @@ def _front_ids(content: str) -> list[str]:
 
 
 def _declaration_columns(declaration) -> set:
+    if isinstance(declaration, QueryRule):
+        return {(r.model, r.column) for r in declaration.columns}
     if isinstance(declaration, (ExcludeRows, SaleStatuses)):
         return {(declaration.column.model, declaration.column.column)}
     if isinstance(declaration, RequireRateJoin):

@@ -6,7 +6,7 @@ closed: nothing is inferred from the rule prose, and an invalid declaration is
 an error, never a silent skip. The front-matter itself stays in the rule text a
 model reads; this module only reads it.
 
-Three kinds exist:
+The following kinds are supported:
 
 ``exclude_rows``
     Statements that read a covered model must exclude rows where
@@ -25,6 +25,10 @@ Three kinds exist:
     the filter actually retains, computed by ``declared_default_status``; the caller may confirm
     a different set only when ``overridable_by_caller`` is true.
 
+``require_timezone``, ``unique_union``, ``disjoint_sources``
+    Explicit temporal and identity-set constraints over bound columns. They are
+    judged by ``declared_default_query``; no rule is inferred from prose.
+
 This module parses and validates declarations; ``declared_default_check`` applies
 them to a parsed query.
 """
@@ -36,6 +40,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 from sqlglot import exp, parse_one
@@ -46,7 +51,14 @@ LEGACY_RULES_FILE = "instructions.md"
 ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 CURRENCY_PATTERN = re.compile(r"^[A-Za-z0-9]{1,16}$")
 MAX_DECLARATIONS = 8
-KINDS = ("exclude_rows", "require_rate_join", "sale_statuses")
+KINDS = (
+    "exclude_rows",
+    "require_rate_join",
+    "sale_statuses",
+    "require_timezone",
+    "unique_union",
+    "disjoint_sources",
+)
 MAX_STATUS_VALUES = 64
 _FENCE = "---"
 # Top-level front-matter keys that make a leading ``---`` block a declaration block.
@@ -145,7 +157,19 @@ class SaleStatuses:
     aggregated_only: bool
 
 
-Declaration = ExcludeRows | RequireRateJoin | SaleStatuses
+@dataclass(frozen=True)
+class QueryRule:
+    """Project-declared temporal and set constraints over bound columns."""
+
+    id: str
+    kind: str
+    columns: tuple[ColumnRef, ...]
+    source_timezone: str | None = None
+    timezone: str | None = None
+    allow_values: tuple[str, ...] = ()
+
+
+Declaration = ExcludeRows | RequireRateJoin | SaleStatuses | QueryRule
 
 
 def fold(value: str) -> str:
@@ -551,6 +575,52 @@ class _Parser:
             )
         )
 
+    def query_rule(self, path: str, item: dict, rule_id: str) -> None:
+        kind = item["kind"]
+        allowed = {"id", "kind", "columns"}
+        if kind == "require_timezone":
+            allowed |= {"source_timezone", "timezone", "allow_values"}
+        self.check_keys(path, item, allowed)
+        columns = self.columns(path, item.get("columns"), "columns")
+        if kind == "unique_union" and len(columns) != 1:
+            self.error(path, "unique_union requires exactly one identity column")
+        if kind == "disjoint_sources" and (
+            len(columns) != 2 or len({c.model for c in columns}) != 2
+        ):
+            self.error(
+                path, "disjoint_sources requires two markers on different models"
+            )
+        zones = []
+        if kind == "require_timezone":
+            for key in ("source_timezone", "timezone"):
+                value = item.get(key)
+                try:
+                    if not isinstance(value, str):
+                        raise ValueError()
+                    ZoneInfo(value)
+                    zones.append(value)
+                except (ValueError, ZoneInfoNotFoundError):
+                    self.error(path, f"{key} must name an IANA timezone")
+            values = item.get("allow_values", [])
+            if not isinstance(values, list) or any(
+                not isinstance(v, str) for v in values
+            ):
+                self.error(path, "allow_values must list literal sentinel values")
+                values = []
+        else:
+            values = []
+        if columns and (kind != "require_timezone" or len(zones) == 2):
+            self.declarations.append(
+                QueryRule(
+                    rule_id,
+                    kind,
+                    columns,
+                    zones[0] if zones else None,
+                    zones[1] if zones else None,
+                    tuple(values),
+                )
+            )
+
     def status_values(self, path: str, value: object, label: str) -> tuple[str, ...]:
         if (
             not isinstance(value, list)
@@ -713,6 +783,8 @@ class _Parser:
                 self.require_rate_join(path, item, rule_id)
             elif kind == "sale_statuses":
                 self.sale_statuses(path, item, rule_id)
+            elif kind in {"require_timezone", "unique_union", "disjoint_sources"}:
+                self.query_rule(path, item, rule_id)
             else:
                 self.error(path, f"unknown kind; expected one of {', '.join(KINDS)}")
 

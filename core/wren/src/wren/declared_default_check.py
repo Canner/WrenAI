@@ -24,6 +24,7 @@ from sqlglot.optimizer.scope import Scope, traverse_scope
 from wren.declared_defaults import (
     Declaration,
     ExcludeRows,
+    QueryRule,
     RequireRateJoin,
     SaleStatuses,
     models_of,
@@ -1312,6 +1313,8 @@ class DefaultsChecker:
             return self.covered_of(rule)
         if isinstance(rule, SaleStatuses):
             return {self.norm(rule.column.model)}
+        if isinstance(rule, QueryRule):
+            return {self.norm(ref.model) for ref in rule.columns}
         return {self.norm(ref.model) for group in rule.amounts for ref in group.columns}
 
     def _atom(self, text: str) -> str:
@@ -1358,6 +1361,12 @@ class DefaultsChecker:
                         "subset",
                         "superset",
                     }
+                elif isinstance(rule, QueryRule):
+                    from wren.declared_default_query import (  # noqa: PLC0415
+                        judge_query_rule,
+                    )
+
+                    _applicable, broken = judge_query_rule(statement, self, rule)
                 else:
                     broken = statement.fires_rate(rule)
                 if broken:

@@ -164,6 +164,7 @@ export async function runPlannerCase({
   maxTurns = 6,
   maxWorkerRequests = 3,
   asOf = "2026-06-30",
+  feedbackProvider,
   observeStep,
 }) {
   let session,
@@ -286,12 +287,13 @@ export async function runPlannerCase({
           steps,
           worker_requests: workerRequests - 1,
         };
+      const requestId = randomUUID();
       const response = await port.call(
         "ask_data",
         {
           request: {
             session_id: session.session_id,
-            request_id: randomUUID(),
+            request_id: requestId,
             expected_revision: revision,
             capability: "analytics",
             question: call.args.request,
@@ -327,6 +329,15 @@ export async function runPlannerCase({
           response.result,
           outputContract,
         );
+        if (feedbackProvider) {
+          reply.rule_verification = await feedbackProvider({
+            question,
+            response,
+            requestId,
+            evidence: e.evidence,
+            outputContract,
+          });
+        }
         results.set(response.result_ref, reply);
       }
       step.worker_response = reply;

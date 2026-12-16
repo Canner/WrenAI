@@ -56,7 +56,7 @@ from wren.declared_default_status import (
     fold_all,
     judge,
 )
-from wren.declared_defaults import ExcludeRows, RequireRateJoin, SaleStatuses
+from wren.declared_defaults import ExcludeRows, QueryRule, RequireRateJoin, SaleStatuses
 
 VIEW_MARK = "wren_view"
 
@@ -211,6 +211,14 @@ def _evaluate(
                 continue
             if outcome in VIOLATIONS:
                 broken = [f"{rule.id}:{outcome}"]
+        elif isinstance(rule, QueryRule):
+            from wren.declared_default_query import (  # noqa: PLC0415
+                judge_query_rule,
+            )
+
+            applicable, violated = judge_query_rule(seen, checker, rule)
+            if violated:
+                broken = [rule.id]
         else:
             fx = _Rate(seen, checker, rule)
             applicable = fx.applicable()
