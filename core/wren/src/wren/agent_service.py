@@ -1962,7 +1962,7 @@ def create_service(
             stderr=subprocess.PIPE,
             timeout=30,
         )
-        ir = json.loads(ir_path.read_text())
+        ir = json.loads(ir_path.read_text(encoding="utf-8"))
     entry = profile["entry"]
     if entry not in {c["id"] for c in ir["components"] if c["entrypoint"]}:
         raise ValueError("invalid_entry")

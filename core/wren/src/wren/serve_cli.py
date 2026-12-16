@@ -409,6 +409,9 @@ def serve_agent_presets(
     except OSError as exc:
         typer.echo(f"Cannot read service config: {exc}.", err=True)
         raise typer.Exit(1) from None
+    except UnicodeDecodeError:
+        typer.echo("Cannot read service config: not UTF-8.", err=True)
+        raise typer.Exit(1) from None
     except ValueError as exc:
         typer.echo(f"Invalid presets: {exc}.", err=True)
         raise typer.Exit(1) from None
