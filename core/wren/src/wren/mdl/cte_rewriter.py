@@ -50,6 +50,65 @@ def get_sqlglot_dialect(data_source: DataSource) -> str:
     return _SQLGLOT_DIALECT_MAP.get(data_source, data_source.name)
 
 
+# wren-core unparses ``EXTRACT(part FROM x)`` as ``date_part('PART', x)`` for
+# data sources without a dialect override in wren-core's ``inner_dialect.rs``.
+# Trino has no ``date_part`` function and rejects it with FUNCTION_NOT_FOUND.
+#
+# DataFusion date part -> the Trino ``EXTRACT`` field with the same value. DOW
+# and EPOCH have no such field and are translated in ``_trino_date_part``.
+_TRINO_EXTRACT_FIELDS = {
+    "YEAR": "YEAR",
+    "ISOYEAR": "YEAR_OF_WEEK",
+    "QUARTER": "QUARTER",
+    "MONTH": "MONTH",
+    "WEEK": "WEEK",
+    "DAY": "DAY",
+    "DOY": "DOY",
+    "ISODOW": "DOW",
+    "HOUR": "HOUR",
+    "MINUTE": "MINUTE",
+    "SECOND": "SECOND",
+    "TIMEZONE_HOUR": "TIMEZONE_HOUR",
+    "TIMEZONE_MINUTE": "TIMEZONE_MINUTE",
+}
+
+
+def _trino_date_part(part: str, value: exp.Expression) -> exp.Expression:
+    """The Trino expression for DataFusion's ``date_part(part, value)``."""
+    unit = part.upper()
+    if unit == "EPOCH":
+        # Not ``exp.Extract``: sqlglot would render it with
+        # ``CAST(value AS TIMESTAMP)``, which drops a time zone.
+        return exp.TimeToUnix(this=value)
+    if unit == "DOW":
+        # DataFusion: Sunday = 0 .. Saturday = 6. Trino: Monday = 1 .. Sunday = 7.
+        day = exp.Extract(this=exp.var("DOW"), expression=value)
+        return exp.Paren(this=exp.Mod(this=day, expression=exp.Literal.number(7)))
+    field = _TRINO_EXTRACT_FIELDS.get(unit)
+    if field is None:
+        supported = ", ".join(sorted({*_TRINO_EXTRACT_FIELDS, "DOW", "EPOCH"}))
+        raise WrenError(
+            ErrorCode.INVALID_SQL,
+            f"date part '{part}' is not supported on Trino. "
+            f"Supported parts: {supported}.",
+            phase=ErrorPhase.SQL_PLANNING,
+        )
+    return exp.Extract(this=exp.var(field), expression=value)
+
+
+def _rewrite_date_part_for_trino(ast: exp.Expression) -> None:
+    """Replace each engine-emitted ``date_part('PART', x)`` with Trino SQL."""
+    for fn in list(ast.find_all(exp.Anonymous)):
+        args = fn.expressions
+        if (
+            fn.name.lower() == "date_part"
+            and len(args) == 2
+            and isinstance(args[0], exp.Literal)
+            and args[0].is_string
+        ):
+            fn.replace(_trino_date_part(args[0].name, args[1]))
+
+
 # sqlglot dialects whose *physical column names* are case-sensitive — i.e. the
 # backing database can hold two columns differing only in case (``Year`` and
 # ``year``) and address them via quoting. Only these allow a model to declare
@@ -1185,6 +1244,8 @@ class CTERewriter:
             expanded = self.session_context.transform_sql(model_sql)
 
             expanded_ast = parse_one(expanded, dialect="wren")
+            if self.dialect == "trino":
+                _rewrite_date_part_for_trino(expanded_ast)
             # wren-core emits ``SELECT "<m>".col FROM (...) AS "<m>"`` using
             # the model name as the outermost subquery alias. Wrapping that
             # in ``WITH "<m>" AS (...)`` makes ``"<m>".col`` ambiguous to
