@@ -52,10 +52,20 @@ jobs:
           COMPONENT: ${{ inputs.component }}
         run: |
           # The base version for an RC is the *next* release version, which
-          # release-please stores in the manifest on its per-component release
-          # branch (e.g. release-please--branches--main--components--wren).
-          # main's manifest only holds the *last released* version.
-          RELEASE_BRANCH="release-please--branches--main--components--${COMPONENT}"
+          # release-please stores in the manifest on its release branch.
+          # main's manifest only holds the *last released* version. A component
+          # in a linked-versions group is released from the group's branch
+          # (e.g. release-please--branches--main--groups--wren-rust-core);
+          # every other component has a branch of its own
+          # (e.g. release-please--branches--main--components--wren).
+          GROUP=$(jq -r --arg c "$COMPONENT" \
+            '[.plugins[]? | select(.type == "linked-versions" and (.components | index($c))) | .groupName][0] // empty' \
+            release-please-config.json)
+          if [ -n "$GROUP" ]; then
+            RELEASE_BRANCH="release-please--branches--main--groups--${GROUP}"
+          else
+            RELEASE_BRANCH="release-please--branches--main--components--${COMPONENT}"
+          fi
           if git ls-remote --exit-code --heads origin "$RELEASE_BRANCH" >/dev/null 2>&1; then
             git fetch --depth=1 origin "$RELEASE_BRANCH"
             MANIFEST_JSON=$(git show "FETCH_HEAD:.release-please-manifest.json")
