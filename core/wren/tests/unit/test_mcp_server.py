@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import base64
+import json
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+import yaml
 
 pytest.importorskip("mcp")
 
@@ -541,3 +544,30 @@ def test_query_cube_order_by_bad_spec_is_readable():
             order_by=["", "total_revenue:desc"],
             sql_only=True,
         )
+
+
+def test_ontology_mcp_exposes_only_reviewed_tools(tmp_path):
+    path = V5_GOLDEN.parent / "ontology-poc/ontology.yml"
+    spec = yaml.safe_load(path.read_text())
+    manifest = {
+        "models": [
+            {"name": k, "tableReference": {"table": k}} for k in spec["approved_models"]
+        ]
+    }
+    ctx = _make_ctx(tmp_path, ontology=path)
+    ctx.engine.data_source.value = "postgres"
+    ctx.engine.manifest_str = base64.b64encode(json.dumps(manifest).encode()).decode()
+    server = build_server(ctx)
+    tools = server._tool_manager._tools
+    assert set(tools) == {"list_concepts", "query_metric", "resolve_entity"}
+    assert "entity_id" in tools["query_metric"].parameters["properties"]
+    assert set(tools["query_metric"].parameters["properties"]["metric"]["enum"]) == set(
+        spec["metrics"]
+    )
+    assert set(
+        tools["resolve_entity"].parameters["properties"]["entity"]["enum"]
+    ) == set(spec["entities"])
+    assert "sql" not in _get_tool(server, "list_concepts")()["metrics"]["net_revenue"]
+    for flags in [{"no_connect": True}, {"allow_write": True}]:
+        with pytest.raises(ValueError, match="Ontology mode"):
+            build_server(_make_ctx(tmp_path, ontology=path, **flags))

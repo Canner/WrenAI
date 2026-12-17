@@ -1,0 +1,455 @@
+"""Freeze business requirements independently of SQL generation."""
+
+from __future__ import annotations
+
+import re
+
+import sqlglot
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlglot import exp
+
+from wren.ontology_predicates import Predicate
+from wren.ontology_semantics import (
+    Binding,
+    _edges,
+    _identity,
+    _name_field,
+    compile_bindings,
+)
+
+
+class Measure(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    description: str
+    unit: str
+    entity: str
+    grain: str
+    event_time: str
+    filters: list[Predicate]
+    numerator: str | None = None
+    required_fields: list[str] = Field(min_length=1)
+
+    @field_validator("filters", mode="before")
+    @classmethod
+    def legacy_equalities(cls, value):
+        if isinstance(value, dict):
+            return [
+                dict(field=k, scope="where", op="=", value=v) for k, v in value.items()
+            ]
+        return value
+
+
+class MetricErrors(ValueError):
+    def __init__(self, errors):
+        self.errors = errors
+        super().__init__("; ".join(f"{k}: {v}" for k, v in errors.items()))
+
+
+class Requirements(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    approved_models: list[str] = Field(min_length=1)
+    entities: dict[str, Binding] = Field(min_length=1)
+    metrics: dict[str, Measure] = Field(min_length=1)
+    # Each policy paragraph is assigned to specific bindings or runtime behavior.
+    coverage: dict[str, list[str]]
+
+
+def policy_lines(source: dict) -> dict[str, str]:
+    return {
+        str(i): line
+        for i, line in enumerate(
+            (
+                s.strip()
+                for doc in source["rules"]
+                for s in doc.splitlines()
+                if s.strip()
+                and not s.lstrip().startswith(
+                    (
+                        "#",
+                        "Add custom rules or guidelines for LLM-based query generation here.",
+                    )
+                )
+            ),
+            1,
+        )
+    }
+
+
+def _tokens(text: str) -> set[str]:
+    return set(re.findall(r"[a-z0-9]+", text.lower()))
+
+
+def _bind_dimensions(
+    plan: Requirements, source: dict, fields: set[str], rules: dict[str, str]
+) -> list[str]:
+    """Match a fact to a unique policy dimension, never choose between competing paths."""
+    changes = []
+    allowed = set(plan.approved_models)
+    primary = {
+        m["name"]: m.get("primaryKey") for m in source["models"] if m["name"] in allowed
+    }
+    words = set().union(*(_tokens(s) for s in rules.values()))
+    # Qualify shorthand references only when the model is known or unambiguous.
+    for name, b in plan.entities.items():
+        for attr in ("canonical_key", "display_label", "alternate_name"):
+            ref = getattr(b, attr)
+            if not ref and attr == "alternate_name":
+                ref = b.display_label
+            if "." not in ref:
+                matches = [f for f in fields if f.endswith("." + ref)]
+                if f"{name}.{ref}" in fields:
+                    ref = f"{name}.{ref}"
+                elif len(matches) == 1:
+                    ref = matches[0]
+            setattr(b, attr, ref)
+    parents = {t: set() for t in allowed}
+    for edge in _edges(source):
+        for table, col in edge:
+            if table not in allowed or primary[table] != col:
+                continue
+            for child, _ in edge - {(table, col)}:
+                if child in allowed:
+                    parents[child].add(table)
+    dimensions = {}
+    for name, b in plan.entities.items():
+        table, _, col = b.canonical_key.partition(".")
+        if table not in allowed:
+            continue
+        if {table + ".valid_from", table + ".valid_until"} <= fields and any(
+            re.search(rf"\b{re.escape(col.replace('_', ' '))}\s+reporting\b", s, re.I)
+            for s in rules.values()
+        ):
+            dimensions[name] = {
+                t
+                for t in allowed
+                if t == table
+                or any(
+                    f.startswith(table + ".")
+                    and f"{t}.{f.split('.')[1]}" in fields
+                    and f.split(".")[1] not in {col, "valid_from", "valid_until"}
+                    for f in fields
+                )
+            }
+        if (
+            primary[table] == col
+            and any(
+                table in parents[child]
+                and _tokens(child) & words
+                and any(
+                    f.startswith(child + ".") and _name_field((child, f.split(".")[1]))
+                    for f in fields
+                )
+                for child in allowed
+            )
+            and _name_field((table, b.display_label.split(".")[-1]))
+            and any(
+                _tokens(s) & _tokens(table)
+                and _tokens(s) & {"linked", "aliases", "variants", "languages"}
+                for s in rules.values()
+            )
+        ):
+            reachable = {table}
+            while True:
+                more = {t for t, p in parents.items() if p & reachable} - reachable
+                if not more:
+                    break
+                reachable.update(more)
+            dimensions[name] = reachable
+    for key, m in plan.metrics.items():
+        for i, ref in enumerate(m.required_fields):
+            if "." not in ref:
+                matches = [f for f in fields if f.endswith("." + ref)]
+                if f"{m.entity}.{ref}" in fields:
+                    m.required_fields[i] = f"{m.entity}.{ref}"
+                elif len(matches) == 1:
+                    m.required_fields[i] = matches[0]
+        tables = {f.partition(".")[0] for f in m.required_fields}
+        candidates = [n for n, reachable in dimensions.items() if tables <= reachable]
+        if len(candidates) == 1 and m.entity != candidates[0]:
+            changes.append(
+                f"{key}: bind reporting dimension {candidates[0]} instead of {m.entity}"
+            )
+            m.entity = candidates[0]
+        binding = plan.entities.get(m.entity)
+        if binding:
+            model = binding.canonical_key.partition(".")[0]
+            interval = [f"{model}.{col}" for col in ("valid_from", "valid_until")]
+            if set(interval) <= fields:
+                m.required_fields = list(
+                    dict.fromkeys(
+                        [*m.required_fields, binding.canonical_key, *interval]
+                    )
+                )
+    used = {m.entity for m in plan.metrics.values()}
+    for rule, targets in plan.coverage.items():
+        expanded = []
+        for item in targets:
+            if item == "approved_models":
+                item = "sources"
+            parts = item.split(".")
+            if len(parts) == 2 and parts[0] == "metrics" and parts[1] in plan.metrics:
+                item = parts[1]
+            if (
+                len(parts) in (2, 3)
+                and parts[0] == "entities"
+                and parts[1] in used
+                and (len(parts) == 2 or parts[2] in Binding.model_fields)
+            ):
+                item = parts[1]
+            if item in fields:
+                expanded.extend(
+                    k for k, m in plan.metrics.items() if item in m.required_fields
+                )
+                expanded.extend(
+                    k
+                    for k, b in plan.entities.items()
+                    if k in used
+                    and item in (b.canonical_key, b.display_label, b.alternate_name)
+                )
+            elif item in plan.entities and item not in used:
+                expanded.extend(
+                    k
+                    for k, m in plan.metrics.items()
+                    if any(f.startswith(item + ".") for f in m.required_fields)
+                )
+            else:
+                expanded.append(item)
+        plan.coverage[rule] = list(dict.fromkeys(expanded))
+    plan.entities = {k: v for k, v in plan.entities.items() if k in used}
+    return changes
+
+
+def _check_measure(m, plan, allowed, fields, columns, rules):
+    if (
+        m.grain not in allowed
+        or m.event_time not in fields
+        or m.event_time.split(".")[0] != m.grain
+    ):
+        raise ValueError("grain must be the approved model owning event_time")
+    event_type = columns[m.event_time]
+    if not event_type.upper().startswith(("DATE", "TIMESTAMP")):
+        raise ValueError("event_time must be a date or timestamp")
+    seen = set()
+    for predicate in m.filters:
+        predicate.check_evidence(columns, rules.values())
+        if predicate.signature() in seen:
+            raise ValueError("Duplicate predicate")
+        seen.add(predicate.signature())
+    entity = plan.entities[m.entity]
+    # Labels used for lookup do not impose predicates on the measure.
+    labels = {entity.display_label, entity.alternate_name} - {
+        entity.canonical_key,
+        *(p.field for p in m.filters),
+    }
+    m.required_fields = [field for field in m.required_fields if field not in labels]
+    if not m.required_fields:
+        raise ValueError("missing calculation fields")
+    missing = set(m.required_fields) - fields
+    if missing:
+        raise ValueError(f"unknown or unapproved required fields {missing}")
+
+
+def _check_numerator(name, metric, measures):
+    """A conditional numerator restricts the sum, not the denominator population."""
+    if metric.numerator is None:
+        return
+    base = measures.get(metric.numerator)
+    if not base or base is metric or name == metric.numerator or base.numerator:
+        raise ValueError("numerator must name a separate base metric")
+    if (base.grain, base.event_time, base.entity) != (
+        metric.grain,
+        metric.event_time,
+        metric.entity,
+    ):
+        raise ValueError("Use the same fact, time and entity as the numerator")
+    for condition in base.filters:
+        indicator = condition.model_copy(update={"scope": "indicator"})
+        if indicator not in metric.filters and condition not in metric.filters:
+            raise ValueError(
+                f"Missing numerator condition. Include {indicator.model_dump()} for the conditional numerator, or a shared WHERE only if the denominator requires it too"
+            )
+
+
+def check_requirements(plan: Requirements, source: dict) -> list[str]:
+    """Verify evidence, model references and independently discover linked names."""
+    repairs = []
+    rules = policy_lines(source)
+    if not rules:
+        raise ValueError("No substantive policy rules")
+    models = {m["name"]: m for m in source["models"]}
+    allowed = set(plan.approved_models)
+    if not allowed <= models.keys():
+        raise ValueError(f"Unknown approved models {allowed - models.keys()}")
+    fields = {f"{t}.{c['name']}" for t in allowed for c in models[t]["columns"]}
+    repairs.extend(_bind_dimensions(plan, source, fields, rules))
+    keys = set(plan.entities) | set(plan.metrics) | {"sources", "runtime"}
+    if set(plan.coverage) != set(rules):
+        raise ValueError(f"Map every rule ID exactly once: {list(rules)}")
+    for i, names in plan.coverage.items():
+        if not names or not set(names) <= keys:
+            raise ValueError(
+                f"Rule {i} has missing or unknown coverage targets {names}. Allowed: {sorted(keys)}"
+            )
+        text = rules[i]
+        if re.search(
+            r"\b(deducts?|divided by|percentage of|sum of|ratio of)\b",
+            text,
+            re.I,
+        ) and not set(names).intersection(plan.metrics):
+            raise ValueError(f"Rule {i} requires an executable measure")
+        match = re.search(r"approved sources are\s+([^.\n]+)", text, re.I)
+        if match:
+            specified = {
+                t for t in models if re.search(rf"\b{re.escape(t)}\b", match[1])
+            }
+            if specified and specified != allowed:
+                raise ValueError(
+                    f"Use exactly the explicit approved sources {sorted(specified)}"
+                )
+    used = {m.entity for m in plan.metrics.values()}
+    if used != set(plan.entities):
+        raise ValueError("Define exactly the entities referenced by required measures")
+    columns = {
+        f"{t}.{c['name']}": c["type"] for t in allowed for c in models[t]["columns"]
+    }
+    errors = {}
+    for name, m in plan.metrics.items():
+        try:
+            _check_measure(m, plan, allowed, fields, columns, rules)
+            _check_numerator(name, m, plan.metrics)
+        except ValueError as exc:
+            errors[name] = str(exc)
+    if errors:
+        raise MetricErrors(errors)
+    for name, b in plan.entities.items():
+        for ref in [b.canonical_key, b.display_label, b.alternate_name]:
+            if ref not in fields:
+                raise ValueError(f"{name}: unknown or unapproved field {ref}")
+        key = tuple(b.canonical_key.split("."))
+        if b.display_label.split(".")[0] != key[0]:
+            raise ValueError(f"{name}: label must be on canonical model")
+        if models[key[0]].get("primaryKey") != key[1]:
+            if (
+                b.canonical_key != b.display_label
+                or b.display_label != b.alternate_name
+            ):
+                raise ValueError(
+                    f"{name}: use the same natural role key for all three columns"
+                )
+    required_aliases = {}
+    for i, text in rules.items():
+        words = _tokens(text)
+        if not words & {
+            "linked",
+            "aliases",
+            "alias",
+            "variants",
+            "spellings",
+            "languages",
+        }:
+            continue
+        for edge in _edges(source):
+            for parent in edge:
+                if (
+                    parent[0] not in allowed
+                    or models[parent[0]].get("primaryKey") != parent[1]
+                ):
+                    continue
+                for table, _ in edge - {parent}:
+                    if table not in allowed or not (_tokens(table) & words):
+                        continue
+                    names = [
+                        f"{table}.{c['name']}"
+                        for c in models[table]["columns"]
+                        if _name_field((table, c["name"]))
+                    ]
+                    if not names:
+                        continue
+                    parent_key = ".".join(parent)
+                    bindings = [
+                        b
+                        for b in plan.entities.values()
+                        if b.canonical_key == parent_key
+                    ]
+                    if not bindings:
+                        raise ValueError(
+                            f"Rule {i}: missing canonical entity {parent_key} for linked names"
+                        )
+                    if len(names) > 1:
+                        if not all(b.alternate_name in names for b in bindings):
+                            raise ValueError(
+                                f"Rule {i}: select a supported alternate name from {names}"
+                            )
+                        continue
+                    if required_aliases.setdefault(parent_key, names[0]) != names[0]:
+                        raise ValueError(
+                            f"Multiple required alias sources for {parent_key} exceed the single-alias runtime"
+                        )
+                    for binding in bindings:
+                        if binding.alternate_name != names[0]:
+                            repairs.append(
+                                f"Rule {i}: bound {names[0]} to {parent_key}"
+                            )
+                            binding.alternate_name = names[0]
+    # An explicit role named by policy on a validity interval is a reporting
+    # dimension in its own right. Check its presence even if the plan omits it.
+    for t in allowed:
+        cols = {c["name"] for c in models[t]["columns"]}
+        if not {"valid_from", "valid_until"} <= cols:
+            continue
+        for col in cols - {"valid_from", "valid_until"}:
+            if any(
+                re.search(
+                    rf"\b{re.escape(col.replace('_', ' '))}\s+reporting\b", s, re.I
+                )
+                for s in rules.values()
+            ):
+                if not any(
+                    b.canonical_key == f"{t}.{col}" for b in plan.entities.values()
+                ):
+                    raise ValueError(
+                        f"Missing reporting role {t}.{col}. Bind it independently."
+                    )
+
+    # Verify lookup lineage before requesting any metric SQL.
+    draft = plan.model_dump(exclude={"coverage"})
+    for metric in draft["metrics"].values():
+        metric.pop("required_fields")
+        for field in ("grain", "event_time", "filters", "numerator"):
+            metric.pop(field)
+        metric["sql"] = ""
+    bindings = compile_bindings(draft, source)["entities"]
+    for name, entity in bindings.items():
+        try:
+            _identity(
+                sqlglot.parse_one(entity["lookup"], read="postgres"),
+                {t: m.get("primaryKey") for t, m in models.items()},
+                _edges(source),
+            )
+        except ValueError as exc:
+            raise ValueError(f"Entity {name}: {exc}") from exc
+    return repairs
+
+
+def check_metric(sql: str, requirement: Measure) -> None:
+    """Check actual SQL references, ignoring comments and output aliases."""
+    tree = sqlglot.parse_one(sql, read="postgres")
+    seen = set()
+    for scope in tree.find_all(exp.Select):
+        tables = {
+            t.alias_or_name: t.name
+            for t in scope.find_all(exp.Table)
+            if t.find_ancestor(exp.Select) is scope
+        }
+        for col in scope.find_all(exp.Column):
+            if col.find_ancestor(exp.Select) is not scope:
+                continue
+            if col.table in tables:
+                seen.add(f"{tables[col.table]}.{col.name}")
+            elif not col.table and len(tables) == 1:
+                seen.add(f"{next(iter(tables.values()))}.{col.name}")
+    missing = set(requirement.required_fields) - seen
+    if missing:
+        raise ValueError(
+            f"Missing required policy columns {sorted(missing)}. Qualify columns with table aliases."
+        )

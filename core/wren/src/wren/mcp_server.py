@@ -31,6 +31,7 @@ class ServeContext:
     engine: Any  # wren.engine.WrenEngine
     allow_write: bool
     no_connect: bool
+    ontology: Path | None = None
 
 
 def _memory_path(ctx: ServeContext) -> str:
@@ -662,9 +663,53 @@ def _register_prompts(mcp: FastMCP, ctx: ServeContext) -> None:
         return _workflow_text(ctx, question)
 
 
+def _register_ontology_tools(mcp: FastMCP, runtime) -> None:
+    from datetime import date  # noqa: PLC0415
+    from typing import Literal  # noqa: PLC0415
+
+    from pydantic import StrictInt  # noqa: PLC0415
+
+    def resolve_entity(entity: str, name: str) -> dict:
+        return runtime.resolve_entity(entity, name)
+
+    def query_metric(
+        metric: str,
+        start: date,
+        end: date,
+        entity_name: str | None = None,
+        entity_id: str | int | None = None,
+    ) -> dict:
+        return runtime.query_metric(
+            metric, start, end, entity_name, entity_id=entity_id
+        )
+
+    # Bind the reviewed vocabulary per server, before FastMCP builds input schemas.
+    resolve_entity.__annotations__["entity"] = Literal[tuple(runtime.catalog.entities)]
+    query_metric.__annotations__.update(
+        metric=Literal[tuple(runtime.catalog.metrics)],
+        start=date,
+        end=date,
+        entity_id=str | StrictInt | None,
+    )
+    mcp.tool()(runtime.list_concepts)
+    mcp.tool(description=runtime.resolve_entity.__doc__)(resolve_entity)
+    mcp.tool(description=runtime.query_metric.__doc__)(query_metric)
+
+
 def build_server(ctx: ServeContext) -> FastMCP:
     """Build and register all tools on a FastMCP server instance."""
     mcp = FastMCP("wren")
+
+    if ctx.ontology is not None:
+        from wren.ontology import Ontology  # noqa: PLC0415
+
+        if ctx.no_connect or ctx.allow_write:
+            raise ValueError("Ontology mode requires a connection and disables writes")
+        if ctx.engine.data_source.value != "postgres":
+            raise ValueError("Ontology mode currently requires PostgreSQL")
+        runtime = Ontology(ctx.engine, ctx.ontology)
+        _register_ontology_tools(mcp, runtime)
+        return mcp
 
     _register_query_tools(mcp, ctx)
     _register_context_tools(mcp, ctx)

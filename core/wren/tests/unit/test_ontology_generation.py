@@ -1,0 +1,468 @@
+"""Offline tests for the isolation boundary and generation stages."""
+
+from __future__ import annotations
+
+import base64
+import json
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import pytest
+import yaml
+
+from wren import ontology_generation as gen
+
+pytestmark = pytest.mark.unit
+
+
+@pytest.fixture
+def project(tmp_path):
+    root = tmp_path / "project"
+    (root / "target").mkdir(parents=True)
+    (root / "knowledge/rules").mkdir(parents=True)
+    (root / "knowledge/sql").mkdir()
+    (root / "knowledge/rules/policy.md").write_text("Use approved models.")
+    for name in ("knowledge/sql/example.md", "ontology.yml", "cases.json", "gold.sql"):
+        (root / name).write_text("PRIVATE_SENTINEL")
+    mdl = {
+        "catalog": "wren",
+        "schema": "public",
+        "models": [
+            {
+                "name": "orders",
+                "tableReference": {"schema": "public", "table": "orders"},
+                "columns": [
+                    {"name": "id", "type": "INT", "expression": "PRIVATE_SENTINEL"},
+                    {"name": "dt", "type": "DATE"},
+                ],
+            }
+        ],
+        "views": [{"name": "v", "statement": "PRIVATE_SENTINEL"}],
+    }
+    (root / "target/mdl.json").write_text(json.dumps(mdl))
+    return root
+
+
+def _contract(data):
+    return dict(
+        approved_models=data["approved_models"],
+        entities=data["entities"],
+        metrics={
+            key: {
+                **{k: v for k, v in metric.items() if k != "sql"},
+                "grain": "daily_labor" if metric["entity"] == "area_vp" else "invoices",
+                "event_time": "daily_labor.work_date"
+                if metric["entity"] == "area_vp"
+                else "invoices.issued_on",
+                "filters": {},
+                "required_fields": [
+                    "daily_labor.work_date"
+                    if metric["entity"] == "area_vp"
+                    else "invoices.amount_usd"
+                ],
+            }
+            for key, metric in data["metrics"].items()
+        },
+        coverage={"1": list(data["metrics"])},
+    )
+
+
+def test_bounded_generation_and_review(project, monkeypatch):
+    contract = {
+        "approved_models": ["orders"],
+        "entities": {
+            "order": dict(
+                canonical_key="orders.id",
+                display_label="orders.id",
+                alternate_name="orders.id",
+                description="Order",
+            )
+        },
+        "metrics": {
+            name: dict(
+                entity="order",
+                description=name,
+                unit="count",
+                required_fields=["orders.id"],
+                grain="orders",
+                event_time="orders.dt",
+                filters={},
+            )
+            for name in ("one", "two")
+        },
+        "coverage": {"1": ["one", "two"]},
+    }
+    ask = Mock(
+        side_effect=[
+            {},
+            contract,
+            {"sql": {"one": "valid", "two": "invalid"}},
+            {"sql": {"two": "fixed", "one": "unrequested"}},
+            {"issues": {"two": "revise"}},
+            {"sql": {"two": "revised", "one": "unexpected"}},
+        ]
+    )
+
+    def validate(engine, draft, *, source):
+        metrics = {k: v["sql"] for k, v in draft["metrics"].items()}
+        if "invalid" in metrics.values():
+            raise ValueError("invalid")
+        return json.dumps(metrics).encode()
+
+    monkeypatch.setattr(gen, "validate", validate)
+    monkeypatch.setattr(gen, "check_metric", Mock())
+    monkeypatch.setattr(gen, "check_sql", Mock())
+    output = project / "new.yml"
+    receipt = gen.generate(project, output, ask=ask)
+    assert json.loads(output.read_bytes()) == {"one": "valid", "two": "revised"}
+    assert receipt["draft_sha256"] != receipt["ontology_sha256"]
+    for idx in [3, 5]:
+        assert list(ask.call_args_list[idx].args[2]["requested"]) == ["two"]
+    assert "PRIVATE_SENTINEL" not in str(ask.call_args_list)
+    with pytest.raises(FileExistsError):
+        gen.generate(project, output, ask=ask)
+    assert ask.call_count == 6
+
+
+def test_invalid_payload_never_written(project):
+    ask = Mock(return_value={})
+    out = project / "new.yml"
+    with pytest.raises(ValueError):
+        gen.generate(project, out, ask=ask)
+    assert ask.call_count == 4
+    assert not out.exists()
+
+
+def test_rules_cannot_link_out(project):
+    (project / "knowledge/rules/link.md").symlink_to(project / "gold.sql")
+    with pytest.raises(ValueError, match="outside"):
+        gen.inputs(project)
+
+
+@pytest.fixture
+def example():
+    spec = Path(__file__).resolve().parents[4] / "examples/ontology-poc/ontology.yml"
+    data = yaml.safe_load(spec.read_text())
+    fields = {
+        "customer_master": ["master_id", "legal_name"],
+        "customer_accounts": ["account_name", "master_id"],
+        "branch_assignment": ["area_vp", "branch", "valid_from", "valid_until"],
+        "invoices": ["amount_usd", "issued_on"],
+        "daily_labor": ["work_date", "branch"],
+    }
+    engine = Mock()
+    engine.manifest_str = base64.b64encode(
+        json.dumps(
+            {
+                "models": [
+                    {
+                        "name": k,
+                        "tableReference": {"table": k},
+                        "columns": [
+                            {
+                                "name": c,
+                                "type": "DATE"
+                                if c in {"work_date", "issued_on"}
+                                else "TEXT",
+                            }
+                            for c in fields.get(k, [])
+                        ],
+                        "primaryKey": "master_id" if k == "customer_master" else None,
+                    }
+                    for k in data["approved_models"]
+                ],
+                "relationships": [
+                    {
+                        "condition": "customer_accounts.master_id = customer_master.master_id",
+                        "joinType": "many_to_one",
+                    }
+                ],
+            }
+        ).encode()
+    )
+    return engine, data
+
+
+def test_validate_example_offline(example):
+    engine, data = example
+    assert yaml.safe_load(gen.validate(engine, data))["metrics"] == data["metrics"]
+    engine.query.assert_not_called()
+    assert engine.dry_plan.call_count == len(data["metrics"]) + len(data["entities"])
+    data["entities"]["customer"]["lookup"] = "SELECT * FROM customer_master"
+    with pytest.raises(ValueError, match="alias_name"):
+        gen.validate(engine, data)
+
+
+def test_reject_unsupported_source_before_api(project):
+    path = project / "target/mdl.json"
+    path.write_text(
+        json.dumps({**json.loads(path.read_text()), "dataSource": "duckdb"})
+    )
+    ask = Mock()
+    with pytest.raises(ValueError, match="PostgreSQL"):
+        gen.generate(project, project / "draft.yml", ask=ask)
+    ask.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "label,alias",
+    [
+        ("branch", "area_vp"),
+        ("area_vp", "area_vp"),
+        ("branch", "COALESCE(area_vp, branch)"),
+        ("branch", "CAST(area_vp AS TEXT)"),
+    ],
+)
+def test_reject_role_as_alias(example, label, alias):
+    engine, data = example
+    data["entities"]["area_vp"]["lookup"] = (
+        f"SELECT branch AS entity_id, {label} AS label, {alias} AS alias_name FROM branch_assignment"
+    )
+    with pytest.raises(ValueError, match="Entity area_vp"):
+        gen.validate(engine, data)
+
+
+def test_filter_cannot_mix_identity_and_related_object(example):
+    engine, data = example
+    metric = data["metrics"]["overtime_hours"]
+    metric["sql"] = metric["sql"].replace(
+        "b.area_vp = :entity", "(b.area_vp = :entity OR b.branch = :entity)"
+    )
+    with pytest.raises(ValueError, match="Metric overtime_hours"):
+        gen.validate(engine, data)
+
+
+def test_alias_join_must_follow_declared_key(example):
+    engine, data = example
+    lookup = data["entities"]["customer"]
+    lookup["lookup"] = lookup["lookup"].replace("a.master_id", "a.account_id")
+    with pytest.raises(ValueError, match="declared MDL relationship"):
+        gen.validate(engine, data)
+
+
+def test_second_name_is_not_automatically_an_alias(example):
+    engine, data = example
+    data["entities"]["customer"]["lookup"] = (
+        "SELECT master_id AS entity_id, legal_name AS label, manager_name AS alias_name FROM customer_master"
+    )
+    with pytest.raises(ValueError, match="explicit alias"):
+        gen.validate(engine, data)
+
+
+@pytest.fixture
+def draft_project(example, project):
+    engine, data = example
+    (project / "target/mdl.json").write_bytes(base64.b64decode(engine.manifest_str))
+    data["entities"] = {
+        "customer": dict(
+            description="Customer",
+            canonical_key="customer_master.master_id",
+            display_label="customer_master.legal_name",
+            alternate_name="customer_accounts.account_name",
+        ),
+        "area_vp": dict(
+            description="Manager",
+            canonical_key="branch_assignment.area_vp",
+            display_label="branch_assignment.area_vp",
+            alternate_name="branch_assignment.area_vp",
+        ),
+    }
+    return engine, data, project
+
+
+def test_generation_repairs_semantic_error_before_review(draft_project):
+    engine, data, project = draft_project
+    contract = _contract(data)
+    invalid = json.loads(json.dumps(contract))
+    invalid["entities"]["area_vp"].update(
+        canonical_key="branch_assignment.branch",
+        display_label="branch_assignment.branch",
+    )
+    ask = Mock(
+        side_effect=[
+            {},
+            invalid,
+            contract,
+            {"sql": {k: m["sql"] for k, m in data["metrics"].items()}},
+            {"issues": {}},
+        ]
+    )
+    out = project / "repaired.yml"
+    with patch.object(gen, "WrenEngine") as factory, patch.object(gen, "check_sql"):
+        factory.return_value.__enter__.return_value = engine
+        receipt = gen.generate(project, out, ask=ask)
+    assert receipt["attempts"] == 1
+    assert "natural role key" in ask.call_args_list[2].args[2]["validation_error"]
+    entities = yaml.safe_load(out.read_bytes())["entities"]
+    assert 'LEFT JOIN "customer_accounts"' in entities["customer"]["lookup"]
+    assert '"area_vp" AS entity_id' in entities["area_vp"]["lookup"]
+
+
+def test_alias_coverage_repairs_unique_linked_name(draft_project):
+    _, data, project = draft_project
+    _, source = gen.inputs(project)
+    source["rules"] = ["Include naming variants across linked accounts."]
+    requirements = gen.Requirements.model_validate(_contract(data))
+    customer = requirements.entities["customer"]
+    customer.alternate_name = customer.display_label
+    assert gen.check_requirements(requirements, source)
+    assert customer.alternate_name == "customer_accounts.account_name"
+    assert not gen.check_requirements(requirements, source)
+
+
+def test_coverage_rejects_omitted_rules_and_roles(draft_project):
+    _, data, project = draft_project
+    _, source = gen.inputs(project)
+    source["rules"] = [
+        "Use approved sources.",
+        "For area VP reporting use effective dates.",
+    ]
+    req = gen.Requirements.model_validate(_contract(data))
+    with pytest.raises(ValueError, match="every rule"):
+        gen.check_requirements(req, source)
+    req.coverage["2"] = ["runtime"]
+    req.entities.pop("area_vp")
+    req.metrics = {k: v for k, v in req.metrics.items() if v.entity != "area_vp"}
+    req.coverage["1"] = list(req.metrics)
+    with pytest.raises(ValueError, match="Missing reporting role"):
+        gen.check_requirements(req, source)
+
+
+def test_metric_coverage_ignores_sql_comments(draft_project):
+    _, data, _ = draft_project
+    req = gen.Requirements.model_validate(_contract(data)).metrics["gross_revenue"]
+    sql = data["metrics"]["gross_revenue"]["sql"]
+    gen.check_metric(sql, req)
+    with pytest.raises(ValueError, match="Missing required"):
+        gen.check_metric(
+            sql.replace("i.amount_usd", "i.invoice_id") + " -- invoices.amount_usd", req
+        )
+
+
+def test_policy_fields_are_bound_to_their_reporting_entities(draft_project):
+    _, data, project = draft_project
+    _, source = gen.inputs(project)
+    source["rules"] = [
+        "Customer names include linked accounts.",
+        "For area VP reporting use validity dates.",
+    ]
+    req = gen.Requirements.model_validate(_contract(data))
+    req.coverage = {
+        "1": ["customer_master.legal_name", "customer_accounts.account_name"],
+        "2": ["daily_labor.work_date"],
+    }
+    source["relationships"].append(
+        {
+            "condition": "invoices.account_id = customer_accounts.account_id",
+            "joinType": "many_to_one",
+        }
+    )
+    next(t for t in source["models"] if t["name"] == "customer_accounts")[
+        "primaryKey"
+    ] = "account_id"
+    next(t for t in source["models"] if t["name"] == "daily_labor")["columns"].append(
+        {"name": "branch", "type": "TEXT"}
+    )
+    req.metrics["gross_revenue"].entity = "invoices"
+    req.metrics["overtime_hours"].entity = "daily_labor"
+    changes = gen.check_requirements(req, source)
+    assert len(changes) == 2
+    assert req.metrics["gross_revenue"].entity == "customer"
+    assert req.metrics["overtime_hours"].entity == "area_vp"
+    assert (
+        "branch_assignment.valid_until" in req.metrics["overtime_hours"].required_fields
+    )
+    assert req.coverage["1"] == ["customer"]
+    assert "overtime_hours" in req.coverage["2"]
+
+
+def test_unresolved_policy_reference_fails(draft_project):
+    _, data, project = draft_project
+    _, source = gen.inputs(project)
+    req = gen.Requirements.model_validate(_contract(data))
+    req.coverage = {"1": ["unlisted.field"]}
+    with pytest.raises(ValueError, match="unknown coverage"):
+        gen.check_requirements(req, source)
+
+
+def test_exhausted_patch_never_publishes_partial_catalog(draft_project):
+    _, data, project = draft_project
+    out = project / "draft.yml"
+    ask = Mock(side_effect=[{}, _contract(data), {}, {}, {}])
+    with pytest.raises(ValueError, match="Targeted repair exhausted"):
+        gen.generate(project, out, ask=ask)
+    assert not out.exists()
+    assert ask.call_count == 5
+
+
+def test_scoped_requirement_repair_and_exhaustion(project):
+    _, source = gen.inputs(project)
+    source["models"][0]["primaryKey"] = "id"
+    item = dict(
+        entity="order",
+        description="Total",
+        unit="count",
+        required_fields=["orders.id"],
+        grain="orders",
+        event_time="orders.dt",
+        filters=[],
+    )
+    contract = dict(
+        approved_models=["orders"],
+        entities={
+            "order": dict(
+                canonical_key="orders.id",
+                display_label="orders.id",
+                alternate_name="orders.id",
+                description="Order",
+            )
+        },
+        metrics={"one": item, "two": dict(item, filters={"orders.id": "orders.id"})},
+        coverage={"1": ["one", "two"]},
+    )
+    ask = Mock(
+        side_effect=[
+            contract,
+            {"metrics": {"one": {}, "two": dict(item, event_time="orders.id")}},
+            {"metrics": {"two": item, "three": item}},
+        ]
+    )
+    errors = []
+    result, _ = gen._requirements(source, {}, "offline", ask, errors)
+    assert len(errors) == 2
+    assert list(result.metrics) == ["one", "two"]
+    assert result.metrics["one"].model_dump(exclude_none=True) == item
+    for call in ask.call_args_list[1:]:
+        assert list(call.args[2]["requested"]) == ["two"]
+    ask = Mock(side_effect=[contract, {}, {}])
+    with pytest.raises(ValueError):
+        gen._requirements(source, {}, "offline", ask, [])
+    assert ask.call_count == 3
+
+
+def test_local_scope_not_in_generation_payload(draft_project):
+    engine, data, project = draft_project
+    scope = {
+        "daily_labor": dict(
+            column="branch", values=["B", "A"], population="LOCAL_ONLY", source="manual"
+        )
+    }
+    (project / "knowledge/dataset_scope.yml").write_text(yaml.safe_dump(scope))
+    ask = Mock(
+        side_effect=[
+            {},
+            _contract(data),
+            {"sql": {k: m["sql"] for k, m in data["metrics"].items()}},
+            {"issues": {}},
+        ]
+    )
+    out = project / "scoped.yml"
+    with patch.object(gen, "WrenEngine") as factory, patch.object(gen, "check_sql"):
+        factory.return_value.__enter__.return_value = engine
+        receipt = gen.generate(project, out, ask=ask)
+    assert receipt["scope_sha256"]
+    assert "LOCAL_ONLY" not in str(ask.call_args_list)
+    assert yaml.safe_load(out.read_text())["dataset_scope"]["daily_labor"][
+        "values"
+    ] == ["A", "B"]
+    engine.query.assert_not_called()

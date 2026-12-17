@@ -1,0 +1,152 @@
+"""Regression cases for scoped metric SQL."""
+
+import pytest
+
+from wren.ontology_checks import check_sql
+from wren.ontology_coverage import Measure, _check_numerator
+from wren.ontology_predicates import Predicate
+
+pytestmark = pytest.mark.unit
+SOURCE = {
+    "models": [
+        {"name": "events", "primaryKey": "id"},
+        {"name": "adjustments", "primaryKey": "id"},
+        {"name": "accounts", "primaryKey": "id"},
+    ],
+    "relationships": [
+        {"condition": "adjustments.event_id = events.id", "joinType": "many_to_one"},
+        {"condition": "events.account_id = accounts.id", "joinType": "many_to_one"},
+    ],
+}
+MEASURE = Measure(
+    description="Total",
+    entity="account",
+    unit="USD",
+    required_fields=["events.amount"],
+    grain="events",
+    event_time="events.created",
+    filters={"events.state": "final"},
+)
+SQL = """SELECT SUM(e.amount - COALESCE(a.total,0)) AS value FROM events e
+LEFT JOIN (SELECT event_id,SUM(amount) AS total FROM adjustments GROUP BY event_id) a ON a.event_id=e.id
+JOIN accounts u ON e.account_id=u.id
+WHERE e.created>=:start AND e.created<:end AND e.state='final' AND (:entity IS NULL OR u.id=:entity)"""
+
+
+def test_preaggregated_child_and_dimension_are_safe():
+    check_sql(SQL, MEASURE, SOURCE)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        SQL + " AND u.name IS NOT NULL",
+        SQL + " AND e.amount > 0",
+        SQL.replace("'final'", "'draft'"),
+        SQL.replace("e.state='final' AND ", ""),
+        SQL.replace("e.created<:end", "e.created<=:end"),
+        SQL.replace("e.created>=:start", "e.modified>=:start"),
+        SQL.replace("FROM adjustments", "FROM adjustments WHERE credited_on >= :start"),
+        SQL.replace("GROUP BY event_id", "GROUP BY event_id, id"),
+        SQL.replace("SUM(e.amount", "SUM(DISTINCT e.amount"),
+        SQL.replace(
+            "JOIN accounts", "JOIN adjustments b ON b.event_id=e.id JOIN accounts"
+        ),
+        SQL.replace("a.event_id=e.id", "a.event_id=e.account_id"),
+        SQL + " GROUP BY e.id",
+        SQL.replace("e.state='final'", "(e.state='final' OR TRUE)"),
+    ],
+)
+def test_unapproved_filters_dates_and_fanout(bad):
+    with pytest.raises(ValueError):
+        check_sql(bad, MEASURE, SOURCE)
+
+
+def test_assignment_window():
+    measure = MEASURE.model_copy(
+        update={
+            "required_fields": ["assignments.valid_from", "assignments.valid_until"]
+        }
+    )
+    query = SQL.replace(
+        "JOIN accounts u ON e.account_id=u.id",
+        "JOIN assignments u ON u.team=e.team AND u.valid_from<=e.created AND (u.valid_until IS NULL OR u.valid_until>e.created)",
+    )
+    check_sql(query, measure, SOURCE)
+    for bad in [
+        query.replace("u.valid_from<=", "u.valid_from<"),
+        query.replace("u.valid_until>", "u.valid_until>="),
+        query.replace("u.valid_until IS NULL OR ", ""),
+    ]:
+        with pytest.raises(ValueError):
+            check_sql(bad, measure, SOURCE)
+
+
+@pytest.mark.parametrize(
+    ("op", "value", "expr"),
+    [
+        ("is_null", None, "e.amount IS NULL"),
+        ("is_not_null", None, "e.amount IS NOT NULL"),
+        (">=", 15, "15 <= e.amount"),
+        ("<", -2.5, "e.amount < -2.5"),
+        ("!=", 4, "e.amount <> 4"),
+        ("=", True, "e.flag = TRUE"),
+    ],
+)
+def test_typed_scope_and_operand(op, value, expr):
+    pred = dict(
+        field="events.flag" if value is True else "events.amount", op=op, value=value
+    )
+    row = SQL.replace("e.state='final'", expr)
+    indicator = SQL.replace("e.state='final' AND ", "").replace(
+        "SUM(e.amount - COALESCE(a.total,0))", f"SUM(({expr})::int)"
+    )
+    for scope, good, bad in [("where", row, indicator), ("indicator", indicator, row)]:
+        m = Measure.model_validate(
+            {**MEASURE.model_dump(), "filters": [dict(**pred, scope=scope)]}
+        )
+        check_sql(good, m, SOURCE)
+        with pytest.raises(ValueError):
+            check_sql(bad, m, SOURCE)
+        with pytest.raises(ValueError):
+            check_sql(good.replace(expr, "e.amount >= 18"), m, SOURCE)
+
+
+@pytest.mark.parametrize("value", ["NULL", None, "accounts.id", "events.state"])
+def test_no_null_equality_or_column_as_value(value):
+    with pytest.raises(ValueError):
+        Measure.model_validate(
+            {**MEASURE.model_dump(), "filters": {"events.state": value}}
+        )
+
+
+def test_policy_and_literal_types():
+    pred = Predicate(field="events.amount", op=">=", scope="where", value=15)
+    pred.check_evidence({"events.amount": "INT"}, ["at least 15"])
+    for dtype, rule in [("INT", "at least 150"), ("VARCHAR", "at least 15")]:
+        with pytest.raises(ValueError):
+            pred.check_evidence({"events.amount": dtype}, [rule])
+    with pytest.raises(ValueError):
+        check_sql(
+            SQL.replace("e.amount - COALESCE(a.total,0)", "(e.amount>10)::int"),
+            MEASURE,
+            SOURCE,
+        )
+
+
+def test_missing_value_evidence_is_field_specific():
+    pred = Predicate(field="events.amount", scope="indicator", op="is_null")
+    pred.check_evidence({"events.amount": "INT"}, ["missing amount"])
+    with pytest.raises(ValueError):
+        pred.check_evidence({"events.amount": "INT"}, ["missing label"])
+
+
+def test_conditional_ratio_requires_numerator_condition():
+
+    ratio = MEASURE.model_copy(update={"numerator": "count", "filters": []})
+    with pytest.raises(ValueError, match="Missing numerator"):
+        _check_numerator("rate", ratio, {"count": MEASURE})
+    ratio.filters = [MEASURE.filters[0].model_copy(update={"scope": "indicator"})]
+    _check_numerator("rate", ratio, {"count": MEASURE})
+    with pytest.raises(ValueError, match="separate"):
+        _check_numerator("rate", ratio, {"count": ratio})

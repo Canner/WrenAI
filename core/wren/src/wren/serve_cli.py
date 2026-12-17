@@ -43,7 +43,11 @@ def _mdl_is_stale(project: Path, mdl_path: Path) -> bool:
 
 
 def _serve_args(
-    project: Path, profile: str | None, allow_write: bool, no_connect: bool
+    project: Path,
+    profile: str | None,
+    allow_write: bool,
+    no_connect: bool,
+    ontology: Path | None = None,
 ) -> list[str]:
     """Reconstruct the stdio `serve mcp` args for a client config."""
     args = ["serve", "mcp", "--project", str(project)]
@@ -53,6 +57,8 @@ def _serve_args(
         args.append("--allow-write")
     if no_connect:
         args.append("--no-connect")
+    if ontology is not None:
+        args += ["--ontology", str(ontology)]
     return args
 
 
@@ -65,6 +71,7 @@ def _print_connection_help(
     profile: str | None,
     allow_write: bool,
     no_connect: bool,
+    ontology: Path | None = None,
 ) -> None:
     """Print client-registration guidance.
 
@@ -96,7 +103,7 @@ def _print_connection_help(
         echo("")
         echo(" Press Ctrl+C to stop.")
     else:
-        args = _serve_args(project, profile, allow_write, no_connect)
+        args = _serve_args(project, profile, allow_write, no_connect, ontology)
         # Shell-quote every token so paths with spaces stay copy-pasteable.
         cmd = " ".join(shlex.quote(t) for t in [wren_cmd, *args])
         env_flag = f" -e {shlex.quote('WREN_HOME=' + wren_home)}" if wren_home else ""
@@ -149,6 +156,16 @@ def serve_mcp(
             help="Transpile-only mode: disable run_sql, dry_run, and query_cube.",
         ),
     ] = False,
+    ontology: Annotated[
+        Optional[Path],
+        typer.Option(
+            "--ontology",
+            exists=True,
+            dir_okay=False,
+            resolve_path=True,
+            help="Only serve reviewed ontology tools from this trusted YAML file (PostgreSQL).",
+        ),
+    ] = None,
     quiet: Annotated[
         bool,
         typer.Option(
@@ -162,6 +179,8 @@ def serve_mcp(
 
     Backed by an in-process WrenEngine — no ibis-server, no HTTP engine.
     """
+    if ontology is not None and (allow_write or no_connect):
+        raise typer.BadParameter("--ontology requires a connection and disables writes")
     if transport not in {"stdio", "http"}:
         typer.echo(
             f"Error: unsupported --transport '{transport}'. Use stdio or http.",
@@ -244,6 +263,7 @@ def serve_mcp(
         engine=engine,
         allow_write=allow_write,
         no_connect=no_connect,
+        ontology=ontology,
     )
     if not quiet:
         _print_connection_help(
@@ -254,5 +274,6 @@ def serve_mcp(
             profile=profile,
             allow_write=allow_write,
             no_connect=no_connect,
+            ontology=ontology,
         )
     run_server(ctx, transport=transport, host=host, port=port)

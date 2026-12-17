@@ -23,14 +23,14 @@ def list_cmd() -> None:
         return
     typer.echo("Available skills (run `wren skills get <name>`):")
     for skill in skills:
-        typer.echo(f"  {skill.name:16}{skill.summary}")
+        typer.echo(f"  {skill.name:19}{skill.summary}")
         extras = []
         if skill.references:
             extras.append("references: " + ", ".join(skill.references))
         if skill.scripts:
             extras.append("scripts: " + ", ".join(skill.scripts))
         if extras:
-            typer.echo(f"  {'':16}" + "    ".join(extras))
+            typer.echo(f"  {'':19}" + "    ".join(extras))
 
 
 @skills_app.command()

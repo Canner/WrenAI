@@ -1,0 +1,253 @@
+"""Small, operator-reviewed ontology for Wren's PostgreSQL MCP mode."""
+
+from __future__ import annotations
+
+import base64
+import json
+import unicodedata
+from datetime import date
+from difflib import SequenceMatcher
+from pathlib import Path
+
+import sqlglot
+import yaml
+from pydantic import BaseModel, ConfigDict, Field
+from sqlglot import exp
+
+from wren._json_values import normalize_value
+from wren.engine import WrenEngine
+
+MAX_ALIASES = 10000
+
+
+class _Spec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class Entity(_Spec):
+    description: str
+    lookup: str
+
+
+class Metric(_Spec):
+    description: str
+    unit: str
+    entity: str
+    sql: str
+
+
+class DatasetScope(_Spec):
+    """Reviewed source metadata. Only expose a complete, verified domain."""
+
+    column: str = Field(min_length=1)
+    values: set[str] = Field(min_length=1, max_length=100)
+    population: str = Field(min_length=1, max_length=500)
+    source: str = Field(min_length=1, max_length=500)
+
+
+class Catalog(_Spec):
+    dataset_scope: dict[str, DatasetScope] = Field(default_factory=dict)
+    approved_models: set[str]
+    entities: dict[str, Entity] = Field(min_length=1)
+    metrics: dict[str, Metric] = Field(min_length=1)
+
+
+def _normalize(name: str) -> str:
+    return "".join(
+        c for c in unicodedata.normalize("NFKD", name.casefold()) if c.isalnum()
+    )
+
+
+def _score(term: str, alias: str) -> float:
+    if term == alias:
+        return 1.0
+    if len(term) >= 2 and term in alias:
+        return 0.95
+    if min(len(term), len(alias)) < 5:
+        return 0.0
+    return min(0.94, SequenceMatcher(None, term, alias, autojunk=False).ratio())
+
+
+def _template(sql: str, allowed: set[str], params: set[str]) -> exp.Select:
+    statements = sqlglot.parse(sql, read="postgres")
+    tree = statements[0]
+    if (
+        len(statements) != 1
+        or not isinstance(tree, exp.Select)
+        or tree.find(exp.DML, exp.DDL, exp.Into)
+    ):
+        raise ValueError("Expected a single SELECT")
+    tables = list(tree.find_all(exp.Table))
+    if not tables or any(t.db or t.catalog or t.name not in allowed for t in tables):
+        raise ValueError("Use only approved MDL models")
+    if {p.name for p in tree.find_all(exp.Placeholder)} != params:
+        raise ValueError(f"Expected parameters {sorted(params)}")
+    return tree
+
+
+class Ontology:
+    """Load trusted definitions once. Validate IDs against reviewed lookups. Never accept caller SQL."""
+
+    def __init__(self, engine: WrenEngine, path: Path):
+        self.engine = engine
+        self.catalog = Catalog.model_validate(
+            yaml.safe_load(path.read_text(encoding="utf-8"))
+        )
+        manifest = json.loads(base64.b64decode(engine.manifest_str))
+        models = {m["name"] for m in manifest["models"] if m.get("tableReference")}
+        allowed = self.catalog.approved_models
+        if not allowed <= models:
+            raise ValueError(f"Unknown or non-table models: {sorted(allowed - models)}")
+        for model, scope in self.catalog.dataset_scope.items():
+            if model not in allowed or not any(
+                m["name"] == model
+                and any(
+                    c["name"] == scope.column
+                    and not c.get("isCalculated")
+                    and not c.get("relationship")
+                    for c in m.get("columns", [])
+                )
+                for m in manifest["models"]
+            ):
+                raise ValueError(
+                    f"Unknown or unapproved scope column {model}.{scope.column}"
+                )
+        self.lookups = {
+            k: _template(e.lookup, allowed, set())
+            for k, e in self.catalog.entities.items()
+        }
+        self.queries = {}
+        for key, m in self.catalog.metrics.items():
+            if m.entity not in self.lookups:
+                raise ValueError(f"Unknown entity for {key}")
+            self.queries[key] = _template(m.sql, allowed, {"start", "end", "entity"})
+
+    def _verified_scopes(self):
+        result = {}
+        for model, scope in self.catalog.dataset_scope.items():
+            limit = len(scope.values) + 1
+            query = (
+                exp.select(exp.column(scope.column, quoted=True).as_("scope_value"))
+                .distinct()
+                .from_(exp.Table(this=exp.to_identifier(model, quoted=True)))
+                .limit(limit)
+            )
+            rows = self.engine.query(
+                query.sql(dialect="postgres"), limit=limit
+            ).to_pylist()
+            if {row["scope_value"] for row in rows} == scope.values:
+                result[model] = scope.model_dump(mode="json")
+        return result
+
+    def list_concepts(self) -> dict:
+        """List supported metrics and verified populations. A matching population already covers the entire fact table. Query its total without an extra filter. Decline unsupported subsets."""
+        scopes = self._verified_scopes()
+        metrics = {}
+        for key, spec in self.catalog.metrics.items():
+            info = spec.model_dump(exclude={"sql"})
+            source = self.queries[key].args.get("from_")
+            if (
+                source
+                and isinstance(source.this, exp.Table)
+                and source.this.name in scopes
+            ):
+                info["dataset_scope"] = scopes[source.this.name]
+            metrics[key] = info
+        return {
+            "entities": {k: v.description for k, v in self.catalog.entities.items()},
+            "metrics": metrics,
+        }
+
+    def _lookup_rows(self, entity):
+        rows = self.engine.query(
+            self.lookups[entity].sql(dialect="postgres"), limit=MAX_ALIASES + 1
+        ).to_pylist()
+        if len(rows) > MAX_ALIASES:
+            raise ValueError("Lookup too large for in-memory matching")
+        return rows
+
+    def resolve_entity(self, entity: str, name: str) -> dict:
+        """Look up a name across aliases. Pass the resolved candidate id to query_metric as entity_id. Ask the user when ambiguous."""
+        term = _normalize(name)
+        if entity not in self.lookups or not term or len(term) > 200:
+            raise ValueError("Unknown entity or invalid name")
+        rows = self._lookup_rows(entity)
+        candidates = {}
+        for row in rows:
+            key = row["entity_id"]
+            if type(key) not in (int, str) or not row["label"]:
+                continue
+            score = max(
+                _score(term, _normalize(alias))
+                for alias in [row["label"], row["alias_name"]]
+                if alias
+            )
+            if score >= 0.85 and score > candidates.get(key, {}).get("score", 0):
+                candidates[key] = {"id": key, "label": row["label"], "score": score}
+        matches = sorted(candidates.values(), key=lambda x: (-x["score"], x["label"]))
+        exact = [m for m in matches if m["score"] == 1.0]
+        matches = exact or matches
+        status = (
+            "not_found"
+            if not matches
+            else "ambiguous"
+            if len(matches) > 1
+            else "resolved"
+        )
+        return {"status": status, "candidates": matches[:10]}
+
+    def query_metric(
+        self,
+        metric: str,
+        start: date,
+        end: date,
+        entity_name: str | None = None,
+        *,
+        entity_id: str | int | None = None,
+    ) -> dict:
+        """Compute an approved metric for [start, end). Use entity_id for the exact id returned by resolve_entity, or entity_name for the original name, never both. Never guess ambiguous matches. Omit both for totals over the documented dataset scope."""
+        if metric not in self.queries:
+            return {"status": "unsupported", "metric": metric}
+        if start >= end:
+            raise ValueError("End must follow start")
+        spec = self.catalog.metrics[metric]
+        key = None
+        if entity_id is not None:
+            if entity_name is not None:
+                raise ValueError("Supply either entity_name or entity_id")
+            if type(entity_id) not in (str, int) or not str(entity_id).strip():
+                raise ValueError("Invalid entity_id")
+            if not any(
+                type(row["entity_id"]) is type(entity_id)
+                and row["entity_id"] == entity_id
+                and row["label"]
+                for row in self._lookup_rows(spec.entity)
+            ):
+                return {"status": "not_found", "candidates": []}
+            key = entity_id
+        elif entity_name is not None:
+            resolution = self.resolve_entity(spec.entity, entity_name)
+            if resolution["status"] != "resolved":
+                return resolution
+            key = resolution["candidates"][0]["id"]
+        bindings = {"start": start.isoformat(), "end": end.isoformat(), "entity": key}
+        tree = self.queries[metric].transform(
+            lambda node: (
+                exp.convert(bindings[node.name])
+                if isinstance(node, exp.Placeholder)
+                else node
+            )
+        )
+        data = self.engine.query(tree.sql(dialect="postgres"), limit=2).to_pylist()
+        if len(data) != 1 or set(data[0]) != {"value"}:
+            raise ValueError("Metric must return one value column and one row")
+        value = normalize_value(data[0]["value"])
+        return {
+            "status": "ok" if value is not None else "no_data",
+            "metric": metric,
+            "unit": spec.unit,
+            "value": value,
+            "entity_id": key,
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+        }

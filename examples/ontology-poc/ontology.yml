@@ -1,0 +1,55 @@
+approved_models: [customer_master, customer_accounts, invoices, credits, daily_labor, branch_assignment]
+entities:
+  customer:
+    description: Legal customer across all linked account names and scripts.
+    lookup: |
+      SELECT m.master_id AS entity_id, m.legal_name AS label, a.account_name AS alias_name
+      FROM customer_master m LEFT JOIN customer_accounts a ON m.master_id = a.master_id
+  area_vp:
+    description: Area vice president responsible for branches on each work date.
+    lookup: |
+      SELECT DISTINCT area_vp AS entity_id, area_vp AS label, area_vp AS alias_name
+      FROM branch_assignment
+metrics:
+  gross_revenue:
+    description: Total posted invoice amount before credits by issue date.
+    unit: USD
+    entity: customer
+    sql: |
+      SELECT SUM(i.amount_usd) AS value
+      FROM invoices i LEFT JOIN customer_accounts a ON i.account_id = a.account_id
+      WHERE i.status = 'posted' AND i.issued_on >= :start AND i.issued_on < :end
+      AND (:entity IS NULL OR a.master_id = :entity)
+  net_revenue:
+    description: Posted invoice amount less all associated credits, attributed to issue date.
+    unit: USD
+    entity: customer
+    sql: |
+      SELECT SUM(i.amount_usd - COALESCE(c.total_credit, 0)) AS value
+      FROM invoices i LEFT JOIN customer_accounts a ON i.account_id = a.account_id
+      LEFT JOIN (SELECT invoice_id, SUM(amount_usd) AS total_credit FROM credits GROUP BY invoice_id) c
+        ON i.invoice_id = c.invoice_id
+      WHERE i.status = 'posted' AND i.issued_on >= :start AND i.issued_on < :end
+      AND (:entity IS NULL OR a.master_id = :entity)
+  overtime_hours:
+    description: Total overtime hours attributed to the manager on each work date.
+    unit: hours
+    entity: area_vp
+    sql: |
+      SELECT SUM(d.overtime_hours) AS value FROM daily_labor d
+      WHERE d.work_date >= :start AND d.work_date < :end
+      AND (:entity IS NULL OR EXISTS (
+        SELECT 1 FROM branch_assignment b WHERE b.branch = d.branch
+        AND b.area_vp = :entity AND b.valid_from <= d.work_date
+        AND (b.valid_until IS NULL OR d.work_date < b.valid_until)))
+  overtime_rate:
+    description: Overtime as a percentage of actual hours, using daily manager assignments.
+    unit: percent
+    entity: area_vp
+    sql: |
+      SELECT ROUND(100.0 * SUM(d.overtime_hours) / NULLIF(SUM(d.actual_hours), 0), 2) AS value
+      FROM daily_labor d WHERE d.work_date >= :start AND d.work_date < :end
+      AND (:entity IS NULL OR EXISTS (
+        SELECT 1 FROM branch_assignment b WHERE b.branch = d.branch
+        AND b.area_vp = :entity AND b.valid_from <= d.work_date
+        AND (b.valid_until IS NULL OR d.work_date < b.valid_until)))

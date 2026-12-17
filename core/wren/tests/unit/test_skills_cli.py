@@ -61,6 +61,7 @@ ALL_SKILLS = {
     "onboarding",
     "usage",
     "generate-mdl",
+    "generate-ontology",
     "dlt-connector",
     "enrich-context",
     "genbi",
