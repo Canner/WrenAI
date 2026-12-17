@@ -142,8 +142,7 @@
           "type": "toml",
           "jsonpath": "$.package[?(@.name.value=='wren-semantic-core')].version"
         }
-      ],
-      "release-as": "0.9.0"
+      ]
     }
   },
   "plugins": [
