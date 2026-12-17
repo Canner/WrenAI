@@ -3641,15 +3641,15 @@ wheels = [
 
 [[package]]
 name = "wren-core-py"
-version = "0.8.3"
+version = "0.9.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/2b/8c/458c92c158f6921a4822ba378d5428b47f9c0d1188bc6c43ffcf1390aaa3/wren_core_py-0.8.3.tar.gz", hash = "sha256:089435d105063ee5259938a2449912601006150ae9f45d896b1d419edb146639", size = 239280, upload-time = "2026-11-30T02:13:28.041Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/cb/e0/3997d2569b07ba3158f9d1023bd54ec3d1d214110771946e524f85fee8ab/wren_core_py-0.9.0.tar.gz", hash = "sha256:c962caaa252c716359833c05160d9f0dc22b11e0502b06c951da7aa80a7c9621", size = 255039, upload-time = "2026-12-17T06:25:40.298Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/df/58/37d0d5ae5afabd8d29cfdde7f76631fbf2090bcafb2268d958620dcac85a/wren_core_py-0.8.3-cp311-abi3-macosx_10_12_x86_64.whl", hash = "sha256:f06dcb696a25258ad6a98232f7f3dbaaa0bfe9b7e83b09c6370bfe4d8c31ffbb", size = 48508247, upload-time = "2026-11-30T02:13:13.89Z" },
-    { url = "https://files.pythonhosted.org/packages/49/25/b2bcbc4f0ebc2298fd2e98ddb1e7127cf127febdd40762d665f4b14f34e2/wren_core_py-0.8.3-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:25a2675bcff410781a7028209ad186151ecfebaab3757fa044f82d7e185421cb", size = 46732625, upload-time = "2026-11-30T02:13:16.362Z" },
-    { url = "https://files.pythonhosted.org/packages/c3/42/57b9b0f323e253e79e9ffd8ad04af89aa3796c78e3a783cd8d779021d128/wren_core_py-0.8.3-cp311-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:f164f9738fa5510945ff40401030cf463816bf2575bf7a747712ba1c65fbc000", size = 53624381, upload-time = "2026-11-30T02:13:19.037Z" },
-    { url = "https://files.pythonhosted.org/packages/79/b7/00adebe724583a7356c0c83f9f50de0ecdcff4888b905aaa626b0a23ef70/wren_core_py-0.8.3-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:6f5d5d4bd8bd255ebfa9a09ae43e0e3f16ecf9a7a8507fce627848842040fc3b", size = 51947470, upload-time = "2026-11-30T02:13:22.778Z" },
-    { url = "https://files.pythonhosted.org/packages/93/d4/139a2522ff0f0671e0a4e50fe8b2f5a9c1c540bb60c1bac1f5fcd652ccc4/wren_core_py-0.8.3-cp311-abi3-win_amd64.whl", hash = "sha256:2bd21f84a77337fba0da23a745f7473586ed49d42e3b0d1464197bca89430794", size = 46110522, upload-time = "2026-11-30T02:13:25.626Z" },
+    { url = "https://files.pythonhosted.org/packages/28/cc/3fa4d27c7cff75683fd195f1392c905f469633c03495ccab6bd0ff879705/wren_core_py-0.9.0-cp311-abi3-macosx_10_12_x86_64.whl", hash = "sha256:c52c0c19486e8a213b965d0118d244d185a914b5e527056f292355c90508173e", size = 48618762, upload-time = "2026-12-17T06:25:23.869Z" },
+    { url = "https://files.pythonhosted.org/packages/48/74/05dd3a51189ea1f859bdb4ac1b37412cacd3277051b46874ec600eeff58c/wren_core_py-0.9.0-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:4ed1cde97e6d9e9cdaceeeb8521aa25cd0df0ab62afb684cb31af2775def1313", size = 46793258, upload-time = "2026-12-17T06:25:27.177Z" },
+    { url = "https://files.pythonhosted.org/packages/e1/26/0aeb314d47565bb76168385de389ae2792ef6c10735dd07b800d3712192f/wren_core_py-0.9.0-cp311-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:0389dc36fcb700ea32183ec7d13319979a5673d7eef3e2c01a6c4820a0f0d263", size = 53653692, upload-time = "2026-12-17T06:25:30.581Z" },
+    { url = "https://files.pythonhosted.org/packages/ff/46/f0342331c5c97e7319cf7efb6bf926825139b5979a157ca7069d5a31e897/wren_core_py-0.9.0-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:9a07fa171072e2937970c2b85c4a98c7ad1255949485a847eb2a13a8920f2d3a", size = 51971695, upload-time = "2026-12-17T06:25:33.775Z" },
+    { url = "https://files.pythonhosted.org/packages/84/37/494d009d4c2e99e2476fc7f4d11f8daf119a2a7f4a526baab998f2c1dfc4/wren_core_py-0.9.0-cp311-abi3-win_amd64.whl", hash = "sha256:281c62e73f5d83bccf0d1e6994d0b97cbb4e5da1c418a77678118f5e998ae40d", size = 46182207, upload-time = "2026-12-17T06:25:36.94Z" },
 ]
 
 [[package]]
@@ -3840,7 +3840,7 @@ requires-dist = [
     { name = "typer", specifier = ">=0.12" },
     { name = "urllib3", specifier = ">=2.8.0" },
     { name = "uvicorn", marker = "extra == 'ui'", specifier = ">=0.29" },
-    { name = "wren-core-py", specifier = ">=0.8.3" },
+    { name = "wren-core-py", specifier = ">=0.9.0" },
     { name = "wrenai", extras = ["interactive", "ui"], marker = "extra == 'main'" },
     { name = "wrenai", extras = ["postgres", "mysql", "bigquery", "snowflake", "clickhouse", "trino", "mssql", "databricks", "redshift", "athena", "oracle", "pinot", "spark", "main", "memory", "mcp"], marker = "extra == 'all'" },
 ]
