@@ -454,6 +454,192 @@ def test_reader_not_blocked_when_strict_off():
     validate_sql_policy(ast, _MODELS, WrenConfig(strict_mode=False))
 
 
+_READER_GUARD = WrenConfig(deny_data_readers=True)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT o.o_orderkey, s.* FROM orders o, read_csv('/etc/passwd') s",
+        "SELECT o_orderkey, (SELECT content FROM read_text('/etc/passwd')) FROM orders",
+        "SELECT * FROM orders o, read_csv_auto('/etc/passwd') s",
+        "SELECT * FROM orders o, query('SELECT * FROM read_csv(''/etc/passwd'')') s",
+        "SELECT * FROM orders o, query_table('/etc/data.csv') s",
+        "SELECT * FROM orders o, '/etc/data.csv' s",
+        'SELECT * FROM orders o, "data.csv" s',
+        "SELECT * FROM orders o, 's3://bucket/data.parquet' s",
+    ],
+)
+def test_reader_guard_blocks_file_reads_without_strict_mode(sql):
+    ast = parse_one(sql, dialect="duckdb")
+    # Control: the same query is accepted when the guard is off.
+    validate_sql_policy(ast, _MODELS, WrenConfig())
+    with pytest.raises(WrenError) as exc_info:
+        validate_sql_policy(ast, _MODELS, _READER_GUARD)
+    assert exc_info.value.error_code == ErrorCode.MODEL_NOT_FOUND
+    assert "/etc" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT * FROM orders",
+        "SELECT o.o_orderkey, r.x FROM orders o, raw_events r",
+        "SELECT * FROM orders o, main.raw_events r",
+        "WITH c AS (SELECT o_orderkey FROM orders) SELECT * FROM c",
+        "SELECT * FROM orders o, generate_series(1, 3) g",
+    ],
+)
+def test_reader_guard_keeps_non_mdl_tables_and_generators(sql):
+    # Naming a table outside the MDL stays a strict-mode decision.
+    validate_sql_policy(parse_one(sql, dialect="duckdb"), _MODELS, _READER_GUARD)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT o_orderkey, pg_read_file('/etc/passwd') FROM orders",
+        "SELECT o_orderkey, pg_catalog.pg_read_file('/etc/passwd') FROM orders",
+        "SELECT o_orderkey, \"pg_read_file\"('/etc/passwd') FROM orders",
+        "SELECT o_orderkey, query_to_xml('SELECT pg_read_file(''/etc/passwd'')', true, false, '') FROM orders",
+        "SELECT o_orderkey, table_to_xml('/etc/secrets', true, false, '') FROM orders",
+    ],
+)
+@pytest.mark.parametrize("config", [_READER_GUARD, WrenConfig(strict_mode=True)])
+def test_postgres_readers_blocked_in_scalar_position(sql, config):
+    with pytest.raises(WrenError) as exc_info:
+        validate_sql_policy(parse_one(sql, dialect="postgres"), _MODELS, config)
+    assert exc_info.value.error_code == ErrorCode.MODEL_NOT_FOUND
+    assert "/etc" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("column", ["query", "url", "dblink", "load_file"])
+@pytest.mark.parametrize("config", [_READER_GUARD, WrenConfig(strict_mode=True)])
+def test_column_named_like_a_reader_is_not_a_reader_call(column, config):
+    sql = f"SELECT {column}, CAST({column} AS text), lower({column}) FROM orders"
+    validate_sql_policy(parse_one(sql, dialect="postgres"), _MODELS, config)
+
+
+@pytest.mark.parametrize(
+    ("sql", "config"),
+    [
+        (
+            'WITH "/etc/data.csv" AS (SELECT o.o_orderkey FROM orders o, '
+            "'/etc/data.csv' r) SELECT * FROM \"/etc/data.csv\"",
+            _READER_GUARD,
+        ),
+        (
+            "WITH raw_events AS (SELECT * FROM raw_events) SELECT * FROM raw_events",
+            WrenConfig(strict_mode=True),
+        ),
+        (
+            "WITH a AS (SELECT * FROM raw_events), raw_events AS (SELECT 1 AS x) "
+            "SELECT * FROM a",
+            WrenConfig(strict_mode=True),
+        ),
+    ],
+)
+def test_cte_name_does_not_cover_a_reference_inside_its_own_definition(sql, config):
+    with pytest.raises(WrenError) as exc_info:
+        validate_sql_policy(parse_one(sql, dialect="duckdb"), _MODELS, config)
+    assert exc_info.value.error_code == ErrorCode.MODEL_NOT_FOUND
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "WITH a AS (SELECT * FROM orders), b AS (SELECT * FROM a) SELECT * FROM b",
+        "WITH a AS (SELECT * FROM orders) "
+        "SELECT * FROM (WITH b AS (SELECT * FROM a) SELECT * FROM b) t",
+        "WITH a AS (SELECT * FROM orders), "
+        "b AS (SELECT * FROM (SELECT * FROM a) s) SELECT * FROM b",
+        "WITH RECURSIVE r AS (SELECT o_orderkey FROM orders UNION ALL "
+        "SELECT o_orderkey FROM r) SELECT * FROM r",
+    ],
+)
+def test_cte_references_in_scope_still_pass_strict_mode(sql):
+    validate_sql_policy(
+        parse_one(sql, dialect="duckdb"), _MODELS, WrenConfig(strict_mode=True)
+    )
+
+
+_SELF_NAMING_CTE = (
+    "WITH r AS (SELECT o_orderkey FROM orders UNION ALL "
+    "SELECT o_orderkey FROM r) SELECT * FROM r"
+)
+
+
+@pytest.mark.parametrize("dialect", ["tsql", "oracle", "snowflake"])
+def test_cte_naming_itself_is_recursive_without_the_keyword(dialect):
+    validate_sql_policy(
+        parse_one(_SELF_NAMING_CTE, dialect=dialect),
+        _MODELS,
+        WrenConfig(strict_mode=True),
+        dialect,
+    )
+
+
+@pytest.mark.parametrize("dialect", ["duckdb", "postgres", "mysql", "bigquery", None])
+def test_cte_naming_itself_reads_a_table_where_recursion_needs_the_keyword(dialect):
+    with pytest.raises(WrenError, match="'r' is not defined"):
+        validate_sql_policy(
+            parse_one(_SELF_NAMING_CTE, dialect=dialect),
+            _MODELS,
+            WrenConfig(strict_mode=True),
+            dialect,
+        )
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT * FROM other.orders",
+        "SELECT * FROM db.other.orders",
+        "SELECT o.o_orderkey FROM orders o JOIN other.customers c ON true",
+        "WITH c AS (SELECT * FROM other.orders) SELECT * FROM c",
+    ],
+)
+def test_strict_mode_rejects_a_qualified_name_that_ends_in_a_model_name(sql):
+    with pytest.raises(WrenError, match="Qualified table name"):
+        validate_sql_policy(
+            parse_one(sql, dialect="duckdb"), _MODELS, WrenConfig(strict_mode=True)
+        )
+
+
+_CTE_OF_ANOTHER_CASE = (
+    'WITH "Raw_Events" AS (SELECT 1 AS x) '
+    "SELECT o.o_orderkey, r.note FROM orders o, raw_events r"
+)
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "oracle", "snowflake"])
+def test_quoted_cte_does_not_cover_a_name_of_another_case(dialect):
+    with pytest.raises(WrenError, match="not defined in the MDL manifest"):
+        validate_sql_policy(
+            parse_one(_CTE_OF_ANOTHER_CASE, dialect=dialect),
+            _MODELS,
+            WrenConfig(strict_mode=True),
+            dialect,
+        )
+
+
+@pytest.mark.parametrize(
+    ("sql", "dialect"),
+    [
+        ('WITH "Recent" AS (SELECT * FROM orders) SELECT * FROM "Recent"', "postgres"),
+        ("WITH recent AS (SELECT * FROM orders) SELECT * FROM Recent", "postgres"),
+        ("WITH Recent AS (SELECT * FROM orders) SELECT * FROM RECENT", "snowflake"),
+        ('WITH "Recent" AS (SELECT * FROM orders) SELECT * FROM recent', "duckdb"),
+        ("WITH Recent AS (SELECT * FROM orders) SELECT * FROM recent", "tsql"),
+        ('WITH "Recent" AS (SELECT * FROM orders) SELECT * FROM recent', "trino"),
+    ],
+)
+def test_cte_reference_the_database_would_bind_passes_strict_mode(sql, dialect):
+    validate_sql_policy(
+        parse_one(sql, dialect=dialect), _MODELS, WrenConfig(strict_mode=True), dialect
+    )
+
+
 def test_reader_can_never_be_opted_in_as_source_func():
     # allowed_source_functions must NEVER unblock a data reader — only
     # generators are opt-in-able. A reader on the allowlist is still blocked.

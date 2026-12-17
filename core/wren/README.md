@@ -131,7 +131,7 @@ flags.
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `strict_mode` | `false` | When `true`, every table in a query must be defined in the MDL. Queries referencing undeclared tables are rejected before execution. |
+| `strict_mode` | `false` | When `true`, every table in a query must be defined in the MDL. Queries referencing undeclared tables are rejected before execution, and so are file and network readers (`read_csv`, `pg_read_file`, `dblink`, ...). |
 | `denied_functions` | `[]` | List of function names (case-insensitive) that are forbidden in queries. |
 
 **6. (Optional) Index schema for semantic search** (requires `wrenai[memory]`,

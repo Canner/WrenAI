@@ -158,6 +158,7 @@ class WrenEngine:
                 replace(
                     self._config, strict_mode=True, allowed_source_functions=frozenset()
                 ),
+                get_sqlglot_dialect(self.data_source),
             )
         dialect_sql = self.dry_plan(sql, properties)
         connector = self._get_connector()
@@ -238,7 +239,7 @@ class WrenEngine:
             # statement check inside it is not gated on strict mode, which
             # governs which tables may be named rather than what may be done to
             # them.
-            validate_sql_policy(ast, queryable_names, self._config)
+            validate_sql_policy(ast, queryable_names, self._config, dialect)
 
             # Resolve table refs to canonical manifest names so that
             # ``extract_by`` (case-sensitive in Rust) finds them under SQL's
@@ -260,7 +261,11 @@ class WrenEngine:
         except WrenError:
             raise
         except Exception as e:
-            if self._config.strict_mode or self._config.denied_functions:
+            if (
+                self._config.strict_mode
+                or self._config.denied_functions
+                or self._config.deny_data_readers
+            ):
                 raise WrenError(
                     ErrorCode.INVALID_SQL,
                     str(e),
