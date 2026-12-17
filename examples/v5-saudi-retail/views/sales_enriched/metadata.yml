@@ -1,0 +1,30 @@
+name: sales_enriched
+statement: |
+  SELECT
+    s.line_id,
+    s.sale_id,
+    s.sale_date,
+    st.store_name_en,
+    st.store_name_ar,
+    st.city_en,
+    st.city_ar,
+    st.region_en,
+    st.region_ar,
+    st.store_format,
+    p.product_name_en,
+    p.product_name_ar,
+    p.category_en,
+    p.category_ar,
+    s.customer_id,
+    s.quantity,
+    s.net_sar,
+    s.vat_sar,
+    s.total_sar,
+    s.discount_sar,
+    s.channel,
+    s.payment_method
+  FROM sales_lines s
+  JOIN stores st ON s.store_id = st.store_id
+  JOIN products p ON s.product_id = p.product_id
+properties:
+  description: "Sales lines flattened with bilingual store, city, region and product category labels. Use this view for questions phrased in Arabic about cities, regions or categories."
