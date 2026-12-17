@@ -181,13 +181,24 @@ class CTERewriter:
             else:
                 # ``qualify_columns`` runs against the post-``normalize_identifiers``
                 # AST, so the schema must be keyed under the same normalized form
-                # of the model name. BigQuery / DuckDB lowercase, Oracle uppercases
-                # — registering the literal manifest name leaves a mismatch and the
-                # column qualification silently produces an empty CTE body.
+                # of the model name and column names. BigQuery / DuckDB lowercase,
+                # Oracle / Snowflake uppercase — registering the literal manifest
+                # name leaves a mismatch and column qualification fails.
+                # Column keys are explicitly normalized unquoted so names with
+                # special characters (``.``, ``|``, ``-``, spaces) fold the same
+                # way as unquoted refs in ``_collect_model_columns`` instead of
+                # being treated as quoted by ``exp.parse_identifier``.
                 schema_name = normalize_identifiers(
                     exp.to_identifier(name, quoted=True), dialect=self.dialect
                 ).name
-                self.schema.add_table(schema_name, cols, dialect=self.dialect)
+                schema_cols = {
+                    normalize_identifiers(
+                        exp.to_identifier(col_name, quoted=False),
+                        dialect=self.dialect,
+                    ).name: col_type
+                    for col_name, col_type in cols.items()
+                }
+                self.schema.add_table(schema_name, schema_cols, dialect=self.dialect)
             self._col_orig_name[name] = orig
 
         # Flat union of every model's columns, for resolving *unqualified*
