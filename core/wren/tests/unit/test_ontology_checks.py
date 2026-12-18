@@ -150,3 +150,11 @@ def test_conditional_ratio_requires_numerator_condition():
     _check_numerator("rate", ratio, {"count": MEASURE})
     with pytest.raises(ValueError, match="separate"):
         _check_numerator("rate", ratio, {"count": ratio})
+
+
+def test_reject_child_total_outside_sum():
+    broken = SQL.replace(
+        "SUM(e.amount - COALESCE(a.total,0))", "SUM(e.amount) - COALESCE(a.total,0)"
+    )
+    with pytest.raises(ValueError, match="aggregate every"):
+        check_sql(broken, MEASURE, SOURCE)

@@ -139,6 +139,8 @@ def validate(
         )
         engine.dry_plan(bound.sql(dialect="postgres"))
     validate_semantics(runtime, json.loads(base64.b64decode(engine.manifest_str)))
+    if engine.connection_info:
+        runtime.validate_execution()
     return content
 
 
@@ -338,6 +340,7 @@ def generate(
     planner="gpt-4.1-mini",
     model="gpt-4.1",
     ask=complete,
+    connection_info=None,
 ) -> dict:
     if output.exists():
         raise FileExistsError(output)
@@ -349,7 +352,9 @@ def generate(
     requirements, alias_repairs = _requirements(source, plan, model, ask, errors)
     sql = {}
     history = []
-    with WrenEngine(base64.b64encode(raw.encode()).decode(), "postgres", {}) as engine:
+    with WrenEngine(
+        base64.b64encode(raw.encode()).decode(), "postgres", connection_info or {}
+    ) as engine:
         targets = dict.fromkeys(requirements.metrics, "initial generation")
         _repair(engine, source, requirements, sql, targets, model, ask, history)
         candidate = _draft(requirements, sql)
@@ -376,6 +381,7 @@ def generate(
         "scope_sha256": _digest(scope_text.encode())
         if scope_text is not None
         else None,
+        "validation_mode": "postgres_dry_run" if connection_info else "offline",
         "planner": planner,
         "generator": model,
         "attempts": len(history),
@@ -394,10 +400,28 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", type=Path, required=True)
     parser.add_argument("--output", type=Path)
+    parser.add_argument(
+        "--profile",
+        help="Read-only PostgreSQL profile for server-side validation before writing the draft",
+    )
     args = parser.parse_args()
+    connection_info = None
+    if args.profile:
+        from wren.profile import expand_profile_secrets, list_profiles  # noqa: PLC0415
+
+        profile = dict(list_profiles().get(args.profile, {}))
+        if profile.pop("datasource", None) != "postgres" or not profile:
+            parser.error("Expected a configured PostgreSQL profile")
+        connection_info = expand_profile_secrets(
+            profile, project_path=args.project.resolve()
+        )
     print(
         json.dumps(
-            generate(args.project, args.output or args.project / "ontology.yml"),
+            generate(
+                args.project,
+                args.output or args.project / "ontology.yml",
+                connection_info=connection_info,
+            ),
             indent=2,
         )
     )

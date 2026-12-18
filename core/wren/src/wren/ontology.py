@@ -85,6 +85,16 @@ def _template(sql: str, allowed: set[str], params: set[str]) -> exp.Select:
     return tree
 
 
+def _bind(tree, bindings):
+    return tree.transform(
+        lambda node: (
+            exp.convert(bindings[node.name])
+            if isinstance(node, exp.Placeholder)
+            else node
+        )
+    )
+
+
 class Ontology:
     """Load trusted definitions once. Validate IDs against reviewed lookups. Never accept caller SQL."""
 
@@ -121,6 +131,20 @@ class Ontology:
             if m.entity not in self.lookups:
                 raise ValueError(f"Unknown entity for {key}")
             self.queries[key] = _template(m.sql, allowed, {"start", "end", "entity"})
+
+    def validate_execution(self):
+        """Have PostgreSQL validate the compiled statements without returning rows."""
+        bindings = {"start": "2000-01-01", "end": "2000-01-02", "entity": None}
+        for kind, templates in (("lookup", self.lookups), ("metric", self.queries)):
+            for key, tree in templates.items():
+                query = _bind(tree, bindings)
+                try:
+                    self.engine.dry_run(query.sql(dialect="postgres"))
+                except Exception:
+                    # Database errors can contain credentials, SQL or server details.
+                    raise ValueError(
+                        f"PostgreSQL rejected {kind} {key} during dry run. Check joins, types and aggregation"
+                    ) from None
 
     def _verified_scopes(self):
         result = {}
@@ -231,13 +255,7 @@ class Ontology:
                 return resolution
             key = resolution["candidates"][0]["id"]
         bindings = {"start": start.isoformat(), "end": end.isoformat(), "entity": key}
-        tree = self.queries[metric].transform(
-            lambda node: (
-                exp.convert(bindings[node.name])
-                if isinstance(node, exp.Placeholder)
-                else node
-            )
-        )
+        tree = _bind(self.queries[metric], bindings)
         data = self.engine.query(tree.sql(dialect="postgres"), limit=2).to_pylist()
         if len(data) != 1 or set(data[0]) != {"value"}:
             raise ValueError("Metric must return one value column and one row")

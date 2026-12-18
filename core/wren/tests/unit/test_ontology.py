@@ -131,3 +131,16 @@ def test_scope_is_verified_per_fact(engine, tmp_path):
     path.write_text(yaml.safe_dump(data))
     with pytest.raises(ValueError, match="scope column"):
         Ontology(engine, path)
+
+
+def test_execution_check_has_no_data_or_secrets(engine):
+    o = Ontology(engine, SPEC)
+    engine.dry_run = Mock()
+    o.validate_execution()
+    assert engine.dry_run.call_count == len(o.lookups) + len(o.queries)
+    assert all(":start" not in c.args[0] for c in engine.dry_run.call_args_list)
+    engine.query.assert_not_called()
+    engine.dry_run.side_effect = RuntimeError("PRIVATE_SENTINEL")
+    with pytest.raises(ValueError, match="PostgreSQL rejected") as exc:
+        o.validate_execution()
+    assert "PRIVATE_SENTINEL" not in str(exc.value)

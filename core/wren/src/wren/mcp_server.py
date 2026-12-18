@@ -708,6 +708,7 @@ def build_server(ctx: ServeContext) -> FastMCP:
         if ctx.engine.data_source.value != "postgres":
             raise ValueError("Ontology mode currently requires PostgreSQL")
         runtime = Ontology(ctx.engine, ctx.ontology)
+        runtime.validate_execution()
         _register_ontology_tools(mcp, runtime)
         return mcp
 

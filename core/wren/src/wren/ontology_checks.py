@@ -256,6 +256,13 @@ def check_sql(sql, measure, source):
         )
     if not any(a.find_ancestor(exp.Select) is tree for a in tree.find_all(exp.AggFunc)):
         raise ValueError("Grain: expected a scalar aggregate")
+    for column in tree.expressions[0].find_all(exp.Column):
+        if column.find_ancestor(exp.Select) is tree and not column.find_ancestor(
+            exp.AggFunc
+        ):
+            raise ValueError(
+                "Grain: aggregate every projected column. Subtract grouped child totals inside the parent SUM"
+            )
     for nested in tree.find_all(exp.Select):
         if nested is not tree and not (
             isinstance(nested.parent, exp.Subquery)
