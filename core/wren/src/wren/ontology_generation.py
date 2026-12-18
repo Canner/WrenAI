@@ -150,12 +150,17 @@ Each coverage key is a numbered rule ID string. Its value lists the exact metric
 dictionary keys implementing it, or 'sources' for access policy and 'runtime' for agent behavior.
 Use only explicitly approved tables when specified. Include only business measures defined by
 the rules and additive components necessary for those measures. Include each policy-defined
-ratio, its numerator and denominator. For ratios set numerator to the exact base metric
-key (null on base measures). Each ratio is standalone: repeat all numerator conditions
-in the ratio's own filters as scope=indicator, even when the numerator metric has them
-in scope=where. Never omit the numerator condition just because it is in another metric.
-Do not put a numerator-only condition in the denominator's WHERE. A ratio of two
-unconditional sums needs no indicator. Use short descriptive snake_case keys. Do not generate
+ratio. For every percentage or ratio supply a ratio object. Use null for non-ratios.
+For a ratio of sums use numerator="sum" and denominator="sum" inside ratio and
+set numerator_field and denominator_field to the exact qualified amount fields.
+For conditional percentages use ratio.numerator="indicator" with numerator_field=null.
+Put all qualifying conditions in the metric filters with scope="indicator".
+Use ratio.denominator="count_all" with denominator_field=null for all rows, or
+"count_non_null" with denominator_field=model.column when only recorded values count.
+Do not add extra non-null predicates on a recorded field already compared in the numerator.
+Include both operands' physical columns in required_fields. The top-level numerator
+is an optional exact base metric key if that measure exists, otherwise null.
+Reserve WHERE filters for the shared population. Use short descriptive snake_case keys. Do not generate
 transaction entities or redundant variants of the same metric. Define one filter per metric.
 For a reporting role bind the role holder directly on the assignment model as a separate entity.
 Use the same natural role field for canonical_key, display_label and alternate_name. Apply this
@@ -207,7 +212,10 @@ Start FROM the exact grain model. Apply :start and :end only to event_time.
 WHERE must contain exactly the date range, the (:entity IS NULL OR key = :entity) guard,
 and every scope=where predicate. Use IS NULL or IS NOT NULL for null tests.
 Combine all scope=indicator predicates with AND in one SUM((condition)::int) in the projection only.
-Do not put indicators in WHERE. Use COUNT(column) for a recorded-value denominator. Use direct uncast parameter and field references. Never filter on nullable labels. No other predicates,
+For bound ratios use exactly the specified operands, e.g. ROUND(100.0 * numerator /
+NULLIF(denominator, 0), 2) for two-decimal percentages. Use COUNT(1) for count_all,
+COUNT(qualified_field) for count_non_null, SUM(qualified_field) for sum. Never substitute
+an entity key for COUNT(1). Do not put indicators in WHERE. Use direct uncast parameter and field references. Never filter on nullable labels. No other predicates,
 DISTINCT, CASE, FILTER or scalar subqueries. Protect denominators with NULLIF. Join only
 to declared parent keys, grouped child amounts, or assignment rows with both validity
 bounds in the JOIN ON. Use explicit aliases. Never restrict the child aggregate by date.
@@ -290,7 +298,14 @@ def _draft(requirements, sql):
     metrics = {}
     for name, query in sql.items():
         metric = requirements.metrics[name].model_dump(
-            exclude={"required_fields", "grain", "event_time", "filters", "numerator"}
+            exclude={
+                "required_fields",
+                "grain",
+                "event_time",
+                "filters",
+                "numerator",
+                "ratio",
+            }
         )
         metrics[name] = {**metric, "sql": query}
     return {

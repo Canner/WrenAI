@@ -3,7 +3,7 @@
 import pytest
 
 from wren.ontology_checks import check_sql
-from wren.ontology_coverage import Measure, _check_numerator
+from wren.ontology_coverage import Measure, _bind_ratio, _check_numerator
 from wren.ontology_predicates import Predicate, simplify_predicates
 
 pytestmark = pytest.mark.unit
@@ -223,3 +223,59 @@ def test_indicator_simplification_preserves_null_groups():
     )
     with pytest.raises(ValueError, match="Contradictory"):
         simplify_predicates([lower, lower.model_copy(update={"op": "<"})])
+
+
+def test_recorded_denominator_and_threshold():
+    metric = Measure.model_validate(
+        {
+            **MEASURE.model_dump(),
+            "unit": "percent",
+            "ratio": dict(
+                numerator="indicator",
+                denominator="count_non_null",
+                denominator_field="events.amount",
+            ),
+            "filters": [
+                dict(field="events.amount", scope="indicator", op=">=", value=15),
+                dict(field="events.amount", scope="indicator", op="is_not_null"),
+            ],
+        }
+    )
+    _bind_ratio(metric, None)
+    assert len(metric.filters) == 1
+    for cond in ("e.amount >= 15", "e.amount >= 15 AND e.amount IS NOT NULL"):
+        query = (
+            indicator_sql(cond)
+            .replace("SELECT SUM", "SELECT 100.0 * SUM")
+            .replace(" AS value", " / NULLIF(COUNT(e.amount),0) AS value")
+        )
+        check_sql(query, metric, SOURCE)
+        for bad in ("COUNT(1)", "COUNT(e.state)", "SUM(e.amount)"):
+            with pytest.raises(ValueError, match="denominator"):
+                check_sql(query.replace("COUNT(e.amount)", bad), metric, SOURCE)
+        with pytest.raises(ValueError, match="percentages"):
+            check_sql(query.replace("100.0", "10.0"), metric, SOURCE)
+
+
+def test_bound_sum_operands_cannot_be_swapped():
+    metric = Measure.model_validate(
+        {
+            **MEASURE.model_dump(),
+            "required_fields": ["events.amount", "events.hours"],
+            "ratio": dict(
+                numerator="sum",
+                numerator_field="events.amount",
+                denominator="sum",
+                denominator_field="events.hours",
+            ),
+        }
+    )
+    _bind_ratio(metric, None)
+    query = SQL.replace(
+        "SUM(e.amount - COALESCE(a.total,0))", "SUM(e.amount)/NULLIF(SUM(e.hours),0)"
+    )
+    check_sql(query, metric, SOURCE)
+    with pytest.raises(ValueError, match="numerator"):
+        check_sql(query.replace("e.amount", "e.hours"), metric, SOURCE)
+    with pytest.raises(ValueError, match="denominator"):
+        check_sql(query.replace("e.hours", "e.amount"), metric, SOURCE)

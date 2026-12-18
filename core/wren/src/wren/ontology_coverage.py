@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import Literal
 
 import sqlglot
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -18,6 +19,16 @@ from wren.ontology_semantics import (
 )
 
 
+class RatioBinding(BaseModel):
+    """A conditional row count or sum over an explicit denominator population."""
+
+    model_config = ConfigDict(extra="forbid")
+    numerator: Literal["indicator", "sum"]
+    numerator_field: str | None = None
+    denominator: Literal["count_all", "count_non_null", "sum"]
+    denominator_field: str | None = None
+
+
 class Measure(BaseModel):
     model_config = ConfigDict(extra="forbid")
     description: str
@@ -27,6 +38,7 @@ class Measure(BaseModel):
     event_time: str
     filters: list[Predicate]
     numerator: str | None = None
+    ratio: RatioBinding | None = None
     required_fields: list[str] = Field(min_length=1)
 
     @field_validator("filters", mode="before")
@@ -258,6 +270,50 @@ def _check_measure(m, plan, allowed, fields, columns, rules):
         raise ValueError(f"unknown or unapproved required fields {missing}")
 
 
+def _bind_ratio(metric, base):
+    ratio = metric.ratio
+    if not ratio:
+        if metric.unit.lower().strip() in {"%", "percent", "percentage", "ratio"}:
+            raise ValueError("Ratio: declare both operands in ratio")
+        return
+    for kind, field in (
+        (ratio.numerator, ratio.numerator_field),
+        (ratio.denominator, ratio.denominator_field),
+    ):
+        if kind in ("sum", "count_non_null"):
+            if not field or field not in metric.required_fields:
+                raise ValueError(f"Ratio: bind {kind} to a qualified required field")
+        elif field is not None:
+            raise ValueError(f"Ratio: {kind} takes no field")
+    if ratio.numerator == "sum":
+        if base and ratio.numerator_field not in base.required_fields:
+            raise ValueError("Ratio: sum must reference the numerator base field")
+        if any(p.scope == "indicator" for p in metric.filters):
+            raise ValueError("Ratio: unconditional sum cannot contain indicators")
+    elif not any(p.scope == "indicator" for p in metric.filters):
+        raise ValueError("Ratio: missing numerator indicator condition")
+    if ratio.denominator == "count_non_null":
+        field = ratio.denominator_field
+        # COUNT(field) excludes NULL. The numerator must also exclude these rows.
+        if any(p.field == field and p.op == "is_null" for p in metric.filters):
+            raise ValueError(
+                "Ratio: missing values cannot qualify for a recorded population"
+            )
+        if ratio.numerator == "indicator" and any(
+            p.scope == "indicator" and p.field == field and p.op != "is_not_null"
+            for p in metric.filters
+        ):
+            metric.filters = [
+                p
+                for p in metric.filters
+                if not (p.field == field and p.op == "is_not_null")
+            ]
+        elif not any(p.scope == "where" and p.field == field for p in metric.filters):
+            raise ValueError(
+                "Ratio: constrain numerator to the denominator population with a shared non-null WHERE"
+            )
+
+
 def _check_numerator(name, metric, measures):
     """A conditional numerator restricts the sum, not the denominator population."""
     if metric.numerator is None:
@@ -273,6 +329,13 @@ def _check_numerator(name, metric, measures):
         raise ValueError("Use the same fact, time and entity as the numerator")
     for condition in base.filters:
         indicator = condition.model_copy(update={"scope": "indicator"})
+        if (
+            metric.ratio
+            and metric.ratio.denominator == "count_non_null"
+            and condition.field == metric.ratio.denominator_field
+            and condition.op == "is_not_null"
+        ):
+            continue
         if indicator not in metric.filters and condition not in metric.filters:
             raise ValueError(
                 f"Missing numerator condition. Include {indicator.model_dump()} for the conditional numerator, or a shared WHERE only if the denominator requires it too"
@@ -346,6 +409,7 @@ def check_requirements(plan: Requirements, source: dict) -> list[str]:
                         f"{name}: inherit numerator condition from {m.numerator}"
                     )
             _check_numerator(name, m, plan.metrics)
+            _bind_ratio(m, base)
         except ValueError as exc:
             errors[name] = str(exc)
     if errors:
@@ -444,7 +508,7 @@ def check_requirements(plan: Requirements, source: dict) -> list[str]:
     draft = plan.model_dump(exclude={"coverage"})
     for metric in draft["metrics"].values():
         metric.pop("required_fields")
-        for field in ("grain", "event_time", "filters", "numerator"):
+        for field in ("grain", "event_time", "filters", "numerator", "ratio"):
             metric.pop(field)
         metric["sql"] = ""
     bindings = compile_bindings(draft, source)["entities"]

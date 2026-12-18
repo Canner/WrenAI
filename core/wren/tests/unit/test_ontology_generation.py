@@ -56,7 +56,21 @@ def _contract(data):
                 if metric["entity"] == "area_vp"
                 else "invoices.issued_on",
                 "filters": {},
+                "ratio": dict(
+                    numerator="sum",
+                    numerator_field="daily_labor.overtime_hours",
+                    denominator="sum",
+                    denominator_field="daily_labor.actual_hours",
+                )
+                if key == "overtime_rate"
+                else None,
                 "required_fields": [
+                    "daily_labor.work_date",
+                    "daily_labor.overtime_hours",
+                    "daily_labor.actual_hours",
+                ]
+                if key == "overtime_rate"
+                else [
                     "daily_labor.work_date"
                     if metric["entity"] == "area_vp"
                     else "invoices.amount_usd"
@@ -149,7 +163,7 @@ def example():
         "customer_accounts": ["account_name", "master_id"],
         "branch_assignment": ["area_vp", "branch", "valid_from", "valid_until"],
         "invoices": ["amount_usd", "issued_on"],
-        "daily_labor": ["work_date", "branch"],
+        "daily_labor": ["work_date", "branch", "actual_hours", "overtime_hours"],
     }
     engine = Mock()
     engine.manifest_str = base64.b64encode(

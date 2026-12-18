@@ -281,6 +281,7 @@ def check_sql(sql, measure, source):
     _joins(tree, tables, source, event, temporal)
     if not temporal <= set(tables.values()):
         raise ValueError("Temporal: missing assignment join")
+    _validate_ratio(tree, measure, tables)
     dates = set()
     filters = list(_indicators(tree, tables))
     guard = False
@@ -325,7 +326,86 @@ def check_sql(sql, measure, source):
         raise ValueError(f"Temporal: missing date range on {event}")
     expected = {p.signature() for p in simplify_predicates(measure.filters)}
     actual = {p.signature() for p in simplify_predicates(filters)}
+    if measure.ratio and measure.ratio.denominator == "count_non_null":
+        field = measure.ratio.denominator_field
+        if any(
+            p.scope == "indicator"
+            and p.field == field
+            and p.op not in ("is_null", "is_not_null")
+            for p in measure.filters
+        ):
+            for scope in ("indicator", "where"):
+                actual.discard(
+                    Predicate(scope=scope, field=field, op="is_not_null").signature()
+                )
     if not guard or actual != expected:
         raise ValueError(
             f"Predicate: require optional entity guard and exactly these conditions: {measure.filters}"
+        )
+
+
+def _ratio_operand(node, kind, field, tables):
+    node = node.unnest()
+    while isinstance(node, exp.Cast):
+        node = node.this.unnest()
+    if kind == "indicator":
+        return (
+            isinstance(node, exp.Sum)
+            and isinstance(node.this, exp.Cast)
+            and bool(node.find(exp.Predicate))
+        )
+    if kind == "count_all":
+        return isinstance(node, exp.Count) and (
+            isinstance(node.this, exp.Star) or node.this == exp.Literal.number(1)
+        )
+    expected = exp.Sum if kind == "sum" else exp.Count
+    return (
+        isinstance(node, expected)
+        and isinstance(node.this, exp.Column)
+        and _ref(node.this, tables) == field
+    )
+
+
+def _validate_ratio(tree, measure, tables):
+    binding = measure.ratio
+    if not binding:
+        if measure.unit.lower().strip() in {"%", "percent", "percentage", "ratio"}:
+            raise ValueError("Ratio: missing numerator and denominator binding")
+        return
+    if len(list(tree.expressions[0].find_all(exp.AggFunc))) != 2:
+        raise ValueError("Ratio: expected exactly two aggregate operands")
+    divisions = list(tree.expressions[0].find_all(exp.Div))
+    if len(divisions) != 1:
+        raise ValueError("Ratio: require a single division")
+    div = divisions[0]
+    numerator = div.left.unnest()
+    if measure.unit.strip().lower() in {"%", "percent", "percentage"}:
+        if not isinstance(numerator, exp.Mul) or not any(
+            isinstance(x, exp.Literal) and x.is_number and x.to_py() == 100
+            for x in (numerator.left, numerator.right)
+        ):
+            raise ValueError(
+                "Ratio: use 100.0 * numerator / NULLIF(denominator, 0) for percentages"
+            )
+    if isinstance(numerator, exp.Mul):
+        if isinstance(numerator.left, exp.Literal) and numerator.left.is_number:
+            numerator = numerator.right
+        elif isinstance(numerator.right, exp.Literal) and numerator.right.is_number:
+            numerator = numerator.left
+    denominator = div.right.unnest()
+    if not isinstance(
+        denominator, exp.Nullif
+    ) or denominator.expression != exp.Literal.number(0):
+        raise ValueError("Ratio: protect denominator with NULLIF(aggregate, 0)")
+    if not _ratio_operand(
+        numerator, binding.numerator, binding.numerator_field, tables
+    ):
+        raise ValueError(
+            f"Ratio: incorrect numerator, expected {binding.numerator} {binding.numerator_field}"
+        )
+    if not _ratio_operand(
+        denominator.this, binding.denominator, binding.denominator_field, tables
+    ):
+        raise ValueError(
+            f"Ratio: incorrect denominator, expected {binding.denominator} {binding.denominator_field}"
         )
