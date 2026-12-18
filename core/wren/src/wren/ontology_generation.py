@@ -27,6 +27,7 @@ from wren.ontology_coverage import (
     check_requirements,
     policy_lines,
 )
+from wren.ontology_normalization import normalize_requirements
 from wren.ontology_semantics import compile_bindings, validate_semantics
 
 PLAN = """Extract a reporting plan as JSON from the supplied schema and policy.
@@ -226,7 +227,9 @@ def _requirements(source, plan, model, ask, errors):
     result = ask(model, CONTRACT, payload)
     for attempt in range(3):
         try:
-            requirements = Requirements.model_validate(result)
+            requirements = Requirements.model_validate(
+                normalize_requirements(result, source)
+            )
             repairs = check_requirements(requirements, source)
             return requirements, repairs
         except ValueError as exc:
