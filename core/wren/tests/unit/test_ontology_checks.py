@@ -315,3 +315,31 @@ def test_base_aggregate_must_match_ratio_operand():
                 SOURCE,
                 numerator_for=[binding],
             )
+
+
+def test_parenthesized_indicator_is_still_one_sum():
+    ratio = RatioBinding(
+        numerator="indicator",
+        denominator="count_non_null",
+        denominator_field="events.amount",
+    )
+    base = MEASURE.model_copy(
+        update={
+            "filters": [
+                Predicate(field="events.amount", op=">=", value=15, scope="indicator")
+            ]
+        }
+    )
+    sql = (
+        indicator_sql("e.amount >= 15")
+        .replace("SUM((", "SUM((((")
+        .replace("::int)", "::int)))")
+    )
+    check_sql(sql, base, SOURCE, numerator_for=[ratio])
+    rate = base.model_copy(update={"unit": "percent", "ratio": ratio})
+    query = sql.replace("SELECT SUM", "SELECT 100.0 * SUM").replace(
+        " AS value", " / NULLIF(COUNT(e.amount),0) AS value"
+    )
+    check_sql(query, rate, SOURCE)
+    with pytest.raises(ValueError):
+        check_sql(query.replace("::int", "::int + 1"), rate, SOURCE)

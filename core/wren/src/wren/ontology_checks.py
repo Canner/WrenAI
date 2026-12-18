@@ -214,15 +214,18 @@ def _indicators(tree, tables):
         if not isinstance(node, (exp.Predicate, exp.And, exp.Or, exp.Not)):
             continue
         cast = node.find_ancestor(exp.Cast)
-        if not (cast and cast.to.is_type("int") and isinstance(cast.parent, exp.Sum)):
+        parent = cast.parent if cast else None
+        while isinstance(parent, exp.Paren):
+            parent = parent.parent
+        if not (cast and cast.to.is_type("int") and isinstance(parent, exp.Sum)):
             raise ValueError(
                 "Predicate: use SUM((condition)::int) for aggregate indicators"
             )
         if aggregate is not None:
-            if aggregate is not cast.parent:
+            if aggregate is not parent:
                 raise ValueError("Predicate: combine indicators in one SUM with AND")
             continue
-        aggregate = cast.parent
+        aggregate = parent
         for term in _parts(cast.this, exp.And):
             yield _predicate(term, tables, "indicator")
 
@@ -380,7 +383,7 @@ def _ratio_operand(node, kind, field, tables):
     if kind == "indicator":
         return (
             isinstance(node, exp.Sum)
-            and isinstance(node.this, exp.Cast)
+            and isinstance(node.this.unnest(), exp.Cast)
             and bool(node.find(exp.Predicate))
         )
     if kind == "count_all":
