@@ -21,15 +21,15 @@ Every rewrite targets a construct that fails on ClickHouse today, or (``LAG`` /
 * ``EXTRACT(DOW FROM d)`` -> ``toDayOfWeek(d) % 7`` (Sunday = 0);
   ``EXTRACT(ISODOW FROM d)`` -> ``toDayOfWeek(d)`` (Monday = 1 .. Sunday = 7).
 * ``CAST(NULL AS T)`` -> ``CAST(NULL AS Nullable(T))`` for nullable-eligible
-  types (including ``JSON``, ``SimpleAggregateFunction``, and ``Nothing``), and
-  ``LowCardinality(T)`` -> ``LowCardinality(Nullable(T))`` when ``T`` can be
-  inside ``Nullable``. Types ClickHouse cannot represent as ``Nullable`` across
-  supported versions (``Array``, ``Map``, ``Tuple``, ``Nested``,
-  ``AggregateFunction``, ``Variant``, ``Dynamic``, and Geo types) are left as
-  written: ClickHouse cannot hold ``NULL`` in those types (rejecting
-  ``CAST(NULL AS T)`` with ``CANNOT_CONVERT_TYPE``), and leaving them untouched
-  avoids emitting an invalid ``Nullable(...)`` (``ILLEGAL_TYPE_OF_ARGUMENT``)
-  or silently substituting a non-null default value.
+  types (including ``JSON``, ``SimpleAggregateFunction``, ``Nothing``,
+  ``Tuple`` and ``Point``), and ``LowCardinality(T)`` ->
+  ``LowCardinality(Nullable(T))`` when ``T`` can be inside ``Nullable``.
+  ``Variant``, ``Dynamic`` and ``Geometry`` hold ``NULL`` natively on the 26.x
+  versions checked and reject ``Nullable(...)`` there, so they are left as
+  written. ``Array``, ``Map``, ``Nested``, ``AggregateFunction`` and the
+  array-based Geo types cannot hold ``NULL`` at all; they are left as written
+  too, so ClickHouse still rejects the cast (``CANNOT_CONVERT_TYPE``) instead of
+  a non-null default being substituted.
 * A correlated ``EXISTS`` over one table, correlated only by equalities, becomes a
   NULL-safe ``IN``. Any other shape is left as written.
 * ``SUM(c) AS c ... HAVING SUM(c) > 0``: ClickHouse resolves the alias ``c``
@@ -69,9 +69,9 @@ _NOT_NULLABLE = frozenset(
     }
 )
 
-# Types ``_null_cast`` leaves unrewritten because ``CAST(NULL AS Nullable(T))``
-# is rejected with ``ILLEGAL_TYPE_OF_ARGUMENT`` (Code 43) on part or all of the
-# supported version matrix (24.3 connector tests, 25.3, 26.4, 26.10):
+# Whether ClickHouse accepts ``CAST(NULL AS Nullable(T))`` (``rej`` means
+# ``ILLEGAL_TYPE_OF_ARGUMENT``, Code 43) across the supported version matrix
+# (24.3 connector tests, 25.3, 26.4, 26.10):
 #
 #   Type                      24.3    25.3    26.4 (default)   26.10
 #   -----------------------   -----   -----   --------------   -----
@@ -81,25 +81,24 @@ _NOT_NULLABLE = frozenset(
 #   Tuple (STRUCT)            rej     rej     rej*             ok
 #   Point                     rej     rej     rej*             ok
 #   Geometry                  ok      ok      rej              rej
-#   JSON / SimpleAggFn /      ok      ok      ok               ok
-#     Nothing / LowCard(T)
+#   JSON                      rej+    ok      ok               ok
+#   SimpleAggFn / Nothing /   ok      ok      ok               ok
+#     LowCard(T)
 #
 # * On 26.4, Tuple and Point require ``allow_experimental_nullable_tuple_type = 1``.
+# + From the v24.3 source (JSON is the experimental ``Object`` type there, which
+#   cannot be inside ``Nullable``), not from a server run. A bare ``Object`` has
+#   no NULL either, so wrapping is not worse.
 #
-# Unlike ``_NOT_NULLABLE`` (where ``LAG``/``LEAD`` keeps ``toNullable`` on
-# Tuple/Point/Geometry so versions that accept them return NULL instead of a
-# default), ``translate()`` has no server version metadata: emitting
-# ``Nullable(Tuple/Point)`` breaks 24.3 and 25.3, and emitting
-# ``Nullable(Geometry)`` breaks 26.4 and 26.10. For types that cannot hold NULL
-# at all, ClickHouse raises ``CANNOT_CONVERT_TYPE`` (Code 70) either way; we
-# leave the cast as written rather than silently changing NULL to a default.
-_CANNOT_BE_INSIDE_NULLABLE = _NOT_NULLABLE | frozenset(
-    {
-        exp.DataType.Type.STRUCT,
-        exp.DataType.Type.POINT,
-        exp.DataType.Type.GEOMETRY,
-    }
-)
+# ``translate()`` has no server version metadata, so each type gets the form that
+# fails on the fewest versions. Tuple and Point keep ``Nullable(...)``: the bare
+# ``CAST(NULL AS Tuple/Point)`` raises ``CANNOT_CONVERT_TYPE`` (Code 70) on every
+# version, and the wrapped form runs on 26.10. Geometry is left bare: on 26.4 and
+# 26.10 it holds NULL natively, and ``Nullable(Geometry)`` is rejected. For the
+# ``_NOT_NULLABLE`` types that cannot hold NULL at all, ClickHouse raises Code 70
+# either way; we leave the cast as written rather than silently changing NULL to
+# a default.
+_CANNOT_BE_INSIDE_NULLABLE = _NOT_NULLABLE | frozenset({exp.DataType.Type.GEOMETRY})
 
 _VALUE_TAG = "wren_window_value"
 

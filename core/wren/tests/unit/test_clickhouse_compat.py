@@ -527,6 +527,8 @@ class TestNullCast:
         )
 
     def test_null_cast_to_already_nullable_is_unchanged(self):
+        sql = "SELECT CAST(NULL AS Nullable(Tuple(Int32, String))) AS x"
+        assert _clickhouse(sql) == sql
         assert _clickhouse("SELECT CAST(NULL AS Nullable(Int32)) AS x") == (
             "SELECT CAST(NULL AS Nullable(Int32)) AS x"
         )
@@ -548,7 +550,8 @@ class TestNullCast:
         assert not cast.args["to"].args.get("nullable")
 
     def test_null_cast_to_low_cardinality_of_non_nullable_is_unchanged(self):
-        sql = "SELECT CAST(NULL AS LowCardinality(Tuple(Int32))) AS x"
+        # Guards the code path only: ClickHouse accepts LowCardinality of scalars.
+        sql = "SELECT CAST(NULL AS LowCardinality(Array(String))) AS x"
         assert _clickhouse(sql) == sql
 
     @pytest.mark.parametrize(
@@ -563,14 +566,6 @@ class TestNullCast:
                 "SELECT CAST(NULL AS Map(String, Int32)) AS x",
             ),
             (
-                "SELECT CAST(NULL AS STRUCT<a INT, b TEXT>) AS x",
-                "SELECT CAST(NULL AS Tuple(a Int32, b String)) AS x",
-            ),
-            (
-                "SELECT CAST(NULL AS Tuple(Int32, String)) AS x",
-                "SELECT CAST(NULL AS Tuple(Int32, String)) AS x",
-            ),
-            (
                 "SELECT CAST(NULL AS AggregateFunction(sum, Int32)) AS x",
                 "SELECT CAST(NULL AS AggregateFunction(sum, Int32)) AS x",
             ),
@@ -578,6 +573,8 @@ class TestNullCast:
                 "SELECT CAST(NULL AS Nested(a Int32)) AS x",
                 "SELECT CAST(NULL AS Nested(a Int32)) AS x",
             ),
+            # sqlglot upper-cases Variant's arguments, which ClickHouse rejects
+            # (Code 50). The test pins the missing wrapper, not the rendering.
             (
                 "SELECT CAST(NULL AS Variant(Int32, String)) AS x",
                 "SELECT CAST(NULL AS VARIANT(INT32, STRING)) AS x",
@@ -585,10 +582,6 @@ class TestNullCast:
             (
                 "SELECT CAST(NULL AS Dynamic) AS x",
                 "SELECT CAST(NULL AS Dynamic) AS x",
-            ),
-            (
-                "SELECT CAST(NULL AS Point) AS x",
-                "SELECT CAST(NULL AS Point) AS x",
             ),
             (
                 "SELECT CAST(NULL AS Geometry) AS x",
@@ -603,6 +596,34 @@ class TestNullCast:
         assert "Nullable(" not in out
 
     @pytest.mark.parametrize(
+        ("sql", "expected"),
+        [
+            (
+                "SELECT CAST(NULL AS STRUCT<a INT, b TEXT>) AS x",
+                "SELECT CAST(NULL AS Nullable(Tuple(a Int32, b String))) AS x",
+            ),
+            (
+                "SELECT CAST(NULL AS Tuple(Int32, String)) AS x",
+                "SELECT CAST(NULL AS Nullable(Tuple(Int32, String))) AS x",
+            ),
+            (
+                "SELECT CAST(NULL AS Point) AS x",
+                "SELECT CAST(NULL AS Nullable(Point)) AS x",
+            ),
+        ],
+    )
+    def test_null_cast_wraps_tuple_and_point(self, sql, expected):
+        # A bare Tuple/Point cannot hold NULL on any version (CANNOT_CONVERT_TYPE);
+        # Nullable(Tuple/Point) runs on 26.10.
+        assert _clickhouse(sql) == expected
+
+    def test_null_cast_wraps_tuple_through_cte_rewriter(self):
+        out = _rewrite(
+            "SELECT o_orderkey, CAST(NULL AS STRUCT<a INT, b TEXT>) AS x FROM orders"
+        )
+        assert "CAST(NULL AS Nullable(Tuple(a Int32, b String))) AS x" in out
+
+    @pytest.mark.parametrize(
         ("sql", "expected_fragment"),
         [
             (
@@ -612,11 +633,6 @@ class TestNullCast:
             (
                 "SELECT o_orderkey, CAST(NULL AS MAP<VARCHAR, INT>) AS x FROM orders",
                 "Map(String, Int32)",
-            ),
-            (
-                "SELECT o_orderkey,"
-                " CAST(NULL AS STRUCT<a INT, b TEXT>) AS x FROM orders",
-                "Tuple(a Int32, b String)",
             ),
         ],
     )
