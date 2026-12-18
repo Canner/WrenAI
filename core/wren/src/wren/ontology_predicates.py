@@ -86,3 +86,65 @@ class Predicate(BaseModel):
             raise ValueError(
                 f"Missing policy evidence for {self.field} {self.op} {self.value}"
             )
+
+
+def simplify_predicates(predicates: list[Predicate]) -> list[Predicate]:
+    """Simplify conjunctions in WHERE. Indicators can represent independent sums."""
+    unique = {p.signature(): p for p in predicates}
+    groups = {}
+    for p in unique.values():
+        if p.scope == "where":
+            groups.setdefault(p.field, []).append(p)
+    omit = set()
+    for field, group in groups.items():
+        if len(group) < 2:
+            continue
+        if any(p.op == "is_null" for p in group):
+            raise ValueError(f"Contradictory null test on {field}")
+        # Every comparison rejects NULL under SQL three-valued WHERE semantics.
+        omit.update(p.signature() for p in group if p.op == "is_not_null")
+        numeric = [p for p in group if type(p.value) in (int, float)]
+        lower = max(
+            (p for p in numeric if p.op in (">", ">=")),
+            key=lambda p: (p.value, p.op == ">"),
+            default=None,
+        )
+        upper = min(
+            (p for p in numeric if p.op in ("<", "<=")),
+            key=lambda p: (p.value, p.op == "<="),
+            default=None,
+        )
+        if (
+            lower
+            and upper
+            and (
+                lower.value > upper.value
+                or (lower.value == upper.value and (lower.op == ">" or upper.op == "<"))
+            )
+        ):
+            raise ValueError(f"Contradictory bounds on {field}")
+        for p in numeric:
+            if (p.op in ("<", "<=") and p != upper) or (
+                p.op in (">", ">=") and p != lower
+            ):
+                omit.add(p.signature())
+        equal = [p for p in group if p.op == "="]
+        if len(equal) > 1 or (
+            equal and any(p.op == "!=" and p.value == equal[0].value for p in group)
+        ):
+            raise ValueError(f"Contradictory equality on {field}")
+        if equal and equal[0] in numeric:
+            value = equal[0].value
+            for p in numeric:
+                if p.op == "=":
+                    continue
+                if not {
+                    "<": value < p.value,
+                    "<=": value <= p.value,
+                    ">": value > p.value,
+                    ">=": value >= p.value,
+                    "!=": value != p.value,
+                }[p.op]:
+                    raise ValueError(f"Contradictory equality on {field}")
+                omit.add(p.signature())
+    return [p for k, p in unique.items() if k not in omit]

@@ -8,7 +8,7 @@ import sqlglot
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlglot import exp
 
-from wren.ontology_predicates import Predicate
+from wren.ontology_predicates import Predicate, simplify_predicates
 from wren.ontology_semantics import (
     Binding,
     _edges,
@@ -229,12 +229,9 @@ def _check_measure(m, plan, allowed, fields, columns, rules):
     event_type = columns[m.event_time]
     if not event_type.upper().startswith(("DATE", "TIMESTAMP")):
         raise ValueError("event_time must be a date or timestamp")
-    seen = set()
+    m.filters = simplify_predicates(m.filters)
     for predicate in m.filters:
         predicate.check_evidence(columns, rules.values())
-        if predicate.signature() in seen:
-            raise ValueError("Duplicate predicate")
-        seen.add(predicate.signature())
     entity = plan.entities[m.entity]
     # Labels used for lookup do not impose predicates on the measure.
     labels = {entity.display_label, entity.alternate_name} - {
@@ -316,6 +313,12 @@ def check_requirements(plan: Requirements, source: dict) -> list[str]:
     for name, m in plan.metrics.items():
         try:
             _check_measure(m, plan, allowed, fields, columns, rules)
+        except ValueError as exc:
+            errors[name] = str(exc)
+    for name, m in plan.metrics.items():
+        if name in errors or m.numerator in errors:
+            continue
+        try:
             _check_numerator(name, m, plan.metrics)
         except ValueError as exc:
             errors[name] = str(exc)

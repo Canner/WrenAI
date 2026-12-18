@@ -4,7 +4,7 @@ import pytest
 
 from wren.ontology_checks import check_sql
 from wren.ontology_coverage import Measure, _check_numerator
-from wren.ontology_predicates import Predicate
+from wren.ontology_predicates import Predicate, simplify_predicates
 
 pytestmark = pytest.mark.unit
 SOURCE = {
@@ -158,3 +158,25 @@ def test_reject_child_total_outside_sum():
     )
     with pytest.raises(ValueError, match="aggregate every"):
         check_sql(broken, MEASURE, SOURCE)
+
+
+def test_simplify_only_conjunctive_filters():
+    def pred(op, value=None, scope="where"):
+        return Predicate(field="events.amount", scope=scope, op=op, value=value)
+
+    low, high = pred(">", 3), pred("<", 7)
+    indicator = pred(">=", 3, "indicator")
+    items = [
+        pred("is_not_null"),
+        low,
+        pred(">=", 3),
+        high,
+        high,
+        pred("<", 8),
+        indicator,
+    ]
+    assert simplify_predicates(items) == [low, high, indicator]
+    assert simplify_predicates([*items, pred("=", 5)]) == [indicator, pred("=", 5)]
+    for conflict in [pred("<=", 3), pred("is_null"), pred("=", 7)]:
+        with pytest.raises(ValueError, match="Contradictory"):
+            simplify_predicates([*items, conflict])
