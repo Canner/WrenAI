@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.19.0](https://github.com/Canner/WrenAI/compare/wren-v0.18.1...wren-v0.19.0) (2026-12-18)
+
+
+### Features
+
+* **wren:** add Apache Pinot as a data source ([#2898](https://github.com/Canner/WrenAI/issues/2898)) ([29aaa2d](https://github.com/Canner/WrenAI/commit/29aaa2d288edb3ce7a3dc53b96e8fe0cd91b5aee))
+
+
+### Bug Fixes
+
+* **context:** run MDL analysis on cubes during validate_manifest when views are absent ([#2920](https://github.com/Canner/WrenAI/issues/2920)) ([7df6105](https://github.com/Canner/WrenAI/commit/7df610512bc7c85d8e38ed5a7077d8389e8dd35b))
+* **core:** bound the names of columns joined under a relation alias ([#2924](https://github.com/Canner/WrenAI/issues/2924)) ([5ceef2d](https://github.com/Canner/WrenAI/commit/5ceef2df4d4b826755d231f0aed44341a04a9e06))
+* **core:** stop ClickHouse ?secure=on from disabling TLS ([#2889](https://github.com/Canner/WrenAI/issues/2889)) ([2d0a3b0](https://github.com/Canner/WrenAI/commit/2d0a3b0eca3ee5c4a1e75a21ebf5cb6575496112))
+* **genbi:** register snapshot parquet files before loading the mdl ([#2910](https://github.com/Canner/WrenAI/issues/2910)) ([3655bb3](https://github.com/Canner/WrenAI/commit/3655bb38521dfc2e50c9a0d6aac8b5d17385f3f1))
+* **genbi:** support HTTP byte-Range requests and --host in wren genbi open ([#2919](https://github.com/Canner/WrenAI/issues/2919)) ([47eebe3](https://github.com/Canner/WrenAI/commit/47eebe3a14f1202d8497e4999e059d29813302b8))
+* **wren:** accept a comment after the terminating semicolon ([#2911](https://github.com/Canner/WrenAI/issues/2911)) ([c0d82fe](https://github.com/Canner/WrenAI/commit/c0d82fe3dd6910dd8497069dae911e76b3aeec1a))
+* **wren:** bind every spelling of a model to its generated CTE ([#2941](https://github.com/Canner/WrenAI/issues/2941)) ([e4a1341](https://github.com/Canner/WrenAI/commit/e4a1341302f475c7b43fc82c3782f94264a53784))
+* **wren:** refuse file and network readers on the MCP server ([#2938](https://github.com/Canner/WrenAI/issues/2938)) ([f54397f](https://github.com/Canner/WrenAI/commit/f54397fd46e6ae73f22fed49da53cb3bd3224bb2))
+
 ## [0.18.1](https://github.com/Canner/WrenAI/compare/wren-v0.18.0...wren-v0.18.1) (2026-12-07)
 
 
