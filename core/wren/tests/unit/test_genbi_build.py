@@ -8,7 +8,11 @@ import pytest
 from typer.testing import CliRunner
 
 from wren.cli import app
-from wren.genbi.composer import _format_model_inventory, compose_build_instruction
+from wren.genbi.composer import (
+    WREN_CORE_WASM_VERSION,
+    _format_model_inventory,
+    compose_build_instruction,
+)
 
 runner = CliRunner()
 
@@ -128,13 +132,21 @@ def test_build_includes_wasm_wiring_and_final_steps(tmp_path: Path) -> None:
     assert result.exit_code == 0, result.output
     # wasm wiring: pinned version + CDN directive (don't bundle ~68MB)
     assert "wren-core-wasm" in result.output
-    assert "0.4.1" in result.output
+    assert f"wren-core-wasm@{WREN_CORE_WASM_VERSION}/dist/index.js" in result.output
     assert "CDN" in result.output
     # load sequence
     assert "loadMDL" in result.output
     # final steps: register then verify, with the app name filled in
     assert "wren genbi register myapp --data-mode snapshot" in result.output
     assert "wren genbi verify myapp" in result.output
+
+
+def test_pinned_wasm_version_loads_composite_primary_keys() -> None:
+    # wren-core-wasm 0.4.1 fails `loadMDL` with "Failed to parse MDL JSON: invalid
+    # type: sequence, expected a string" on a list-form primaryKey; 0.5.0 loads it.
+    pinned = tuple(int(part) for part in WREN_CORE_WASM_VERSION.split("."))
+
+    assert pinned >= (0, 5, 0)
 
 
 def test_build_snapshot_mode_gives_data_bundling_guidance(tmp_path: Path) -> None:
