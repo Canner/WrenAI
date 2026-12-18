@@ -6,7 +6,11 @@ import argparse
 import base64
 import hashlib
 import json
+import logging
 import os
+import random
+import time
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -89,7 +93,63 @@ def _digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+_RETRIES = 3
+_TRANSIENT = {408, 429, 500, 502, 503, 504}
+_log = logging.getLogger(__name__)
+
+
+def _retry_after(value: str) -> float:
+    try:
+        if value.strip().isdigit():
+            return float(value)
+        return max(0.0, parsedate_to_datetime(value).timestamp() - time.time())
+    except (ValueError, TypeError, OverflowError, OSError):
+        return 0.0
+
+
 def complete(model: str, instruction: str, payload: dict) -> dict:
+    """Retry only the current request, without regenerating accepted model outputs."""
+    for attempt in range(_RETRIES + 1):
+        delay = 0.0
+        try:
+            return _complete_once(model, instruction, payload)
+        except requests.HTTPError as exc:
+            response = exc.response
+            if (
+                response is None
+                or response.status_code not in _TRANSIENT
+                or attempt == _RETRIES
+            ):
+                raise
+            if response.status_code == 429 and "insufficient_quota" in response.text:
+                raise
+            delay = _retry_after(response.headers.get("Retry-After", ""))
+            if delay > 60:
+                raise
+            reason = f"HTTP {response.status_code}"
+        except requests.exceptions.SSLError:
+            raise
+        except (
+            requests.Timeout,
+            requests.ConnectionError,
+            requests.exceptions.ChunkedEncodingError,
+        ) as exc:
+            if attempt == _RETRIES:
+                raise
+            reason = type(exc).__name__
+        delay = max(delay, 2**attempt) + random.uniform(0, 0.5)
+        _log.warning(
+            "Ontology API retry %d/%d (%s) in %.2fs",
+            attempt + 1,
+            _RETRIES,
+            reason,
+            delay,
+        )
+        time.sleep(delay)
+    raise AssertionError("unreachable")
+
+
+def _complete_once(model: str, instruction: str, payload: dict) -> dict:
     response = requests.post(
         "https://api.openai.com/v1/chat/completions",
         headers={"Authorization": "Bearer " + os.environ["OPENAI_API_KEY"]},
