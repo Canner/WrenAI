@@ -184,6 +184,18 @@ def _bind_dimensions(
     for rule, targets in plan.coverage.items():
         expanded = []
         for item in targets:
+            if item == "entities" and re.search(
+                r"\b(?:aliases|names|spellings|variants)\b", rules.get(rule, ""), re.I
+            ):
+                candidates = [
+                    k
+                    for k, b in plan.entities.items()
+                    if k in used
+                    and b.canonical_key.partition(".")[0]
+                    != b.alternate_name.partition(".")[0]
+                ]
+                if len(candidates) == 1:
+                    item = candidates[0]
             if item == "approved_models":
                 item = "sources"
             parts = item.split(".")
@@ -319,6 +331,20 @@ def check_requirements(plan: Requirements, source: dict) -> list[str]:
         if name in errors or m.numerator in errors:
             continue
         try:
+            base = plan.metrics.get(m.numerator)
+            if base and len(base.filters) == 1:
+                condition = base.filters[0]
+                if (
+                    condition.field in m.required_fields
+                    and not any(p.field == condition.field for p in m.filters)
+                    and (condition.scope == "indicator" or condition.op == "is_null")
+                ):
+                    m.filters.append(
+                        condition.model_copy(update={"scope": "indicator"})
+                    )
+                    repairs.append(
+                        f"{name}: inherit numerator condition from {m.numerator}"
+                    )
             _check_numerator(name, m, plan.metrics)
         except ValueError as exc:
             errors[name] = str(exc)

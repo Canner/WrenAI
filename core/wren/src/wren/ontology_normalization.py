@@ -1,5 +1,6 @@
 """Normalize structural MDL references before strict requirement validation."""
 
+import re
 from copy import deepcopy
 
 from wren.ontology_semantics import _edges
@@ -20,6 +21,8 @@ def normalize_requirements(raw, source):
     models = {m["name"]: m for m in source["models"] if m["name"] in allowed}
     fields = {f"{t}.{c['name']}" for t, m in models.items() for c in m["columns"]}
     edges = {frozenset(".".join(ref) for ref in edge) for edge in _edges(source)}
+    rules = "\n".join(source.get("rules", []))
+    _normalize_roles(result["entities"], fields, rules)
     for metric in result["metrics"].values():
         if not isinstance(metric, dict) or not all(
             isinstance(metric.get(k), str) for k in ("entity", "event_time", "grain")
@@ -108,8 +111,15 @@ def normalize_requirements(raw, source):
                     and other not in (key, start, end)
                 ):
                     joins.add(frozenset((field, other)))
+        entity_keys = {key}
+        for edge in edges:
+            if key in edge:
+                entity_keys.update(edge)
         metric["filters"] = [
-            p for p in filters if not _structural(p, fields, joins, interval)
+            p
+            for p in filters
+            if not _structural(p, fields, joins, interval)
+            and not _entity_placeholder(p, entity_keys, rules)
         ]
     return result
 
@@ -131,4 +141,63 @@ def _structural(p, fields, joins, interval):
         and isinstance(value, str)
         and value in fields
         and frozenset((field, value)) in joins
+    )
+
+
+def _normalize_roles(entities, fields, rules):
+    """Only promote a unique policy-named reporting role on a validity table."""
+    for b in entities.values():
+        if not isinstance(b, dict) or not isinstance(b.get("canonical_key"), str):
+            continue
+        table = b["canonical_key"].partition(".")[0]
+        if not {f"{table}.valid_from", f"{table}.valid_until"} <= fields:
+            continue
+        roles = [
+            ref
+            for ref in fields
+            if ref.startswith(table + ".")
+            and re.search(
+                rf"\b{re.escape(ref.split('.')[-1].replace('_', ' '))}\s+reporting\b",
+                rules,
+                re.I,
+            )
+        ]
+        if (
+            len(roles) == 1
+            and roles[0] in (b.get("alternate_name"), b.get("display_label"))
+            and not any(
+                isinstance(other, dict) and other.get("canonical_key") == roles[0]
+                for other in entities.values()
+            )
+        ):
+            b.update(
+                canonical_key=roles[0], display_label=roles[0], alternate_name=roles[0]
+            )
+
+
+def _entity_placeholder(p, keys, rules):
+    if (
+        not isinstance(p, dict)
+        or p.get("scope") != "where"
+        or not isinstance(p.get("field"), str)
+        or p["field"] not in keys
+    ):
+        return False
+    value = p.get("value")
+    if p.get("op") == "is_not_null" and value is None:
+        # Entity selection is optional; do not invent mandatory key filters.
+        return not any(
+            p["field"].partition(".")[2].lower() in line.lower()
+            and re.search(
+                r"\b(?:missing|present|non[- ]?null|not null|exclude|without|known)\b",
+                line,
+                re.I,
+            )
+            for line in rules.splitlines()
+        )
+    return (
+        p.get("op") == "="
+        and isinstance(value, str)
+        and value not in rules
+        and (value == ":entity" or bool(re.fullmatch(r"<[\w ]+>", value)))
     )

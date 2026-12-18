@@ -47,3 +47,80 @@ def test_normalize_declared_join_and_attribution_only():
     assert raw["metrics"]["amount"]["grain"] == "items"
     source["relationships"] = []
     assert normalize_requirements(raw, source)["metrics"]["amount"]["grain"] == "items"
+
+
+def test_optional_entity_key_and_literal_filters():
+    source = {
+        "models": [
+            {
+                "name": "orders",
+                "columns": [{"name": col} for col in ["customer", "dt", "status"]],
+            }
+        ],
+        "rules": ["Every row counts."],
+    }
+    filters = [
+        dict(field="orders.customer", scope="where", op="=", value="<customer code>"),
+        dict(field="orders.customer", scope="where", op="is_not_null"),
+        dict(field="orders.status", scope="where", op="=", value="paid"),
+    ]
+    raw = {
+        "approved_models": ["orders"],
+        "entities": {"customer": {"canonical_key": "orders.customer"}},
+        "metrics": {
+            "gross": dict(
+                entity="customer",
+                event_time="orders.dt",
+                grain="orders",
+                filters=filters,
+                required_fields=["orders.dt"],
+            )
+        },
+    }
+    assert (
+        normalize_requirements(raw, source)["metrics"]["gross"]["filters"]
+        == filters[2:]
+    )
+    source["rules"] = ["Exclude missing customer records."]
+    assert (
+        normalize_requirements(raw, source)["metrics"]["gross"]["filters"]
+        == filters[1:]
+    )
+
+
+def test_only_unique_reporting_role_is_promoted():
+    source = {
+        "models": [
+            {
+                "name": "assignments",
+                "columns": [
+                    {"name": col}
+                    for col in [
+                        "team",
+                        "area_head",
+                        "manager",
+                        "valid_from",
+                        "valid_until",
+                    ]
+                ],
+            }
+        ],
+        "rules": ["Use area head reporting."],
+    }
+    raw = {
+        "approved_models": ["assignments"],
+        "entities": {
+            "lead": {
+                "canonical_key": "assignments.team",
+                "display_label": "assignments.team",
+                "alternate_name": "assignments.area_head",
+            }
+        },
+        "metrics": {},
+    }
+    assert (
+        normalize_requirements(raw, source)["entities"]["lead"]["canonical_key"]
+        == "assignments.area_head"
+    )
+    source["rules"].append("Use manager reporting.")
+    assert normalize_requirements(raw, source) == raw

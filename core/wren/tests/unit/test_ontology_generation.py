@@ -11,6 +11,7 @@ import pytest
 import yaml
 
 from wren import ontology_generation as gen
+from wren.ontology_predicates import Predicate
 
 pytestmark = pytest.mark.unit
 
@@ -466,3 +467,18 @@ def test_local_scope_not_in_generation_payload(draft_project):
         "values"
     ] == ["A", "B"]
     engine.query.assert_not_called()
+
+
+def test_inherit_single_policy_backed_numerator(draft_project):
+    _, data, project = draft_project
+    _, source = gen.inputs(project)
+    source["rules"] = ["Use missing amount_usd as the numerator."]
+    req = gen.Requirements.model_validate(_contract(data))
+    base = req.metrics["gross_revenue"]
+    base.filters = [Predicate(field="invoices.amount_usd", scope="where", op="is_null")]
+    rate = req.metrics["net_revenue"]
+    rate.numerator = "gross_revenue"
+    gen.check_requirements(req, source)
+    assert rate.filters == [base.filters[0].model_copy(update={"scope": "indicator"})]
+    gen.check_requirements(req, source)
+    assert len(rate.filters) == 1
