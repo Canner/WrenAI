@@ -11,8 +11,10 @@ from __future__ import annotations
 from pathlib import Path
 
 # Version of the wren-core-wasm npm package this instruction targets.
-# Keep in sync with core/wren-core-wasm/package.json.
-WREN_CORE_WASM_VERSION = "0.4.1"
+# Keep in sync with core/wren-core-wasm/package.json. It must be at least 0.5.0:
+# 0.4.x cannot parse a composite (list-form) ``primaryKey``, which
+# ``wren context build`` emits, so ``loadMDL`` throws for such a project.
+WREN_CORE_WASM_VERSION = "0.9.0"
 
 DATA_MODES = ("snapshot", "live")
 
