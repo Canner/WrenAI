@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.1](https://github.com/Canner/WrenAI/compare/wren-core-wasm-v0.9.0...wren-core-wasm-v0.9.1) (2026-12-18)
+
+
+### Miscellaneous Chores
+
+* **wren-core-wasm:** Synchronize wren-rust-core versions
+
 ## [0.9.0](https://github.com/Canner/WrenAI/compare/wren-core-wasm-v0.5.0...wren-core-wasm-v0.9.0) (2026-12-17)
 
 
