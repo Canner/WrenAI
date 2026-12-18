@@ -571,3 +571,36 @@ def test_ontology_mcp_exposes_only_reviewed_tools(tmp_path):
     for flags in [{"no_connect": True}, {"allow_write": True}]:
         with pytest.raises(ValueError, match="Ontology mode"):
             build_server(_make_ctx(tmp_path, ontology=path, **flags))
+
+
+def test_ontology_scope_is_available_before_tool_calls(tmp_path):
+    spec = yaml.safe_load((V5_GOLDEN.parent / "ontology-poc/ontology.yml").read_text())
+    spec["dataset_scope"] = {
+        "invoices": {
+            "column": "status",
+            "population": "Only finalized orders",
+            "values": ["posted"],
+            "source": "business glossary",
+        }
+    }
+    path = tmp_path / "ontology.yml"
+    path.write_text(yaml.safe_dump(spec))
+    ctx = _make_ctx(tmp_path, ontology=path)
+    ctx.engine.data_source.value = "postgres"
+    manifest = {
+        "models": [
+            {"name": k, "tableReference": {"table": k}, "columns": [{"name": "status"}]}
+            for k in spec["approved_models"]
+        ]
+    }
+    ctx.engine.manifest_str = base64.b64encode(json.dumps(manifest).encode()).decode()
+    ctx.engine.query.return_value.to_pylist.return_value = [{"scope_value": "posted"}]
+    server = build_server(ctx)
+    assert "Only finalized orders" in server.instructions
+    assert "overtime_hours" not in server.instructions
+    assert (
+        "Only finalized orders"
+        in server._tool_manager._tools["query_metric"].description
+    )
+    ctx.engine.query.return_value.to_pylist.return_value = [{"scope_value": "draft"}]
+    assert not build_server(ctx).instructions

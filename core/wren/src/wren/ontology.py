@@ -85,6 +85,11 @@ def _template(sql: str, allowed: set[str], params: set[str]) -> exp.Select:
     return tree
 
 
+def _fact_model(tree):
+    source = tree.args.get("from_")
+    return source.this.name if source and isinstance(source.this, exp.Table) else None
+
+
 def _bind(tree, bindings):
     return tree.transform(
         lambda node: (
@@ -163,19 +168,41 @@ class Ontology:
                 result[model] = scope.model_dump(mode="json")
         return result
 
+    def scope_instructions(self) -> str:
+        """Supply the verified population at MCP initialization, before any tool call."""
+        scopes = self._verified_scopes()
+        grouped = {}
+        for key, tree in self.queries.items():
+            model = _fact_model(tree)
+            if model in scopes:
+                grouped.setdefault(model, []).append(key)
+        if not grouped:
+            return ""
+        facts = [
+            {
+                "metrics": keys,
+                "population": scopes[model]["population"],
+                "column": scopes[model]["column"],
+                "values": sorted(scopes[model]["values"]),
+            }
+            for model, keys in grouped.items()
+        ]
+        return (
+            "Dataset scope at startup (metadata only). For a request matching the entire "
+            "population, use query_metric without an extra population filter. Never infer "
+            "support for a subset. Check list_concepts for current scope. "
+            + json.dumps(facts, ensure_ascii=False)
+        )
+
     def list_concepts(self) -> dict:
         """List supported metrics and verified populations. A matching population already covers the entire fact table. Query its total without an extra filter. Decline unsupported subsets."""
         scopes = self._verified_scopes()
         metrics = {}
         for key, spec in self.catalog.metrics.items():
             info = spec.model_dump(exclude={"sql"})
-            source = self.queries[key].args.get("from_")
-            if (
-                source
-                and isinstance(source.this, exp.Table)
-                and source.this.name in scopes
-            ):
-                info["dataset_scope"] = scopes[source.this.name]
+            model = _fact_model(self.queries[key])
+            if model in scopes:
+                info["dataset_scope"] = scopes[model]
             metrics[key] = info
         return {
             "entities": {k: v.description for k, v in self.catalog.entities.items()},
