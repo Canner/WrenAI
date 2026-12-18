@@ -384,6 +384,18 @@ def check_requirements(plan: Requirements, source: dict) -> list[str]:
     columns = {
         f"{t}.{c['name']}": c["type"] for t in allowed for c in models[t]["columns"]
     }
+    # A missing base measure can require adding a key, which a metric-only patch
+    # cannot do. Request a contract repair before freezing the dictionary.
+    missing_bases = [
+        name
+        for name, m in plan.metrics.items()
+        if m.ratio
+        and (m.numerator not in plan.metrics or plan.metrics[m.numerator].ratio)
+    ]
+    if missing_bases:
+        raise ValueError(
+            f"Add standalone numerator metrics and set their exact keys in top-level numerator for {missing_bases}"
+        )
     errors = {}
     for name, m in plan.metrics.items():
         try:

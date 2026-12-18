@@ -56,6 +56,7 @@ def _contract(data):
                 if metric["entity"] == "area_vp"
                 else "invoices.issued_on",
                 "filters": {},
+                "numerator": "overtime_hours" if key == "overtime_rate" else None,
                 "ratio": dict(
                     numerator="sum",
                     numerator_field="daily_labor.overtime_hours",
@@ -70,6 +71,8 @@ def _contract(data):
                     "daily_labor.actual_hours",
                 ]
                 if key == "overtime_rate"
+                else ["daily_labor.work_date", "daily_labor.overtime_hours"]
+                if key == "overtime_hours"
                 else [
                     "daily_labor.work_date"
                     if metric["entity"] == "area_vp"
@@ -496,3 +499,19 @@ def test_inherit_single_policy_backed_numerator(draft_project):
     assert rate.filters == [base.filters[0].model_copy(update={"scope": "indicator"})]
     gen.check_requirements(req, source)
     assert len(rate.filters) == 1
+
+
+def test_missing_base_requires_contract_repair(draft_project):
+    _, data, project = draft_project
+    _, source = gen.inputs(project)
+    complete = _contract(data)
+    incomplete = _contract(data)
+    del incomplete["metrics"]["overtime_hours"]
+    incomplete["metrics"]["overtime_rate"]["numerator"] = None
+    incomplete["coverage"]["1"].remove("overtime_hours")
+    ask = Mock(side_effect=[incomplete, complete])
+    errors = []
+    requirements, _ = gen._requirements(source, {}, "offline", ask, errors)
+    assert "standalone numerator" in errors[0]
+    assert "validation_error" in ask.call_args_list[1].args[2]
+    assert requirements.metrics["overtime_rate"].numerator == "overtime_hours"

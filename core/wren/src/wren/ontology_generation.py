@@ -150,7 +150,7 @@ Each coverage key is a numbered rule ID string. Its value lists the exact metric
 dictionary keys implementing it, or 'sources' for access policy and 'runtime' for agent behavior.
 Use only explicitly approved tables when specified. Include only business measures defined by
 the rules and additive components necessary for those measures. Include each policy-defined
-ratio. For every percentage or ratio supply a ratio object. Use null for non-ratios.
+ratio, its numerator and its denominator as independently queryable metrics. For every percentage or ratio supply a ratio object. Use null for non-ratios.
 For a ratio of sums use numerator="sum" and denominator="sum" inside ratio and
 set numerator_field and denominator_field to the exact qualified amount fields.
 For conditional percentages use ratio.numerator="indicator" with numerator_field=null.
@@ -159,7 +159,9 @@ Use ratio.denominator="count_all" with denominator_field=null for all rows, or
 "count_non_null" with denominator_field=model.column when only recorded values count.
 Do not add extra non-null predicates on a recorded field already compared in the numerator.
 Include both operands' physical columns in required_fields. The top-level numerator
-is an optional exact base metric key if that measure exists, otherwise null.
+on every ratio must reference the exact key of its standalone numerator metric.
+For base measures set numerator=null and ratio=null. Preserve the original units of
+standalone sums and counts. Do not use an indicator for AVG: AVG already ignores nulls.
 Reserve WHERE filters for the shared population. Use short descriptive snake_case keys. Do not generate
 transaction entities or redundant variants of the same metric. Define one filter per metric.
 For a reporting role bind the role holder directly on the assignment model as a separate entity.
