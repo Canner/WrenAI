@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlglot
 from sqlglot import exp
 
-from wren.ontology_predicates import Predicate
+from wren.ontology_predicates import Predicate, simplify_predicates
 from wren.ontology_semantics import _edges
 
 
@@ -224,7 +224,7 @@ def _indicators(tree, tables):
             continue
         aggregate = cast.parent
         for term in _parts(cast.this, exp.And):
-            yield _predicate(term, tables, "indicator").signature()
+            yield _predicate(term, tables, "indicator")
 
 
 def check_sql(sql, measure, source):
@@ -320,11 +320,12 @@ def check_sql(sql, measure, source):
                 )
             dates.add(right.name)
         else:
-            filters.append(_predicate(term, tables, "where").signature())
+            filters.append(_predicate(term, tables, "where"))
     if dates != {"start", "end"}:
         raise ValueError(f"Temporal: missing date range on {event}")
-    expected = {p.signature() for p in measure.filters}
-    if not guard or len(filters) != len(expected) or set(filters) != expected:
+    expected = {p.signature() for p in simplify_predicates(measure.filters)}
+    actual = {p.signature() for p in simplify_predicates(filters)}
+    if not guard or actual != expected:
         raise ValueError(
             f"Predicate: require optional entity guard and exactly these conditions: {measure.filters}"
         )

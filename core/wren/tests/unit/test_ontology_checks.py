@@ -202,8 +202,24 @@ def test_compound_indicator_is_one_conjunction():
     for bad in [
         query.replace(" AND (e.amount", " OR (e.amount"),
         query.replace(">= 15", "> 15"),
-        query.replace(" AND (e.amount >= 15)", ")::int) + SUM((e.amount >= 15)"),
+        query.replace(" AND (e.amount >= 15)", ")::int) + SUM((e.amount >= 15"),
         query.replace("e.amount IS NOT NULL", "e.state IS NOT NULL"),
     ]:
         with pytest.raises(ValueError):
             check_sql(bad, measure, SOURCE)
+
+
+def test_indicator_simplification_preserves_null_groups():
+    lower = Predicate(field="events.amount", op=">=", value=15, scope="indicator")
+    weaker = lower.model_copy(update={"value": 10})
+    present = Predicate(field="events.amount", op="is_not_null", scope="indicator")
+    assert simplify_predicates([weaker, lower, lower, present]) == [lower, present]
+    guard = present.model_copy(update={"scope": "where"})
+    assert simplify_predicates([lower, present, guard]) == [lower, guard]
+    check_sql(
+        indicator_sql("e.amount>=10 AND e.amount>=15"),
+        MEASURE.model_copy(update={"filters": [lower]}),
+        SOURCE,
+    )
+    with pytest.raises(ValueError, match="Contradictory"):
+        simplify_predicates([lower, lower.model_copy(update={"op": "<"})])

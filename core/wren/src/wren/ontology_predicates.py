@@ -89,20 +89,24 @@ class Predicate(BaseModel):
 
 
 def simplify_predicates(predicates: list[Predicate]) -> list[Predicate]:
-    """Simplify conjunctions in WHERE. Indicators can represent independent sums."""
+    """Simplify each conjunction separately, preserving SQL NULL semantics."""
     unique = {p.signature(): p for p in predicates}
     groups = {}
     for p in unique.values():
-        if p.scope == "where":
-            groups.setdefault(p.field, []).append(p)
+        groups.setdefault((p.scope, p.field), []).append(p)
     omit = set()
-    for field, group in groups.items():
+    for (scope, field), group in groups.items():
         if len(group) < 2:
             continue
         if any(p.op == "is_null" for p in group):
             raise ValueError(f"Contradictory null test on {field}")
         # Every comparison rejects NULL under SQL three-valued WHERE semantics.
-        omit.update(p.signature() for p in group if p.op == "is_not_null")
+        # SUM(NULL) and SUM(FALSE::int) differ for all-null groups.
+        if scope == "where" or any(
+            p.scope == "where" and p.field == field and p.op != "is_null"
+            for p in unique.values()
+        ):
+            omit.update(p.signature() for p in group if p.op == "is_not_null")
         numeric = [p for p in group if type(p.value) in (int, float)]
         lower = max(
             (p for p in numeric if p.op in (">", ">=")),
