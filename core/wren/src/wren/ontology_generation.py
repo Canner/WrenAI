@@ -154,7 +154,9 @@ ratio, its numerator and its denominator as independently queryable metrics. For
 For a ratio of sums use numerator="sum" and denominator="sum" inside ratio and
 set numerator_field and denominator_field to the exact qualified amount fields.
 For conditional percentages use ratio.numerator="indicator" with numerator_field=null.
-Put all qualifying conditions in the metric filters with scope="indicator".
+Repeat each numerator predicate explicitly in the ratio's own filters with scope="indicator".
+An indicator ratio must have at least one indicator condition even if its numerator metric already has it.
+For each standalone conditional count use the same indicator conditions as the rate.
 Use ratio.denominator="count_all" with denominator_field=null for all rows, or
 "count_non_null" with denominator_field=model.column when only recorded values count.
 Do not add extra non-null predicates on a recorded field already compared in the numerator.
@@ -344,7 +346,16 @@ def _repair(engine, source, requirements, sql, targets, model, ask, history):
             try:
                 validate(engine, _draft(requirements, {name: query}), source=source)
                 check_metric(query, requirements.metrics[name])
-                check_sql(query, requirements.metrics[name], source)
+                check_sql(
+                    query,
+                    requirements.metrics[name],
+                    source,
+                    numerator_for=[
+                        m.ratio
+                        for m in requirements.metrics.values()
+                        if m.ratio and m.numerator == name
+                    ],
+                )
             except (ValueError, WrenError, SqlglotError) as exc:
                 remaining[name] = str(exc)[:600]
         history.append({"requested": list(targets), "failed": remaining})

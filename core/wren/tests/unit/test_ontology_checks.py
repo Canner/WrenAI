@@ -3,7 +3,7 @@
 import pytest
 
 from wren.ontology_checks import check_sql
-from wren.ontology_coverage import Measure, _bind_ratio, _check_numerator
+from wren.ontology_coverage import Measure, RatioBinding, _bind_ratio, _check_numerator
 from wren.ontology_predicates import Predicate, simplify_predicates
 
 pytestmark = pytest.mark.unit
@@ -296,3 +296,22 @@ def test_average_ignores_only_its_own_non_null_guard():
     ]:
         with pytest.raises(ValueError):
             check_sql(bad, measure, SOURCE)
+
+
+def test_base_aggregate_must_match_ratio_operand():
+    binding = RatioBinding(
+        numerator="sum",
+        numerator_field="events.amount",
+        denominator="sum",
+        denominator_field="events.units",
+    )
+    sql = SQL.replace("SUM(e.amount - COALESCE(a.total,0))", "SUM(e.amount)")
+    check_sql(sql, MEASURE, SOURCE, numerator_for=[binding])
+    for wrong in ("SUM(e.units)", "AVG(e.amount)", "SUM(e.amount)/10"):
+        with pytest.raises(ValueError):
+            check_sql(
+                sql.replace("SUM(e.amount)", wrong),
+                MEASURE,
+                SOURCE,
+                numerator_for=[binding],
+            )

@@ -550,3 +550,49 @@ def test_unambiguous_average_preserves_other_conditions(draft_project):
     metric = req.metrics["gross_revenue"]
     assert metric.average_field == "invoices.amount_usd"
     assert [p.field for p in metric.filters] == ["invoices.status"]
+
+
+def test_missing_sum_components_recovered_from_policy_units(draft_project):
+    _, data, project = draft_project
+    _, source = gen.inputs(project)
+    source["rules"] = [
+        "Overtime rate is total overtime hours divided by total actual hours."
+    ]
+    req = gen.Requirements.model_validate(_contract(data))
+    del req.metrics["overtime_hours"]
+    req.metrics["overtime_rate"].numerator = None
+    gen.check_requirements(req, source)
+    assert req.metrics["overtime_rate"].numerator == "overtime_hours"
+    for name in ("overtime_hours", "actual_hours"):
+        base = req.metrics[name]
+        assert base.unit == "hours" and not base.ratio
+        assert "daily_labor." + name in base.required_fields
+        assert name in req.coverage["1"]
+    before = req.model_dump()
+    gen.check_requirements(req, source)
+    assert before == req.model_dump()
+
+
+def test_missing_conditional_count_is_independent_of_rate(draft_project):
+    _, data, project = draft_project
+    _, source = gen.inputs(project)
+    source["rules"] = ["For missing amount_usd, report the percentage of all invoices."]
+    raw = _contract(data)
+    raw["metrics"]["missing_rate"] = dict(
+        raw["metrics"]["gross_revenue"],
+        unit="percent",
+        description="Percentage of invoices with missing amount_usd",
+        ratio={"numerator": "indicator", "denominator": "count_all"},
+    )
+    raw["coverage"]["1"].append("missing_rate")
+    req = gen.Requirements.model_validate(raw)
+    gen.check_requirements(req, source)
+    rate = req.metrics["missing_rate"]
+    count = req.metrics[rate.numerator]
+    assert count.unit == "count" and count.ratio is None
+    assert (
+        count.filters
+        == rate.filters
+        == [Predicate(field="invoices.amount_usd", scope="indicator", op="is_null")]
+    )
+    assert req.metrics["invoices_row_count"].filters == []

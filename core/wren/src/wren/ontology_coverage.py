@@ -9,6 +9,7 @@ import sqlglot
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlglot import exp
 
+from wren.ontology_components import complete_components
 from wren.ontology_predicates import Predicate, simplify_predicates
 from wren.ontology_semantics import (
     Binding,
@@ -365,6 +366,10 @@ def check_requirements(plan: Requirements, source: dict) -> list[str]:
         raise ValueError(f"Unknown approved models {allowed - models.keys()}")
     fields = {f"{t}.{c['name']}" for t in allowed for c in models[t]["columns"]}
     repairs.extend(_bind_dimensions(plan, source, fields, rules))
+    original = set(plan.metrics)
+    complete_components(plan, source)
+    if set(plan.metrics) != original:
+        repairs.extend(_bind_dimensions(plan, source, fields, rules))
     keys = set(plan.entities) | set(plan.metrics) | {"sources", "runtime"}
     if set(plan.coverage) != set(rules):
         raise ValueError(f"Map every rule ID exactly once: {list(rules)}")

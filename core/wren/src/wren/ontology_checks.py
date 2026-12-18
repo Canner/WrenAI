@@ -227,7 +227,7 @@ def _indicators(tree, tables):
             yield _predicate(term, tables, "indicator")
 
 
-def check_sql(sql, measure, source):
+def check_sql(sql, measure, source, *, numerator_for=()):
     """Reject unsupported shapes instead of assuming they preserve the contract."""
     tree = sqlglot.parse_one(sql, read="postgres")
     if not isinstance(tree, exp.Select) or not tree.args.get("from_"):
@@ -282,6 +282,21 @@ def check_sql(sql, measure, source):
     if not temporal <= set(tables.values()):
         raise ValueError("Temporal: missing assignment join")
     _validate_ratio(tree, measure, tables)
+    for ratio in numerator_for:
+        aggregates = list(tree.expressions[0].find_all(exp.AggFunc))
+        if len(aggregates) != 1 or tree.expressions[0].find(exp.Div):
+            raise ValueError("Return a standalone base aggregate, not a ratio")
+        aggregate = aggregates[0]
+        if ratio.numerator == "sum":
+            if not _ratio_operand(aggregate, "sum", ratio.numerator_field, tables):
+                raise ValueError(
+                    f"Sum exactly {ratio.numerator_field} for this numerator"
+                )
+        elif not (
+            isinstance(aggregate, exp.Count)
+            or _ratio_operand(aggregate, "indicator", None, tables)
+        ):
+            raise ValueError("Use a standalone conditional count for the numerator")
     dates = set()
     filters = list(_indicators(tree, tables))
     guard = False
