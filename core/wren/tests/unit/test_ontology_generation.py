@@ -596,3 +596,27 @@ def test_missing_conditional_count_is_independent_of_rate(draft_project):
         == [Predicate(field="invoices.amount_usd", scope="indicator", op="is_null")]
     )
     assert req.metrics["invoices_row_count"].filters == []
+
+
+def test_coverage_resolves_only_real_ratio_paths(draft_project):
+    _, data, project = draft_project
+    _, source = gen.inputs(project)
+    req = gen.Requirements.model_validate(_contract(data))
+    req.coverage = {"1": ["overtime_rate.ratio", "overtime_rate"]}
+    gen.check_requirements(req, source)
+    assert req.coverage["1"].count("overtime_rate") == 1
+    req.coverage = {"1": ["gross_revenue.ratio"]}
+    with pytest.raises(ValueError, match="unknown coverage"):
+        gen.check_requirements(req, source)
+
+
+def test_foreign_key_requires_declared_parent_label(draft_project):
+    _, data, project = draft_project
+    _, source = gen.inputs(project)
+    req = gen.Requirements.model_validate(_contract(data))
+    req.entities["customer"].canonical_key = "customer_accounts.master_id"
+    gen.check_requirements(req, source)
+    assert req.entities["customer"].canonical_key == "customer_master.master_id"
+    req.entities["customer"].canonical_key = "customer_accounts.account_name"
+    with pytest.raises(ValueError, match="canonical model"):
+        gen.check_requirements(req, source)

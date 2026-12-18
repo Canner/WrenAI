@@ -103,6 +103,7 @@ def _bind_dimensions(
         m["name"]: m.get("primaryKey") for m in source["models"] if m["name"] in allowed
     }
     words = set().union(*(_tokens(s) for s in rules.values()))
+    edges = _edges(source)
     # Qualify shorthand references only when the model is known or unambiguous.
     for name, b in plan.entities.items():
         for attr in ("canonical_key", "display_label", "alternate_name"):
@@ -116,8 +117,22 @@ def _bind_dimensions(
                 elif len(matches) == 1:
                     ref = matches[0]
             setattr(b, attr, ref)
+        child, _, fk = b.canonical_key.partition(".")
+        parent = b.display_label.partition(".")[0]
+        pk = primary.get(parent)
+        if (
+            child != parent
+            and pk
+            and child in allowed
+            and primary[child] != fk
+            and b.canonical_key in fields
+            and b.display_label in fields
+            and frozenset(((child, fk), (parent, pk))) in edges
+        ):
+            b.canonical_key = f"{parent}.{pk}"
+            changes.append(f"{name}: bind declared parent key {b.canonical_key}")
     parents = {t: set() for t in allowed}
-    for edge in _edges(source):
+    for edge in edges:
         for table, col in edge:
             if table not in allowed or primary[table] != col:
                 continue
@@ -213,6 +228,14 @@ def _bind_dimensions(
             if item == "approved_models":
                 item = "sources"
             parts = item.split(".")
+            if (
+                len(parts) == 2
+                and parts[1] == "ratio"
+                and item not in fields
+                and parts[0] in plan.metrics
+                and plan.metrics[parts[0]].ratio is not None
+            ):
+                item = parts[0]
             if len(parts) == 2 and parts[0] == "metrics" and parts[1] in plan.metrics:
                 item = parts[1]
             if (
