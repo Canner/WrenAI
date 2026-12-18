@@ -5,6 +5,7 @@ use crate::mdl::{manifest::Model, WrenMDL};
 use crate::mdl::{Dataset, SessionStateRef};
 use datafusion::arrow::datatypes::{
     DataType, Field, IntervalUnit, Schema, SchemaBuilder, SchemaRef, TimeUnit,
+    DECIMAL128_MAX_PRECISION,
 };
 use datafusion::common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
@@ -118,6 +119,9 @@ pub fn map_data_type(data_type: &str) -> Result<DataType> {
     if lower_data_type.starts_with("struct") {
         return create_struct_type(lower_data_type);
     }
+    if let Some(decimal) = parse_parameterized_decimal(lower_data_type) {
+        return Ok(decimal);
+    }
     let result = match lower_data_type {
         // Wren Definition Types
         "bool" | "boolean" => DataType::Boolean,
@@ -200,6 +204,29 @@ pub fn map_data_type(data_type: &str) -> Result<DataType> {
         }
     };
     Ok(result)
+}
+
+/// Parse `decimal(p)`, `decimal(p, s)` and the `numeric` / `bignumeric` spellings of the
+/// same into an Arrow `Decimal128`. A bare `decimal` keeps its default precision and scale
+/// in [`map_data_type`]. Returns `None` for anything else, including a precision above
+/// the 38 digits of `Decimal128` or a scale larger than the precision.
+fn parse_parameterized_decimal(lower_data_type: &str) -> Option<DataType> {
+    let args = ["decimal", "numeric", "bignumeric"]
+        .iter()
+        .find_map(|name| lower_data_type.strip_prefix(name))?
+        .trim()
+        .strip_prefix('(')?
+        .strip_suffix(')')?;
+    let mut parts = args.split(',').map(str::trim);
+    let precision: u8 = parts.next()?.parse().ok()?;
+    let scale: i8 = parts.next().map_or(Some(0), |s| s.parse().ok())?;
+    if parts.next().is_some()
+        || !(1..=DECIMAL128_MAX_PRECISION).contains(&precision)
+        || !(0..=precision as i8).contains(&scale)
+    {
+        return None;
+    }
+    Some(DataType::Decimal128(precision, scale))
 }
 
 pub fn get_coercion_type_signature(data_type: &DataType) -> Result<Coercion> {
@@ -507,6 +534,17 @@ mod test {
             ("inet", DataType::Utf8),
             ("unknown", DataType::Utf8),
             ("bignumeric", DataType::Decimal128(38, 10)),
+            ("decimal(12, 2)", DataType::Decimal128(12, 2)),
+            ("decimal(12,2)", DataType::Decimal128(12, 2)),
+            ("decimal(10)", DataType::Decimal128(10, 0)),
+            ("numeric(38, 38)", DataType::Decimal128(38, 38)),
+            ("bignumeric(20, 5)", DataType::Decimal128(20, 5)),
+            // out of range or malformed parameters are still not decimals
+            ("decimal(39, 2)", DataType::Utf8),
+            ("decimal(5, 6)", DataType::Utf8),
+            ("decimal(0)", DataType::Utf8),
+            ("decimal(10, 2, 1)", DataType::Utf8),
+            ("decimal(a, b)", DataType::Utf8),
             ("bytes", DataType::Binary),
             ("datetime", DataType::Timestamp(TimeUnit::Nanosecond, None)),
             ("float64", DataType::Float64),
