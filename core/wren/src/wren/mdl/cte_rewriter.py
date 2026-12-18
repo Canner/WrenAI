@@ -187,7 +187,17 @@ class CTERewriter:
                 schema_name = normalize_identifiers(
                     exp.to_identifier(name, quoted=True), dialect=self.dialect
                 ).name
-                self.schema.add_table(schema_name, cols, dialect=self.dialect)
+                # Column refs are unquoted before ``normalize_identifiers`` (see
+                # ``_collect_model_columns``), so key each column by the same
+                # unquoted fold. ``add_table`` alone leaves a name that is not a
+                # plain identifier (``Pallet.No``, ``a|B``) unfolded, and the
+                # folded ref (``pallet.no`` on Postgres) would never match it.
+                fold = self._qualification_dialect.normalize_identifier
+                folded_cols = {
+                    fold(exp.to_identifier(col_name, quoted=False)).name: col_type
+                    for col_name, col_type in cols.items()
+                }
+                self.schema.add_table(schema_name, folded_cols, dialect=self.dialect)
             self._col_orig_name[name] = orig
 
         # Flat union of every model's columns, for resolving *unqualified*
@@ -714,9 +724,15 @@ class CTERewriter:
                     for alias, _ in current.references:
                         source = current.sources[alias]
                         if column.name in self.schema.column_names(source):
+                            ident = column.this.copy()
+                            if exp.to_identifier(ident.name).quoted:
+                                # Not a plain identifier (``Pallet.No``): an
+                                # unquoted folded hint would not even parse, so
+                                # suggest the user's spelling, quoted.
+                                ident = exp.to_identifier(name, quoted=True)
                             candidates.append(
                                 exp.Column(
-                                    this=column.this.copy(),
+                                    this=ident,
                                     table=source.args["alias"].this.copy(),
                                 ).sql(dialect=self.dialect)
                             )
