@@ -384,6 +384,25 @@ def check_requirements(plan: Requirements, source: dict) -> list[str]:
     columns = {
         f"{t}.{c['name']}": c["type"] for t in allowed for c in models[t]["columns"]
     }
+    for name, metric in plan.metrics.items():
+        ratio = metric.ratio
+        if not ratio or ratio.numerator != "sum" or metric.numerator is not None:
+            continue
+        candidates = [
+            key
+            for key, b in plan.metrics.items()
+            if not b.ratio
+            and not b.numerator
+            and (b.grain, b.event_time, b.entity)
+            == (metric.grain, metric.event_time, metric.entity)
+            and b.filters == metric.filters
+            and ratio.numerator_field in b.required_fields
+            and ratio.denominator_field not in b.required_fields
+            and re.search(r"\bsum\b", b.description, re.I)
+        ]
+        if len(candidates) == 1:
+            metric.numerator = candidates[0]
+            repairs.append(f"{name}: bind matching numerator {metric.numerator}")
     # A missing base measure can require adding a key, which a metric-only patch
     # cannot do. Request a contract repair before freezing the dictionary.
     missing_bases = [

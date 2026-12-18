@@ -515,3 +515,17 @@ def test_missing_base_requires_contract_repair(draft_project):
     assert "standalone numerator" in errors[0]
     assert "validation_error" in ask.call_args_list[1].args[2]
     assert requirements.metrics["overtime_rate"].numerator == "overtime_hours"
+
+
+def test_infer_unique_same_grain_numerator(draft_project):
+    _, data, project = draft_project
+    _, source = gen.inputs(project)
+    req = gen.Requirements.model_validate(_contract(data))
+    req.metrics["overtime_hours"].description = "Sum of overtime hours"
+    req.metrics["overtime_rate"].numerator = None
+    gen.check_requirements(req, source)
+    assert req.metrics["overtime_rate"].numerator == "overtime_hours"
+    req.metrics["second"] = req.metrics["overtime_hours"].model_copy(deep=True)
+    req.metrics["overtime_rate"].numerator = None
+    with pytest.raises(ValueError, match="standalone numerator"):
+        gen.check_requirements(req, source)
