@@ -326,6 +326,20 @@ def check_sql(sql, measure, source):
         raise ValueError(f"Temporal: missing date range on {event}")
     expected = {p.signature() for p in simplify_predicates(measure.filters)}
     actual = {p.signature() for p in simplify_predicates(filters)}
+    if measure.average_field:
+        aggregates = list(tree.expressions[0].find_all(exp.AggFunc))
+        if len(aggregates) != 1 or not isinstance(aggregates[0], exp.Avg):
+            raise ValueError("Average requires one AVG aggregate")
+        operand = aggregates[0].this.unnest()
+        while isinstance(operand, exp.Cast):
+            operand = operand.this.unnest()
+        if _ref(operand, tables) != measure.average_field:
+            raise ValueError(f"Average must use {measure.average_field}")
+        actual.discard(
+            Predicate(
+                field=measure.average_field, scope="where", op="is_not_null"
+            ).signature()
+        )
     if measure.ratio and measure.ratio.denominator == "count_non_null":
         field = measure.ratio.denominator_field
         if any(

@@ -39,6 +39,7 @@ class Measure(BaseModel):
     filters: list[Predicate]
     numerator: str | None = None
     ratio: RatioBinding | None = None
+    average_field: str | None = None
     required_fields: list[str] = Field(min_length=1)
 
     @field_validator("filters", mode="before")
@@ -253,6 +254,16 @@ def _check_measure(m, plan, allowed, fields, columns, rules):
     event_type = columns[m.event_time]
     if not event_type.upper().startswith(("DATE", "TIMESTAMP")):
         raise ValueError("event_time must be a date or timestamp")
+    if m.average_field:
+        if m.ratio or m.average_field not in m.required_fields:
+            raise ValueError(
+                "AVG must reference a required physical field on a non-ratio measure"
+            )
+        m.filters = [
+            p
+            for p in m.filters
+            if not (p.field == m.average_field and p.op == "is_not_null")
+        ]
     m.filters = simplify_predicates(m.filters)
     for predicate in m.filters:
         predicate.check_evidence(columns, rules.values())
@@ -539,7 +550,14 @@ def check_requirements(plan: Requirements, source: dict) -> list[str]:
     draft = plan.model_dump(exclude={"coverage"})
     for metric in draft["metrics"].values():
         metric.pop("required_fields")
-        for field in ("grain", "event_time", "filters", "numerator", "ratio"):
+        for field in (
+            "grain",
+            "event_time",
+            "filters",
+            "numerator",
+            "ratio",
+            "average_field",
+        ):
             metric.pop(field)
         metric["sql"] = ""
     bindings = compile_bindings(draft, source)["entities"]

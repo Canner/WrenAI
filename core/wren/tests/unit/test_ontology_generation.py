@@ -529,3 +529,24 @@ def test_infer_unique_same_grain_numerator(draft_project):
     req.metrics["overtime_rate"].numerator = None
     with pytest.raises(ValueError, match="standalone numerator"):
         gen.check_requirements(req, source)
+
+
+def test_unambiguous_average_preserves_other_conditions(draft_project):
+    _, data, project = draft_project
+    _, source = gen.inputs(project)
+    raw = _contract(data)
+    source["rules"] = ["Only posted invoices. Average of recorded amount_usd."]
+    source["models"][
+        next(i for i, m in enumerate(source["models"]) if m["name"] == "invoices")
+    ]["columns"].append({"name": "status", "type": "TEXT"})
+    raw["metrics"]["gross_revenue"].update(
+        description="Average of recorded amount_usd",
+        filters=[
+            dict(scope="indicator", field="invoices.amount_usd", op="is_not_null"),
+            dict(scope="where", field="invoices.status", op="=", value="posted"),
+        ],
+    )
+    req, _ = gen._requirements(source, {}, "offline", Mock(return_value=raw), [])
+    metric = req.metrics["gross_revenue"]
+    assert metric.average_field == "invoices.amount_usd"
+    assert [p.field for p in metric.filters] == ["invoices.status"]

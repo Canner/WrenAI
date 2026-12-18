@@ -279,3 +279,20 @@ def test_bound_sum_operands_cannot_be_swapped():
         check_sql(query.replace("e.amount", "e.hours"), metric, SOURCE)
     with pytest.raises(ValueError, match="denominator"):
         check_sql(query.replace("e.hours", "e.amount"), metric, SOURCE)
+
+
+def test_average_ignores_only_its_own_non_null_guard():
+    measure = MEASURE.model_copy(update={"average_field": "events.amount"})
+    sql = SQL.replace(
+        "SUM(e.amount - COALESCE(a.total,0))", "ROUND(AVG(e.amount::numeric),2)"
+    )
+    check_sql(sql, measure, SOURCE)
+    check_sql(sql + " AND e.amount IS NOT NULL", measure, SOURCE)
+    for bad in [
+        sql + " AND u.name IS NOT NULL",
+        sql.replace("AVG(", "SUM("),
+        sql.replace("AVG(e.amount", "AVG(e.other"),
+        sql.replace("e.amount::numeric", "COALESCE(e.amount,0)"),
+    ]:
+        with pytest.raises(ValueError):
+            check_sql(bad, measure, SOURCE)

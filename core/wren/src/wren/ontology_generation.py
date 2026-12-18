@@ -161,7 +161,9 @@ Do not add extra non-null predicates on a recorded field already compared in the
 Include both operands' physical columns in required_fields. The top-level numerator
 on every ratio must reference the exact key of its standalone numerator metric.
 For base measures set numerator=null and ratio=null. Preserve the original units of
-standalone sums and counts. Do not use an indicator for AVG: AVG already ignores nulls.
+standalone sums and counts. For each arithmetic mean set average_field to its exact qualified value column.
+Omit it for all other metrics. AVG excludes missing inputs itself, so omit non-null
+tests on that value field. Never model an average as a conditional count.
 Reserve WHERE filters for the shared population. Use short descriptive snake_case keys. Do not generate
 transaction entities or redundant variants of the same metric. Define one filter per metric.
 For a reporting role bind the role holder directly on the assignment model as a separate entity.
@@ -213,6 +215,7 @@ sum. Never join raw many-side rows into a parent sum. Never use SUM(DISTINCT amo
 Start FROM the exact grain model. Apply :start and :end only to event_time.
 WHERE must contain exactly the date range, the (:entity IS NULL OR key = :entity) guard,
 and every scope=where predicate. Use IS NULL or IS NOT NULL for null tests.
+When average_field is set use AVG directly on that field. Do not impute missing data.
 Combine all scope=indicator predicates with AND in one SUM((condition)::int) in the projection only.
 For bound ratios use exactly the specified operands, e.g. ROUND(100.0 * numerator /
 NULLIF(denominator, 0), 2) for two-decimal percentages. Use COUNT(1) for count_all,
@@ -307,6 +310,7 @@ def _draft(requirements, sql):
                 "filters",
                 "numerator",
                 "ratio",
+                "average_field",
             }
         )
         metrics[name] = {**metric, "sql": query}

@@ -81,6 +81,19 @@ def normalize_requirements(raw, source):
                 if x not in ids or x in (key, event) or x in description
             ]
         metric["required_fields"] = list(dict.fromkeys(required))
+        if not metric.get("ratio") and not metric.get("average_field"):
+            operands = [
+                f
+                for f in metric["required_fields"]
+                if f in fields
+                and re.search(
+                    rf"\b(?:avg|mean|average)\s*(?:\(\s*|of\s+)?(?:recorded\s+)?(?:\w+\.)?{re.escape(f.split('.')[-1])}\b",
+                    description,
+                    re.I,
+                )
+            ]
+            if len(operands) == 1:
+                metric["average_field"] = operands[0]
         filters = metric.get("filters")
         if not isinstance(filters, list):
             continue
