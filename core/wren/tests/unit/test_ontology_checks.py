@@ -180,3 +180,30 @@ def test_simplify_only_conjunctive_filters():
     for conflict in [pred("<=", 3), pred("is_null"), pred("=", 7)]:
         with pytest.raises(ValueError, match="Contradictory"):
             simplify_predicates([*items, conflict])
+
+
+def indicator_sql(condition):
+    return SQL.replace("e.state='final' AND ", "").replace(
+        "SUM(e.amount - COALESCE(a.total,0))", f"SUM(({condition})::int)"
+    )
+
+
+def test_compound_indicator_is_one_conjunction():
+    measure = MEASURE.model_copy(
+        update={
+            "filters": [
+                Predicate(field="events.amount", op=">=", value=15, scope="indicator"),
+                Predicate(field="events.amount", op="is_not_null", scope="indicator"),
+            ]
+        }
+    )
+    query = indicator_sql("e.amount IS NOT NULL AND (e.amount >= 15)")
+    check_sql(query, measure, SOURCE)
+    for bad in [
+        query.replace(" AND (e.amount", " OR (e.amount"),
+        query.replace(">= 15", "> 15"),
+        query.replace(" AND (e.amount >= 15)", ")::int) + SUM((e.amount >= 15)"),
+        query.replace("e.amount IS NOT NULL", "e.state IS NOT NULL"),
+    ]:
+        with pytest.raises(ValueError):
+            check_sql(bad, measure, SOURCE)

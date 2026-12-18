@@ -206,7 +206,7 @@ sum. Never join raw many-side rows into a parent sum. Never use SUM(DISTINCT amo
 Start FROM the exact grain model. Apply :start and :end only to event_time.
 WHERE must contain exactly the date range, the (:entity IS NULL OR key = :entity) guard,
 and every scope=where predicate. Use IS NULL or IS NOT NULL for null tests.
-For each scope=indicator predicate use SUM((condition)::int) in the projection only.
+Combine all scope=indicator predicates with AND in one SUM((condition)::int) in the projection only.
 Do not put indicators in WHERE. Use COUNT(column) for a recorded-value denominator. Use direct uncast parameter and field references. Never filter on nullable labels. No other predicates,
 DISTINCT, CASE, FILTER or scalar subqueries. Protect denominators with NULLIF. Join only
 to declared parent keys, grouped child amounts, or assignment rows with both validity

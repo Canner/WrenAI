@@ -208,33 +208,23 @@ def _predicate(node, tables, scope):
 
 
 def _indicators(tree, tables):
+    """Require all indicator terms to be ANDed inside one aggregate."""
+    aggregate = None
     for node in tree.expressions[0].walk():
-        if not isinstance(
-            node,
-            (
-                *_OPS,
-                exp.Is,
-                exp.Like,
-                exp.In,
-                exp.Between,
-                exp.NullSafeEQ,
-                exp.NullSafeNEQ,
-            ),
-        ):
+        if not isinstance(node, (exp.Predicate, exp.And, exp.Or, exp.Not)):
             continue
-        term = node.parent if isinstance(node.parent, exp.Not) else node
-        while isinstance(term.parent, exp.Paren):
-            term = term.parent
-        cast = term.parent
-        if not (
-            isinstance(cast, exp.Cast)
-            and cast.to.is_type("int")
-            and isinstance(cast.parent, exp.Sum)
-        ):
+        cast = node.find_ancestor(exp.Cast)
+        if not (cast and cast.to.is_type("int") and isinstance(cast.parent, exp.Sum)):
             raise ValueError(
                 "Predicate: use SUM((condition)::int) for aggregate indicators"
             )
-        yield _predicate(term, tables, "indicator").signature()
+        if aggregate is not None:
+            if aggregate is not cast.parent:
+                raise ValueError("Predicate: combine indicators in one SUM with AND")
+            continue
+        aggregate = cast.parent
+        for term in _parts(cast.this, exp.And):
+            yield _predicate(term, tables, "indicator").signature()
 
 
 def check_sql(sql, measure, source):
