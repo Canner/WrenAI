@@ -490,6 +490,157 @@ class TestNullCast:
             "SELECT CAST(NULL AS LowCardinality(Nullable(String))) AS x"
         )
 
+    def test_null_cast_to_nothing_wraps_in_nullable(self):
+        # ClickHouse natively allows Nullable(Nothing).
+        assert _clickhouse("SELECT CAST(NULL AS Nothing) AS x") == (
+            "SELECT CAST(NULL AS Nullable(Nothing)) AS x"
+        )
+
+    @pytest.mark.parametrize(
+        ("sql", "expected"),
+        [
+            (
+                "SELECT CAST(NULL AS JSON) AS x",
+                "SELECT CAST(NULL AS Nullable(JSON)) AS x",
+            ),
+            (
+                "SELECT CAST(NULL AS SimpleAggregateFunction(sum, Int64)) AS x",
+                "SELECT CAST(NULL AS"
+                " Nullable(SimpleAggregateFunction(sum, Int64))) AS x",
+            ),
+        ],
+    )
+    def test_null_cast_wraps_nullable_semi_structured_and_simple_agg(
+        self, sql, expected
+    ):
+        assert _clickhouse(sql) == expected
+
+    def test_null_cast_wraps_json_and_simple_agg_through_cte_rewriter(self):
+        out_json = _rewrite("SELECT o_orderkey, CAST(NULL AS JSON) AS x FROM orders")
+        assert "CAST(NULL AS Nullable(JSON)) AS x" in out_json
+        out_agg = _rewrite(
+            "SELECT o_orderkey,"
+            " CAST(NULL AS SimpleAggregateFunction(sum, Int64)) AS x FROM orders"
+        )
+        assert "CAST(NULL AS Nullable(SimpleAggregateFunction(sum, Int64))) AS x" in (
+            out_agg
+        )
+
+    def test_null_cast_to_already_nullable_is_unchanged(self):
+        sql = "SELECT CAST(NULL AS Nullable(Tuple(Int32, String))) AS x"
+        assert _clickhouse(sql) == sql
+        assert _clickhouse("SELECT CAST(NULL AS Nullable(Int32)) AS x") == (
+            "SELECT CAST(NULL AS Nullable(Int32)) AS x"
+        )
+        assert (
+            _clickhouse("SELECT CAST(NULL AS LowCardinality(Nullable(String))) AS x")
+            == "SELECT CAST(NULL AS LowCardinality(Nullable(String))) AS x"
+        )
+
+    def test_null_cast_to_bare_low_cardinality_without_inner_type_is_unchanged(self):
+        ast = sqlglot.parse_one(
+            "SELECT CAST(NULL AS String) AS x", dialect="clickhouse"
+        )
+        cast = ast.find(sqlglot.exp.Cast)
+        cast.set(
+            "to",
+            sqlglot.exp.DataType(this=sqlglot.exp.DataType.Type.LOWCARDINALITY),
+        )
+        translate(ast)
+        assert not cast.args["to"].args.get("nullable")
+
+    def test_null_cast_to_low_cardinality_of_non_nullable_is_unchanged(self):
+        # Guards the code path only: ClickHouse accepts LowCardinality of scalars.
+        sql = "SELECT CAST(NULL AS LowCardinality(Array(String))) AS x"
+        assert _clickhouse(sql) == sql
+
+    @pytest.mark.parametrize(
+        ("sql", "expected"),
+        [
+            (
+                "SELECT CAST(NULL AS ARRAY<INT>) AS x",
+                "SELECT CAST(NULL AS Array(Int32)) AS x",
+            ),
+            (
+                "SELECT CAST(NULL AS MAP<VARCHAR, INT>) AS x",
+                "SELECT CAST(NULL AS Map(String, Int32)) AS x",
+            ),
+            (
+                "SELECT CAST(NULL AS AggregateFunction(sum, Int32)) AS x",
+                "SELECT CAST(NULL AS AggregateFunction(sum, Int32)) AS x",
+            ),
+            (
+                "SELECT CAST(NULL AS Nested(a Int32)) AS x",
+                "SELECT CAST(NULL AS Nested(a Int32)) AS x",
+            ),
+            # sqlglot upper-cases Variant's arguments, which ClickHouse rejects
+            # (Code 50). The test pins the missing wrapper, not the rendering.
+            (
+                "SELECT CAST(NULL AS Variant(Int32, String)) AS x",
+                "SELECT CAST(NULL AS VARIANT(INT32, STRING)) AS x",
+            ),
+            (
+                "SELECT CAST(NULL AS Dynamic) AS x",
+                "SELECT CAST(NULL AS Dynamic) AS x",
+            ),
+            (
+                "SELECT CAST(NULL AS Geometry) AS x",
+                "SELECT CAST(NULL AS GEOMETRY) AS x",
+            ),
+        ],
+    )
+    def test_null_cast_leaves_non_nullable_types_unrewritten(self, sql, expected):
+        """Option (b): leave non-nullable types unrewritten (no Code 43 or defaults)."""
+        out = _clickhouse(sql)
+        assert out == expected
+        assert "Nullable(" not in out
+
+    @pytest.mark.parametrize(
+        ("sql", "expected"),
+        [
+            (
+                "SELECT CAST(NULL AS STRUCT<a INT, b TEXT>) AS x",
+                "SELECT CAST(NULL AS Nullable(Tuple(a Int32, b String))) AS x",
+            ),
+            (
+                "SELECT CAST(NULL AS Tuple(Int32, String)) AS x",
+                "SELECT CAST(NULL AS Nullable(Tuple(Int32, String))) AS x",
+            ),
+            (
+                "SELECT CAST(NULL AS Point) AS x",
+                "SELECT CAST(NULL AS Nullable(Point)) AS x",
+            ),
+        ],
+    )
+    def test_null_cast_wraps_tuple_and_point(self, sql, expected):
+        # A bare Tuple/Point cannot hold NULL on any version (CANNOT_CONVERT_TYPE);
+        # Nullable(Tuple/Point) runs on 26.10.
+        assert _clickhouse(sql) == expected
+
+    def test_null_cast_wraps_tuple_through_cte_rewriter(self):
+        out = _rewrite(
+            "SELECT o_orderkey, CAST(NULL AS STRUCT<a INT, b TEXT>) AS x FROM orders"
+        )
+        assert "CAST(NULL AS Nullable(Tuple(a Int32, b String))) AS x" in out
+
+    @pytest.mark.parametrize(
+        ("sql", "expected_fragment"),
+        [
+            (
+                "SELECT o_orderkey, CAST(NULL AS ARRAY<INT>) AS x FROM orders",
+                "Array(Int32)",
+            ),
+            (
+                "SELECT o_orderkey, CAST(NULL AS MAP<VARCHAR, INT>) AS x FROM orders",
+                "Map(String, Int32)",
+            ),
+        ],
+    )
+    def test_null_cast_composite_through_cte_rewriter(self, sql, expected_fragment):
+        out = _rewrite(sql)
+        assert f"CAST(NULL AS {expected_fragment}) AS x" in out
+        assert "Nullable(" not in out
+
 
 class TestCorrelatedExists:
     def test_exists_becomes_a_null_safe_in(self):
