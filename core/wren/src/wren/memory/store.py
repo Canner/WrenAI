@@ -238,12 +238,12 @@ class MemoryStore:
                 item["vector"] = vec
 
             if replace:
-                if table_exists:
-                    self._db.drop_table(_SCHEMA_TABLE)
+                # Keep the live index available until the replacement is committed.
                 self._db.create_table(
                     _SCHEMA_TABLE,
                     items,
                     schema=self._schema_table_schema(),
+                    mode="overwrite",
                 )
             else:
                 if table_exists:
