@@ -142,6 +142,15 @@ impl Lineage {
                 continue;
             }
 
+            // Ensure calculated columns with no source columns (literal-only expressions)
+            // still have an entry in required_fields_map
+            if source_columns.is_empty() {
+                required_fields_map.entry(column.clone()).or_default();
+                relation_fields_map.entry(column.clone()).or_default();
+                required_dataset_topo.insert(column.clone(), Graph::new());
+                continue;
+            }
+
             let mut directed_graph: Graph<RelationNode, DatasetLink> = Graph::new();
             let root = RelationScope::root(
                 column_ref.dataset.name(),
