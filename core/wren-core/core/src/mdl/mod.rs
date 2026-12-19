@@ -4091,6 +4091,96 @@ mod test {
         Ok(())
     }
 
+    /// A calculated column whose expression reads no column (a literal) is
+    /// planned like any other calculated column instead of failing with
+    /// "Required fields not found".
+    #[tokio::test]
+    async fn test_calculated_column_with_constant_expression() -> Result<()> {
+        let manifest = ManifestBuilder::new()
+            .catalog("wren")
+            .schema("test")
+            .model(
+                ModelBuilder::new("customer")
+                    .table_reference("customer")
+                    .column(ColumnBuilder::new("c_custkey", "int").build())
+                    .column(ColumnBuilder::new("c_name", "string").build())
+                    .column(
+                        ColumnBuilder::new_calculated("channel", "string")
+                            .expression("'online'")
+                            .build(),
+                    )
+                    .primary_key("c_custkey")
+                    .build(),
+            )
+            .build();
+        let analyzed_mdl = Arc::new(AnalyzedWrenMDL::analyze(
+            manifest,
+            Arc::new(HashMap::default()),
+            Mode::Unparse,
+        )?);
+        for sql in [
+            "SELECT c_custkey, channel FROM customer",
+            "SELECT channel FROM customer",
+            "SELECT channel, count(*) FROM customer GROUP BY channel",
+        ] {
+            let actual = transform_sql_with_ctx(
+                &create_wren_ctx(None, None),
+                Arc::clone(&analyzed_mdl),
+                &[],
+                Arc::new(HashMap::new()),
+                sql,
+            )
+            .await?;
+            println!("{sql}\n=> {actual}");
+            assert_sql_valid_executable(&actual).await?;
+        }
+        Ok(())
+    }
+
+    /// Selecting only a literal calculated column must not plan an unrelated
+    /// non-calculated expression column (`display_name`) whose source column is
+    /// absent from the inferred source fields.
+    #[tokio::test]
+    async fn test_constant_calculated_column_ignores_unrelated_expression_column(
+    ) -> Result<()> {
+        let manifest = ManifestBuilder::new()
+            .catalog("wren")
+            .schema("test")
+            .model(
+                ModelBuilder::new("customer")
+                    .table_reference("customer")
+                    .column(ColumnBuilder::new("c_custkey", "int").build())
+                    .column(
+                        ColumnBuilder::new("display_name", "string")
+                            .expression("lower(raw_name)")
+                            .build(),
+                    )
+                    .column(
+                        ColumnBuilder::new_calculated("channel", "string")
+                            .expression("'online'")
+                            .build(),
+                    )
+                    .primary_key("c_custkey")
+                    .build(),
+            )
+            .build();
+        let analyzed_mdl = Arc::new(AnalyzedWrenMDL::analyze(
+            manifest,
+            Arc::new(HashMap::default()),
+            Mode::Unparse,
+        )?);
+        let actual = transform_sql_with_ctx(
+            &create_wren_ctx(None, None),
+            Arc::clone(&analyzed_mdl),
+            &[],
+            Arc::new(HashMap::new()),
+            "SELECT channel FROM customer",
+        )
+        .await?;
+        assert!(!actual.contains("raw_name"), "{actual}");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_rlac_on_to_many_calculated_field() -> Result<()> {
         let ctx = create_wren_ctx(None, None);

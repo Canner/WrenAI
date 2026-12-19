@@ -125,6 +125,28 @@ struct ModelPlanNodeBuilder {
 }
 
 impl ModelPlanNodeBuilder {
+    /// A plain physical column (no expression) the caller may read, used to scan
+    /// the source when no other source field is required. `None` if there is none.
+    fn row_retaining_column(&self, model: &Model) -> Result<Option<String>> {
+        for column in model.get_physical_columns(false) {
+            if column.is_calculated
+                || column.expression.as_ref().is_some_and(|e| !e.trim().is_empty())
+            {
+                continue;
+            }
+            let decision = self.access_control.column_access(
+                model.name(),
+                &column,
+                &self.properties,
+                Some(Arc::clone(&self.analyzed_wren_mdl)),
+            )?;
+            if !matches!(decision, ColumnAccessDecision::Deny { .. }) {
+                return Ok(Some(column.name().to_string()));
+            }
+        }
+        Ok(None)
+    }
+
     fn new(
         analyzed_wren_mdl: Arc<AnalyzedWrenMDL>,
         session_state: SessionStateRef,
@@ -360,35 +382,51 @@ impl ModelPlanNodeBuilder {
             .map(|c| c.iter().cloned().map(|c| c.expr).collect())
             .unwrap_or_default();
         let mut calculate_iter = self.required_calculation.iter();
-        let source_chain =
-            if !source_required_fields.is_empty() || required_fields.is_empty() {
-                if required_fields.is_empty() {
-                    source_required_fields.insert(
-                        0,
-                        // TODO: remove deprecated wildcard
-                        #[allow(deprecated)]
-                        Expr::Wildcard {
-                            qualifier: None,
-                            options: Box::new(WildcardOptions::default()),
-                        },
-                    );
+        // A model whose required columns read none of its source fields (only
+        // literal calculated columns) and need no calculation still scans its
+        // source, so every row is kept.
+        let source_chain = if !source_required_fields.is_empty()
+            || required_fields.is_empty()
+            || self.required_calculation.is_empty()
+        {
+            if source_required_fields.is_empty() && !required_fields.is_empty() {
+                // Only literal calculated columns are read: keep the source rows
+                // through one plain, accessible physical column. A wildcard would
+                // plan every non-calculated expression, even unrelated ones the
+                // query never reads.
+                if let Some(column) = self.row_retaining_column(&model)? {
+                    source_required_fields.push(Expr::Column(
+                        datafusion::common::Column::from_name(column),
+                    ));
                 }
-                RelationChain::source(
-                    source,
-                    source_required_fields,
-                    Arc::clone(&self.analyzed_wren_mdl),
-                    Arc::clone(&self.session_state),
-                    Arc::clone(&self.properties),
-                    Arc::clone(&self.access_control),
-                )?
-            } else {
-                let Some(first_calculation) = calculate_iter.next() else {
-                    return plan_err!("Calculation not found and no any required field");
-                };
-                Start(LogicalPlan::Extension(Extension {
-                    node: first_calculation.as_ref(),
-                }))
+            }
+            if required_fields.is_empty() || source_required_fields.is_empty() {
+                source_required_fields.insert(
+                    0,
+                    // TODO: remove deprecated wildcard
+                    #[allow(deprecated)]
+                    Expr::Wildcard {
+                        qualifier: None,
+                        options: Box::new(WildcardOptions::default()),
+                    },
+                );
+            }
+            RelationChain::source(
+                source,
+                source_required_fields,
+                Arc::clone(&self.analyzed_wren_mdl),
+                Arc::clone(&self.session_state),
+                Arc::clone(&self.properties),
+                Arc::clone(&self.access_control),
+            )?
+        } else {
+            let Some(first_calculation) = calculate_iter.next() else {
+                return plan_err!("Calculation not found and no any required field");
             };
+            Start(LogicalPlan::Extension(Extension {
+                node: first_calculation.as_ref(),
+            }))
+        };
 
         let mut relation_chain = RelationChain::with_chain_with_access_control(
             source_chain,
