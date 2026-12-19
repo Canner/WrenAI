@@ -82,13 +82,15 @@ _NOT_NULLABLE = frozenset(
 #   Point                     rej     rej     rej*             ok
 #   Geometry                  ok      ok      rej              rej
 #   JSON                      rej+    ok      ok               ok
-#   SimpleAggFn / Nothing /   ok      ok      ok               ok
-#     LowCard(T)
+#   SimpleAggFn / Nothing     ok      ok      ok               ok
 #
 # * On 26.4, Tuple and Point require ``allow_experimental_nullable_tuple_type = 1``.
 # + From the v24.3 source (JSON is the experimental ``Object`` type there, which
 #   cannot be inside ``Nullable``), not from a server run. A bare ``Object`` has
 #   no NULL either, so wrapping is not worse.
+# Note: ``LowCardinality(T)`` is omitted from the table above because ClickHouse
+# rejects ``Nullable(LowCardinality(T))``; ``_null_cast`` emits the inner form
+# ``LowCardinality(Nullable(T))`` instead when ``T`` allows it.
 #
 # ``translate()`` has no server version metadata, so each type gets the form that
 # fails on the fewest versions. Tuple and Point keep ``Nullable(...)``: the bare
