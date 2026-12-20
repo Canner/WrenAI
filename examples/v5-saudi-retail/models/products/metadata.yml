@@ -1,0 +1,35 @@
+name: products
+properties:
+  description: "Product catalogue (المنتجات), one row per product, with bilingual names and categories and the shelf price in SAR excluding VAT."
+table_reference:
+  catalog: saudi_retail
+  schema: main
+  table: products
+primary_key: product_id
+columns:
+  - name: product_id
+    type: INTEGER
+    not_null: true
+    is_primary_key: true
+    properties:
+      description: "Unique product identifier."
+  - name: product_name_en
+    type: VARCHAR
+    properties:
+      description: "Product name in English, e.g. Sukkari dates 1kg."
+  - name: product_name_ar
+    type: VARCHAR
+    properties:
+      description: "Product name in Arabic, e.g. تمر سكري ١ كجم."
+  - name: category_en
+    type: VARCHAR
+    properties:
+      description: "Category in English: Dates, Coffee & Tea, Pantry, Dairy, Fresh Meat, Bakery, Beverages, Home & Gifts, Household."
+  - name: category_ar
+    type: VARCHAR
+    properties:
+      description: "Category in Arabic (الفئة): تمور، قهوة وشاي، مواد غذائية، ألبان، لحوم طازجة، مخبوزات، مشروبات، منزل وهدايا، منظفات."
+  - name: unit_price_sar
+    type: DECIMAL
+    properties:
+      description: "List price per unit in Saudi riyals (SAR), excluding 15% VAT."

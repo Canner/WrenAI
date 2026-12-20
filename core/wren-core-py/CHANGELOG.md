@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.0](https://github.com/Canner/WrenAI/compare/wren-core-py-v0.8.3...wren-core-py-v0.9.0) (2026-12-17)
+
+
+### Miscellaneous Chores
+
+* **wren-core-py:** Synchronize wren-rust-core versions
+
 ## [0.8.3](https://github.com/Canner/WrenAI/compare/wren-core-py-v0.8.2...wren-core-py-v0.8.3) (2026-11-25)
 
 

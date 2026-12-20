@@ -73,6 +73,13 @@ over:
 pip install wren-langchain
 ```
 
+The example above and the demos use an OpenAI model. Install its LangChain
+integration in the same environment and set `OPENAI_API_KEY` in your shell:
+
+```bash
+pip install langchain-openai
+```
+
 ## What you get
 
 `WrenToolkit.from_project(path)` exposes:

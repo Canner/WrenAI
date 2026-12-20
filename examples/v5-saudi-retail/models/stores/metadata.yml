@@ -1,0 +1,47 @@
+name: stores
+properties:
+  description: "One row per Nakheel Market store in Saudi Arabia (الفروع). Names, cities and regions are stored in both English (_en) and Arabic (_ar)."
+table_reference:
+  catalog: saudi_retail
+  schema: main
+  table: stores
+primary_key: store_id
+columns:
+  - name: store_id
+    type: INTEGER
+    not_null: true
+    is_primary_key: true
+    properties:
+      description: "Unique store identifier."
+  - name: store_name_en
+    type: VARCHAR
+    properties:
+      description: "Store (branch) name in English, usually the district, e.g. Olaya."
+  - name: store_name_ar
+    type: VARCHAR
+    properties:
+      description: "Store (branch) name in Arabic, e.g. العليا."
+  - name: city_en
+    type: VARCHAR
+    properties:
+      description: "City in English: Riyadh, Jeddah, Makkah, Madinah, Dammam, Al Khobar, Abha, Buraydah, Tabuk."
+  - name: city_ar
+    type: VARCHAR
+    properties:
+      description: "City in Arabic (المدينة), e.g. الرياض، جدة، مكة المكرمة."
+  - name: region_en
+    type: VARCHAR
+    properties:
+      description: "Administrative region in English: Riyadh, Makkah, Madinah, Eastern, Asir, Qassim, Tabuk."
+  - name: region_ar
+    type: VARCHAR
+    properties:
+      description: "Administrative region in Arabic (المنطقة), e.g. منطقة الرياض، المنطقة الشرقية."
+  - name: store_format
+    type: VARCHAR
+    properties:
+      description: "Store format: hypermarket (هايبر ماركت), supermarket (سوبر ماركت) or express (إكسبرس). Express stores have no online channel."
+  - name: opened_on
+    type: DATE
+    properties:
+      description: "Date the store opened. Stores opened during 2025 or later have partial-year sales."

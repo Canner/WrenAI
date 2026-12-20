@@ -1,0 +1,71 @@
+name: sales_lines
+properties:
+  description: "One row per product line on a receipt (بنود المبيعات) for calendar year 2025. A receipt (sale_id) has one or more lines. All money is in SAR; net_sar excludes VAT, total_sar includes 15% VAT."
+table_reference:
+  catalog: saudi_retail
+  schema: main
+  table: sales_lines
+primary_key: line_id
+columns:
+  - name: line_id
+    type: INTEGER
+    not_null: true
+    is_primary_key: true
+    properties:
+      description: "Unique sales line identifier."
+  - name: sale_id
+    type: INTEGER
+    not_null: true
+    properties:
+      description: "Receipt / basket identifier (رقم الفاتورة). Count DISTINCT sale_id for number of transactions."
+  - name: sale_date
+    type: DATE
+    not_null: true
+    properties:
+      description: "Gregorian date of the sale. Saudi weekend is Friday and Saturday."
+  - name: store_id
+    type: INTEGER
+    not_null: true
+    properties:
+      description: "Store where the sale happened (for online orders, the fulfilling store)."
+  - name: customer_id
+    type: INTEGER
+    properties:
+      description: "Loyalty member on the receipt. NULL means a walk-in (non-member) sale, not missing data."
+  - name: product_id
+    type: INTEGER
+    not_null: true
+    properties:
+      description: "Product sold."
+  - name: quantity
+    type: INTEGER
+    properties:
+      description: "Units sold on this line."
+  - name: gross_sar
+    type: DECIMAL
+    properties:
+      description: "Line value before discount, SAR excluding VAT (unit price × quantity)."
+  - name: discount_sar
+    type: DECIMAL
+    properties:
+      description: "Promotional discount, SAR excluding VAT. Non-zero mainly during White Friday."
+  - name: net_sar
+    type: DECIMAL
+    properties:
+      description: "Net sales (صافي المبيعات): gross_sar − discount_sar, SAR excluding VAT. Default revenue measure."
+  - name: vat_sar
+    type: DECIMAL
+    properties:
+      description: "Output VAT at 15% of net_sar (ضريبة القيمة المضافة), reported to ZATCA."
+  - name: total_sar
+    type: DECIMAL
+    properties:
+      description: "Amount paid by the customer: net_sar + vat_sar (SAR including VAT)."
+  - name: channel
+    type: VARCHAR
+    properties:
+      description: "Sales channel: in_store (داخل الفرع) or online (أونلاين)."
+  - name: payment_method
+    type: VARCHAR
+    properties:
+      description: "Payment method: mada (مدى, Saudi debit network), apple_pay, visa_mastercard, cash (نقدي), bnpl (buy-now-pay-later such as Tabby or Tamara)."

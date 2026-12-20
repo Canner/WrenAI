@@ -92,6 +92,24 @@ def test_dry_plan_calculated_field(duckdb_engine: WrenEngine) -> None:
     assert "concat" in sql.lower() or "||" in sql.lower()
 
 
+@pytest.mark.parametrize("suffix", [";", "; -- note", "; /* note */", " ;\n-- note\n"])
+def test_dry_plan_accepts_comment_after_terminating_semicolon(
+    duckdb_engine: WrenEngine, suffix: str
+) -> None:
+    sql = 'SELECT o_orderkey FROM "orders" LIMIT 1'
+    assert duckdb_engine.dry_plan(sql + suffix) == duckdb_engine.dry_plan(sql)
+
+
+def test_dry_plan_still_blocks_statement_after_semicolon(
+    duckdb_engine: WrenEngine,
+) -> None:
+    with pytest.raises(WrenError) as exc_info:
+        duckdb_engine.dry_plan(
+            'SELECT o_orderkey FROM "orders"; DROP TABLE orders; -- x'
+        )
+    assert exc_info.value.error_code == ErrorCode.BLOCKED_STATEMENT
+
+
 def test_dry_plan_invalid_sql_raises(duckdb_engine: WrenEngine) -> None:
     with pytest.raises(WrenError):
         duckdb_engine.dry_plan("SELECT * FROM not_a_model_in_manifest")

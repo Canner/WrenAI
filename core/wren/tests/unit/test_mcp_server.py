@@ -558,3 +558,109 @@ def test_query_cube_order_by_bad_spec_is_readable():
             order_by=["", "total_revenue:desc"],
             sql_only=True,
         )
+
+
+# ── serve mcp never reads files, strict or not ──────────────────────────────
+
+
+def _serve_tool(tmp_path, monkeypatch, name: str, *flags: str):
+    """Run ``wren serve mcp`` up to the transport and return one tool handler."""
+    duckdb = pytest.importorskip("duckdb")
+    import json  # noqa: PLC0415
+
+    from typer.testing import CliRunner  # noqa: PLC0415
+
+    import wren.mcp_server as mcp_server  # noqa: PLC0415
+    from wren.cli import app  # noqa: PLC0415
+
+    project = tmp_path / "project"
+    (project / "target").mkdir(parents=True)
+    (project / "wren_project.yml").write_text("schema_version: 5\n")
+    db_dir = tmp_path / "db"
+    db_dir.mkdir()
+    con = duckdb.connect(str(db_dir / "t.duckdb"))
+    con.execute("CREATE TABLE orders AS SELECT 1 AS o_orderkey")
+    con.execute("CREATE TABLE raw_events AS SELECT 'outside-mdl' AS note")
+    con.execute("CREATE SCHEMA other")
+    con.execute("CREATE TABLE other.orders AS SELECT 999 AS o_orderkey")
+    con.close()
+    manifest = {
+        "catalog": "wren",
+        "schema": "public",
+        "dataSource": "DUCKDB",
+        "models": [
+            {
+                "name": "orders",
+                "tableReference": {"catalog": "t", "schema": "main", "table": "orders"},
+                "columns": [{"name": "o_orderkey", "type": "integer"}],
+                "primaryKey": "o_orderkey",
+            }
+        ],
+    }
+    (project / "target" / "mdl.json").write_text(json.dumps(manifest))
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "profiles.yml").write_text(
+        "active: local\nprofiles:\n  local:\n    datasource: duckdb\n"
+        f"    url: {db_dir}\n    format: duckdb\n"
+    )
+    monkeypatch.setattr("wren.cli._WREN_HOME", home)
+    monkeypatch.setattr("wren.profile._WREN_HOME", home)
+    monkeypatch.setattr("wren.profile._PROFILES_FILE", home / "profiles.yml")
+
+    captured = {}
+    monkeypatch.setattr(
+        mcp_server, "run_server", lambda ctx, **_: captured.update(ctx=ctx)
+    )
+    result = CliRunner().invoke(
+        app, ["serve", "mcp", "--project", str(project), "--quiet", *flags]
+    )
+    assert result.exit_code == 0, result.output
+    return _get_tool(build_server(captured["ctx"]), name)
+
+
+_FILE_READS = [
+    "SELECT o.o_orderkey, s.* FROM orders o, read_csv('{path}') s",
+    "SELECT o_orderkey, (SELECT content FROM read_text('{path}')) c FROM orders",
+    "SELECT * FROM orders o, '{path}' s",
+    "SELECT * FROM orders o, query('SELECT * FROM read_csv(''{path}'')') s",
+]
+
+
+@pytest.mark.parametrize("template", _FILE_READS)
+def test_serve_mcp_run_sql_refuses_file_reads_by_default(
+    tmp_path, monkeypatch, template
+):
+    secret = tmp_path / "secret.csv"
+    secret.write_text("k,v\napi_key,MARKER-7f3a91\n")
+    run_sql = _serve_tool(tmp_path, monkeypatch, "run_sql")
+
+    with pytest.raises(Exception) as raised:
+        run_sql(template.format(path=secret))
+
+    assert "is not allowed" in str(raised.value)
+    assert "MARKER-7f3a91" not in str(raised.value)
+    assert run_sql("SELECT * FROM orders")["rows"] == [{"o_orderkey": 1}]
+
+
+def test_serve_mcp_dry_run_refuses_file_reads_by_default(tmp_path, monkeypatch):
+    dry_run = _serve_tool(tmp_path, monkeypatch, "dry_run")
+    with pytest.raises(Exception, match="is not allowed"):
+        dry_run("SELECT * FROM orders o, read_csv('/etc/passwd') s")
+
+
+_NON_MDL_TABLE = "SELECT o.o_orderkey, r.note FROM orders o, t.main.raw_events r"
+
+
+def test_serve_mcp_default_still_reads_tables_outside_the_mdl(tmp_path, monkeypatch):
+    run_sql = _serve_tool(tmp_path, monkeypatch, "run_sql")
+    assert run_sql(_NON_MDL_TABLE)["rows"] == [{"o_orderkey": 1, "note": "outside-mdl"}]
+
+
+def test_serve_mcp_strict_refuses_tables_outside_the_mdl(tmp_path, monkeypatch):
+    run_sql = _serve_tool(tmp_path, monkeypatch, "run_sql", "--strict")
+    with pytest.raises(Exception, match="Qualified table name"):
+        run_sql(_NON_MDL_TABLE)
+    with pytest.raises(Exception, match="Qualified table name"):
+        run_sql("SELECT * FROM t.other.orders")
+    assert run_sql("SELECT * FROM orders")["rows"] == [{"o_orderkey": 1}]

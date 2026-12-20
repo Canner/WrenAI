@@ -215,6 +215,109 @@ class TestPostgres(WrenQueryTestSuite):
                 yield e
 
 
+# Two 43-byte columns that differ only in their last byte. Read through a
+# relationship column not named after its model, each is renamed with the
+# relation's alias in the generated SQL, and PostgreSQL truncates identifiers
+# past 63 bytes.
+_LONG_COLUMN_PREFIX = "reading_recorded_by_the_sensor_at_station_"
+_LONG_COLUMNS = (f"{_LONG_COLUMN_PREFIX}1", f"{_LONG_COLUMN_PREFIX}2")
+assert all(len(c.encode()) == 43 for c in _LONG_COLUMNS)
+
+
+def _relation_column_alias_manifest() -> dict:
+    return {
+        "catalog": "wren",
+        "schema": "public",
+        "models": [
+            {
+                "name": "visit",
+                "tableReference": {"schema": _SCHEMA, "table": "visit"},
+                "columns": [
+                    {"name": "visit_id", "type": "integer"},
+                    {"name": "station_id", "type": "integer"},
+                    {
+                        "name": "site",
+                        "type": "station",
+                        "relationship": "visit_station",
+                    },
+                    {
+                        "name": "first_reading",
+                        "type": "integer",
+                        "isCalculated": True,
+                        "expression": f"site.{_LONG_COLUMNS[0]}",
+                    },
+                    {
+                        "name": "second_reading",
+                        "type": "integer",
+                        "isCalculated": True,
+                        "expression": f"site.{_LONG_COLUMNS[1]}",
+                    },
+                ],
+                "primaryKey": "visit_id",
+            },
+            {
+                "name": "station",
+                "tableReference": {"schema": _SCHEMA, "table": "station"},
+                "columns": [
+                    {"name": "station_id", "type": "integer"},
+                    {"name": _LONG_COLUMNS[0], "type": "integer"},
+                    {"name": _LONG_COLUMNS[1], "type": "integer"},
+                ],
+                "primaryKey": "station_id",
+            },
+        ],
+        "relationships": [
+            {
+                "name": "visit_station",
+                "models": ["visit", "station"],
+                "joinType": "many_to_one",
+                "condition": "visit.station_id = station.station_id",
+            }
+        ],
+    }
+
+
+class TestPostgresRelationColumnAlias:
+    """Columns read through a relationship alias stay distinct in PostgreSQL."""
+
+    @pytest.fixture(scope="class")
+    def engine(self) -> WrenEngine:
+        with PostgresContainer("postgres:16") as pg:
+            url = pg.get_connection_url().replace("+psycopg2", "")
+            with psycopg.connect(url) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "CREATE TABLE visit (visit_id INTEGER PRIMARY KEY, "
+                        "station_id INTEGER NOT NULL)"
+                    )
+                    cur.execute(
+                        "CREATE TABLE station (station_id INTEGER PRIMARY KEY, "
+                        f"{_LONG_COLUMNS[0]} INTEGER, {_LONG_COLUMNS[1]} INTEGER)"
+                    )
+                    cur.execute("INSERT INTO visit VALUES (1, 7)")
+                    cur.execute("INSERT INTO station VALUES (7, 10, 20)")
+            parsed = urlparse(url)
+            conn_info = {
+                "host": parsed.hostname,
+                "port": parsed.port,
+                "database": parsed.path.lstrip("/"),
+                "user": parsed.username,
+                "password": parsed.password,
+            }
+            manifest_str = base64.b64encode(
+                orjson.dumps(_relation_column_alias_manifest())
+            ).decode()
+            with WrenEngine(
+                manifest_str, DataSource.postgres, conn_info, fallback=False
+            ) as e:
+                yield e
+
+    def test_long_columns_differing_in_last_byte(self, engine: WrenEngine) -> None:
+        result = engine.query("SELECT first_reading, second_reading FROM visit")
+
+        assert result.to_pylist() == [{"first_reading": 10, "second_reading": 20}]
+
+
 # ---------------------------------------------------------------------------
 # Direct PostgresConnector type-coverage tests (no MDL / engine layer)
 # ---------------------------------------------------------------------------
@@ -540,3 +643,83 @@ class TestPostgresConnectorTransactionRecovery:
 
         result = connector.query("SELECT count(*) AS n FROM recovery")
         assert result.column("n").to_pylist() == [2]
+
+
+class TestPostgresMixedCaseModelBinding:
+    """Every spelling of a mixed-case model reads the model, not a physical
+    table whose name happens to match one of the spellings.
+
+    Postgres folds an unquoted name to lower case and keeps a quoted one, so
+    ``"Orders"`` and ``orders`` are two relations there. The model reads
+    ``mdl_orders``; the two decoy tables hold rows the model never exposes.
+    """
+
+    manifest = {
+        "catalog": "wren",
+        "schema": _SCHEMA,
+        "dataSource": "POSTGRES",
+        "models": [
+            {
+                "name": "Orders",
+                "tableReference": {"schema": _SCHEMA, "table": "mdl_orders"},
+                "columns": [
+                    {"name": "id", "type": "integer"},
+                    {"name": "label", "type": "varchar"},
+                ],
+            }
+        ],
+    }
+
+    @pytest.fixture(scope="class")
+    def engine(self):
+        from wren.config import WrenConfig  # noqa: PLC0415
+
+        with PostgresContainer("postgres:16") as pg:
+            url = pg.get_connection_url().replace("+psycopg2", "")
+            with psycopg.connect(url) as setup:
+                for table, row in (
+                    ("mdl_orders", "(1, 'model')"),
+                    ("orders", "(1, 'decoy')"),
+                    ('"Orders"', "(1, 'decoy')"),
+                ):
+                    setup.execute(f"CREATE TABLE {table} (id integer, label text)")
+                    setup.execute(f"INSERT INTO {table} VALUES {row}")
+                setup.commit()
+
+            parsed = urlparse(url)
+            conn_info = {
+                "host": parsed.hostname,
+                "port": parsed.port,
+                "database": parsed.path.lstrip("/"),
+                "user": parsed.username,
+                "password": parsed.password,
+            }
+            manifest_str = base64.b64encode(orjson.dumps(self.manifest)).decode()
+            with WrenEngine(
+                manifest_str,
+                DataSource.postgres,
+                conn_info,
+                fallback=False,
+                config=WrenConfig(strict_mode=True),
+            ) as e:
+                yield e
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            'SELECT label FROM "Orders"',
+            "SELECT label FROM orders",
+            'SELECT a.label, b.label AS other FROM "Orders" a JOIN orders b ON a.id = b.id',
+            'SELECT a.label, b.label AS other FROM orders a JOIN "Orders" b ON a.id = b.id',
+            'SELECT label FROM "Orders" UNION ALL SELECT orders.label FROM orders',
+            'SELECT label FROM orders WHERE label IN (SELECT label FROM "Orders")',
+            'SELECT label FROM "Orders" UNION ALL SELECT x.label FROM ('
+            "WITH \"Orders\" AS (SELECT 'decoy' AS label) SELECT label FROM orders n) x",
+        ],
+    )
+    def test_reads_only_the_model(self, engine: WrenEngine, sql: str) -> None:
+        result = engine.query(sql)
+
+        assert result.num_rows > 0
+        values = {v for column in result.columns for v in column.to_pylist()}
+        assert values == {"model"}

@@ -8,6 +8,7 @@ import os
 import shlex
 import shutil
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Annotated, Optional
 
@@ -43,7 +44,11 @@ def _mdl_is_stale(project: Path, mdl_path: Path) -> bool:
 
 
 def _serve_args(
-    project: Path, profile: str | None, allow_write: bool, no_connect: bool
+    project: Path,
+    profile: str | None,
+    allow_write: bool,
+    no_connect: bool,
+    strict: bool = False,
 ) -> list[str]:
     """Reconstruct the stdio `serve mcp` args for a client config."""
     args = ["serve", "mcp", "--project", str(project)]
@@ -53,6 +58,8 @@ def _serve_args(
         args.append("--allow-write")
     if no_connect:
         args.append("--no-connect")
+    if strict:
+        args.append("--strict")
     return args
 
 
@@ -65,6 +72,7 @@ def _print_connection_help(
     profile: str | None,
     allow_write: bool,
     no_connect: bool,
+    strict: bool = False,
 ) -> None:
     """Print client-registration guidance.
 
@@ -96,7 +104,7 @@ def _print_connection_help(
         echo("")
         echo(" Press Ctrl+C to stop.")
     else:
-        args = _serve_args(project, profile, allow_write, no_connect)
+        args = _serve_args(project, profile, allow_write, no_connect, strict)
         # Shell-quote every token so paths with spaces stay copy-pasteable.
         cmd = " ".join(shlex.quote(t) for t in [wren_cmd, *args])
         env_flag = f" -e {shlex.quote('WREN_HOME=' + wren_home)}" if wren_home else ""
@@ -149,6 +157,13 @@ def serve_mcp(
             help="Transpile-only mode: disable run_sql, dry_run, and query_cube.",
         ),
     ] = False,
+    strict: Annotated[
+        bool,
+        typer.Option(
+            "--strict",
+            help="Reject queries that name a table outside the MDL.",
+        ),
+    ] = False,
     service_config: Annotated[
         Optional[Path],
         typer.Option(
@@ -185,11 +200,12 @@ def serve_mcp(
             transport != "stdio"
             or allow_write
             or no_connect
+            or strict
             or agent_profile is None
             or runtime is None
         ):
             typer.echo(
-                "Governed mode requires stdio, --agent-profile and --runtime; writes and no-connect are unsupported.",
+                "Governed mode requires stdio, --agent-profile and --runtime; writes, no-connect and --strict are unsupported.",
                 err=True,
             )
             raise typer.Exit(1)
@@ -286,6 +302,12 @@ def serve_mcp(
         str(mdl_path), connection_info, None, conn_required=not no_connect
     )
     atexit.register(lambda: engine.close() if hasattr(engine, "close") else None)
+    # The SQL comes from an agent, so file and network readers are always off.
+    engine._config = replace(
+        engine._config,
+        deny_data_readers=True,
+        strict_mode=strict or engine._config.strict_mode,
+    )
 
     from wren.mcp_server import ServeContext, run_server  # noqa: PLC0415
 
@@ -304,6 +326,7 @@ def serve_mcp(
             profile=profile,
             allow_write=allow_write,
             no_connect=no_connect,
+            strict=strict,
         )
     run_server(ctx, transport=transport, host=host, port=port)
 

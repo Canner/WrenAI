@@ -1,0 +1,36 @@
+name: sales_metrics
+base_object: sales_lines
+measures:
+  - name: net_sales_sar
+    expression: SUM(net_sar)
+    type: DOUBLE
+  - name: total_vat_sar
+    expression: SUM(vat_sar)
+    type: DOUBLE
+  - name: total_paid_sar
+    expression: SUM(total_sar)
+    type: DOUBLE
+  - name: total_discount_sar
+    expression: SUM(discount_sar)
+    type: DOUBLE
+  - name: units_sold
+    expression: SUM(quantity)
+    type: BIGINT
+  - name: transactions
+    expression: COUNT(DISTINCT sale_id)
+    type: BIGINT
+dimensions:
+  - name: sale_date
+    expression: sale_date
+    type: DATE
+  - name: store_id
+    expression: store_id
+    type: INTEGER
+  - name: channel
+    expression: channel
+    type: VARCHAR
+  - name: payment_method
+    expression: payment_method
+    type: VARCHAR
+properties:
+  description: "Core retail KPIs (مؤشرات المبيعات) in SAR: net sales excl. VAT, VAT, amount paid incl. VAT, discounts, units and transaction count, by day, store, channel and payment method."

@@ -16,6 +16,7 @@ from functools import lru_cache
 from typing import Iterable
 
 from sqlglot import exp, parse_one
+from sqlglot.dialects.dialect import Dialect
 from sqlglot.errors import SqlglotError
 
 from wren.config import WrenConfig
@@ -114,6 +115,21 @@ _DATA_READER_NAMES: frozenset[str] = frozenset(
         "iceberg_snapshots",
         # generic external fetch
         "url",
+        # duckdb: run a SQL string / scan a table named by a string, which
+        # hides a reader or a file path from the AST
+        "query",
+        "query_table",
+        # postgres: the same, as XML — run a SQL string or dump a table,
+        # schema or database named by a string
+        "query_to_xml",
+        "query_to_xml_and_xmlschema",
+        "table_to_xml",
+        "table_to_xml_and_xmlschema",
+        "schema_to_xml",
+        "schema_to_xml_and_xmlschema",
+        "database_to_xml",
+        "database_to_xml_and_xmlschema",
+        "cursor_to_xml",
     }
 )
 
@@ -293,6 +309,7 @@ def validate_sql_policy(
     ast: exp.Expression,
     model_names: set[str],
     config: WrenConfig,
+    dialect: str | None = None,
 ) -> None:
     """Raise ``WrenError`` if the SQL violates strict-mode policies.
 
@@ -304,47 +321,118 @@ def validate_sql_policy(
         Set of model names defined in the MDL manifest.
     config:
         Wren configuration with strict_mode and denied_functions settings.
+    dialect:
+        sqlglot dialect the query was parsed in. Decides whether a CTE may
+        name itself without ``WITH RECURSIVE``.
     """
     # Always on, independent of strict mode: strict mode governs *which tables*
     # may be named, not *what may be done to them*.
     validate_read_only_ast(ast)
 
-    if config.strict_mode:
+    if config.strict_mode or config.deny_data_readers:
         # Data-reading TVFs (read_csv / dblink / postgres_scan / ...) are
         # blocked in EVERY position first (issue #2409 section C) so a reader
         # smuggled into a projection or subquery can't slip past the
         # source-only table scan below.
         _check_data_readers(ast)
-        _check_tables(ast, model_names, config.allowed_source_functions)
+    if config.strict_mode:
+        _check_tables(ast, model_names, config.allowed_source_functions, dialect)
+    elif config.deny_data_readers:
+        _check_file_tables(ast, model_names, dialect)
     if config.denied_functions:
         _check_functions(ast, config.denied_functions)
 
 
-def _visible_cte_names(node: exp.Expression) -> set[str]:
-    """Return CTE names visible at *node*'s scope by walking up the AST."""
+def _folded_name(identifier: exp.Expression, dialect: str | None) -> str:
+    """Return an identifier's name as *dialect* compares it.
+
+    A quoted identifier keeps its case where the database does, so
+    ``"Sales"`` and ``sales`` are two names in Postgres and one in DuckDB.
+    """
+    if not isinstance(identifier, exp.Identifier):
+        return str(identifier).lower()
+    try:
+        rules = Dialect.get_or_raise(dialect)
+    except ValueError:
+        rules = Dialect()
+    return rules.normalize_identifier(identifier.copy()).name
+
+
+# Dialects where a CTE that names itself is recursive without the keyword.
+# Elsewhere such a reference binds to a physical relation of that name.
+_IMPLICIT_RECURSION_DIALECTS = frozenset({"tsql", "oracle", "snowflake"})
+
+
+def _visible_cte_names(node: exp.Expression, dialect: str | None = None) -> set[str]:
+    """Return CTE names visible at *node*'s scope by walking up the AST.
+
+    Inside a CTE's own definition only the CTEs declared before it are in
+    scope (all of them under ``WITH RECURSIVE``), plus the CTE itself in a
+    dialect with implicit recursion. Otherwise the CTE's own name, or a later
+    sibling's, binds to a physical relation of that name.
+    """
+    own_name_in_scope = dialect in _IMPLICIT_RECURSION_DIALECTS
     names: set[str] = set()
-    cursor = node.parent
+    child, cursor = node, node.parent
+    enclosing_cte = None
     while cursor is not None:
-        # A WITH clause is visible to its parent SELECT and siblings.
+        if isinstance(cursor, exp.CTE):
+            enclosing_cte = cursor
         with_clause = cursor.args.get("with_") if hasattr(cursor, "args") else None
         if isinstance(with_clause, exp.With):
-            for cte in with_clause.expressions:
+            ctes = with_clause.expressions
+            if child is with_clause and not with_clause.args.get("recursive"):
+                position = next(
+                    (i for i, cte in enumerate(ctes) if cte is enclosing_cte), 0
+                )
+                ctes = ctes[: position + own_name_in_scope]
+            for cte in ctes:
                 alias = cte.args.get("alias")
                 if alias:
-                    cte_name = (
-                        alias.this.name
-                        if isinstance(alias.this, exp.Identifier)
-                        else str(alias.this)
-                    )
-                    names.add(cte_name.lower())
-        cursor = cursor.parent
+                    names.add(_folded_name(alias.this, dialect))
+        child, cursor = cursor, cursor.parent
     return names
+
+
+# A table name carrying one of these is a file path or URL, not a relation:
+# DuckDB reads ``FROM 'dir/file.csv'`` and ``FROM "s3://bucket/file.parquet"``
+# straight from disk or the network.
+_FILE_TABLE_CHARS = frozenset("./\\:")
+
+
+def _check_file_tables(
+    ast: exp.Expression, model_names: set[str], dialect: str | None = None
+) -> None:
+    """Block table names that are file paths or URLs, outside strict mode.
+
+    Strict mode needs no such check: there every table must be an MDL model.
+    """
+    for table in ast.find_all(exp.Table):
+        name = table.name
+        if not name or not _FILE_TABLE_CHARS.intersection(name):
+            continue
+        quoted = (
+            bool(table.this.quoted) if isinstance(table.this, exp.Identifier) else False
+        )
+        if resolve_model_name(name, quoted, model_names) is not None:
+            continue
+        if _folded_name(table.this, dialect) in _visible_cte_names(table, dialect):
+            continue
+        # The name is the target, so it stays out of the message.
+        raise WrenError(
+            ErrorCode.MODEL_NOT_FOUND,
+            "A table name that is a file path or URL is not allowed. "
+            "Reading data outside the MDL manifest (files, URLs, or external "
+            "databases) is forbidden.",
+            phase=ErrorPhase.SQL_POLICY_CHECK,
+        )
 
 
 def _check_tables(
     ast: exp.Expression,
     model_names: set[str],
     allowed_source_functions: frozenset[str] = frozenset(),
+    dialect: str | None = None,
 ) -> None:
     for table in ast.find_all(exp.Table):
         name = table.name
@@ -369,12 +457,22 @@ def _check_tables(
                     phase=ErrorPhase.SQL_POLICY_CHECK,
                 )
             continue
+        # A qualified name never resolves to a model or a CTE: the planner
+        # passes it through to the connector as a physical table, whatever
+        # its last part is called.
+        if table.db or table.catalog:
+            raise WrenError(
+                ErrorCode.MODEL_NOT_FOUND,
+                f"Qualified table name ending in '{name}' is not allowed. "
+                "In strict mode, name MDL models without a schema or catalog.",
+                phase=ErrorPhase.SQL_POLICY_CHECK,
+            )
         quoted = (
             bool(table.this.quoted) if isinstance(table.this, exp.Identifier) else False
         )
         if resolve_model_name(name, quoted, model_names) is not None:
             continue
-        if name.lower() in _visible_cte_names(table):
+        if _folded_name(table.this, dialect) in _visible_cte_names(table, dialect):
             continue
         raise WrenError(
             ErrorCode.MODEL_NOT_FOUND,
@@ -476,7 +574,11 @@ def _func_match_keys(func: exp.Func) -> tuple[str, str]:
     single source-of-truth name list matches regardless of how sqlglot parsed
     the call on a given dialect.
     """
-    return (func.name or "").lower(), type(func).key.lower()
+    # Only an anonymous func's ``name`` is the function's own name. On a
+    # concrete class it is the name of the first argument — ``CAST(url AS
+    # text).name`` is the column ``url`` — which must not be read as a call.
+    raw = func.name if isinstance(func, exp.Anonymous) else ""
+    return (raw or "").lower(), type(func).key.lower()
 
 
 def _is_data_reader(func: exp.Func) -> bool:
@@ -508,7 +610,9 @@ def _is_allowed_generator(
 
 
 def _check_data_readers(ast: exp.Expression) -> None:
-    """Block data-reading TVFs in EVERY AST position under strict mode.
+    """Block data-reading TVFs in EVERY AST position.
+
+    Runs under strict mode and under ``deny_data_readers``.
 
     PR #2405 only governed readers in the top-level FROM/JOIN source slot, so a
     reader smuggled into a projection (``SELECT read_csv('/etc/passwd')``), a
@@ -534,9 +638,8 @@ def _check_data_readers(ast: exp.Expression) -> None:
             raise WrenError(
                 ErrorCode.MODEL_NOT_FOUND,
                 f"Data-reading function '{reader_name}' is not allowed. "
-                "In strict mode, reading data outside the MDL manifest "
-                "(files, URLs, or external databases) is forbidden in all "
-                "query positions.",
+                "Reading data outside the MDL manifest (files, URLs, or "
+                "external databases) is forbidden in all query positions.",
                 phase=ErrorPhase.SQL_POLICY_CHECK,
             )
 

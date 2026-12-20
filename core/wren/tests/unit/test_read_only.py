@@ -143,6 +143,21 @@ def test_governed_query_runs_an_allowed_read_only_query():
     connector.query.assert_called_once_with("SELECT id FROM orders", 5)
 
 
+def test_governed_query_compares_cte_names_in_the_data_source_dialect():
+    manifest = base64.b64encode(
+        json.dumps({"models": [{"name": "orders"}], "views": []}).encode()
+    ).decode()
+    # DuckDB folds a quoted name too, so both spellings are the one CTE.
+    sql = 'WITH "Recent" AS (SELECT id FROM orders) SELECT id FROM recent'
+    engine = WrenEngine(manifest, "duckdb", {})
+    connector = Mock()
+    connector.query.return_value = pa.table({"id": [1]})
+    engine.dry_plan = Mock(return_value=sql)
+    engine._get_connector = Mock(return_value=connector)
+
+    assert engine.query(sql, limit=5, read_only=True).to_pylist() == [{"id": 1}]
+
+
 def _customers_engine():
     manifest = base64.b64encode(
         json.dumps({"models": [{"name": "customers"}], "views": []}).encode()
@@ -151,6 +166,18 @@ def _customers_engine():
     engine.dry_plan = Mock(side_effect=AssertionError("must not plan"))
     engine._get_connector = Mock(side_effect=AssertionError("must not connect"))
     return engine
+
+
+def test_governed_query_admits_a_comment_after_the_terminating_semicolon():
+    engine = _customers_engine()
+    connector = Mock()
+    connector.query.return_value = pa.table({"id": [1]})
+    engine.dry_plan = Mock(return_value="SELECT id FROM customers")
+    engine._get_connector = Mock(return_value=connector)
+    assert engine.query(
+        "SELECT id FROM customers; -- note", read_only=True
+    ).to_pylist() == [{"id": 1}]
+    engine.dry_plan.assert_called_once_with("SELECT id FROM customers", None)
 
 
 @pytest.mark.parametrize(

@@ -29,6 +29,7 @@ import pyarrow as pa
 from sqlglot import exp, parse_one
 
 from wren.config import WrenConfig
+from wren.connector.base import strip_trailing_semicolon
 from wren.connector.factory import get_connector
 from wren.mdl import get_manifest_extractor, get_session_context, to_json_base64
 from wren.mdl.cte_rewriter import CTERewriter, get_sqlglot_dialect
@@ -110,7 +111,8 @@ class WrenEngine:
               → sqlglot generate (target dialect)
               → output SQL with model CTEs in target dialect
         """
-        return self._plan(sql, properties)
+        dialect = get_sqlglot_dialect(self.data_source)
+        return self._plan(strip_trailing_semicolon(sql, dialect), properties)
 
     # ------------------------------------------------------------------
     # SQL execution
@@ -125,6 +127,9 @@ class WrenEngine:
         read_only: bool = False,
     ) -> pa.Table:
         """Transpile and execute SQL, return results as an Arrow table."""
+        # sqlglot parses a comment after the terminating ``;`` as a second,
+        # empty statement, which the single-statement checks below reject.
+        sql = strip_trailing_semicolon(sql, get_sqlglot_dialect(self.data_source))
         if read_only:
             validate_read_only_query(sql, get_sqlglot_dialect(self.data_source))
             statement = parse_one(sql, dialect=get_sqlglot_dialect(self.data_source))
@@ -153,6 +158,7 @@ class WrenEngine:
                 replace(
                     self._config, strict_mode=True, allowed_source_functions=frozenset()
                 ),
+                get_sqlglot_dialect(self.data_source),
             )
         dialect_sql = self.dry_plan(sql, properties)
         connector = self._get_connector()
@@ -233,7 +239,7 @@ class WrenEngine:
             # statement check inside it is not gated on strict mode, which
             # governs which tables may be named rather than what may be done to
             # them.
-            validate_sql_policy(ast, queryable_names, self._config)
+            validate_sql_policy(ast, queryable_names, self._config, dialect)
 
             # Resolve table refs to canonical manifest names so that
             # ``extract_by`` (case-sensitive in Rust) finds them under SQL's
@@ -255,7 +261,11 @@ class WrenEngine:
         except WrenError:
             raise
         except Exception as e:
-            if self._config.strict_mode or self._config.denied_functions:
+            if (
+                self._config.strict_mode
+                or self._config.denied_functions
+                or self._config.deny_data_readers
+            ):
                 raise WrenError(
                     ErrorCode.INVALID_SQL,
                     str(e),

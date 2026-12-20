@@ -37,6 +37,28 @@ Add `--allow-write` to enable `store_query` (off by default — the server is
 otherwise read-only), or `--no-connect` for a transpile-only server that never
 touches the database (`run_sql` / `dry_run` / `query_cube` are disabled).
 
+### What a query may read
+
+The SQL an MCP client sends is written by an agent, and an agent can be steered
+by text in the data it reads. So the server limits what a query can reach:
+
+- **Always:** writes and DDL are refused, and so are file and network readers —
+  `read_csv`, `read_text`, `pg_read_file`, `dblink` and the like — along with
+  table names that are a file path or URL (`FROM 'data.csv'`).
+- **Default:** a query may still name a table in the connected database that the
+  MDL does not define.
+- **With `--strict`:** every table must be an MDL model or view, named
+  without a schema or catalog.
+
+```bash
+wren serve mcp --strict
+```
+
+`"strict_mode": true` in `~/.wren/config.json` has the same effect, and also
+applies to `wren query`. Function names are matched against a list, so treat
+this as one layer: connect with a database account that can read only what the
+agent should see.
+
 On startup the server prints ready-to-copy registration commands for exactly the
 invocation you ran — a `claude mcp add` / `codex mcp add` line for HTTP, and those
 plus a JSON `mcpServers` block for stdio. Pass `--quiet` to silence it.
