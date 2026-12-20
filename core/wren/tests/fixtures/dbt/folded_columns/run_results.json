@@ -1,0 +1,29 @@
+{
+  "results": [
+    {
+      "status": "success",
+      "failures": null,
+      "unique_id": "model.shop.dim_customers"
+    },
+    {
+      "status": "success",
+      "failures": null,
+      "unique_id": "model.shop.fct_orders"
+    },
+    {
+      "status": "success",
+      "failures": null,
+      "unique_id": "test.shop.not_null_dim_customers_customer_id.dd91cd1c8d"
+    },
+    {
+      "status": "success",
+      "failures": null,
+      "unique_id": "test.shop.unique_dim_customers_customer_id.15c9f1e2fd"
+    },
+    {
+      "status": "success",
+      "failures": null,
+      "unique_id": "test.shop.relationships_fct_orders_customer_id__customer_id__ref_dim_customers_.d5636051d4"
+    }
+  ]
+}
