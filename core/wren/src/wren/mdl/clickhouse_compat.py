@@ -20,8 +20,16 @@ Every rewrite targets a construct that fails on ClickHouse today, or (``LAG`` /
   An ordered window's default frame includes peers, which is CUME_DIST's numerator.
 * ``EXTRACT(DOW FROM d)`` -> ``toDayOfWeek(d) % 7`` (Sunday = 0);
   ``EXTRACT(ISODOW FROM d)`` -> ``toDayOfWeek(d)`` (Monday = 1 .. Sunday = 7).
-* ``CAST(NULL AS T)`` -> ``CAST(NULL AS Nullable(T))``, and
-  ``LowCardinality(T)`` -> ``LowCardinality(Nullable(T))``.
+* ``CAST(NULL AS T)`` -> ``CAST(NULL AS Nullable(T))`` for nullable-eligible
+  types (including ``JSON``, ``SimpleAggregateFunction``, ``Nothing``,
+  ``Tuple`` and ``Point``), and ``LowCardinality(T)`` ->
+  ``LowCardinality(Nullable(T))`` when ``T`` can be inside ``Nullable``.
+  ``Variant``, ``Dynamic`` and ``Geometry`` hold ``NULL`` natively on the 26.x
+  versions checked and reject ``Nullable(...)`` there, so they are left as
+  written. ``Array``, ``Map``, ``Nested``, ``AggregateFunction`` and the
+  array-based Geo types cannot hold ``NULL`` at all; they are left as written
+  too, so ClickHouse still rejects the cast (``CANNOT_CONVERT_TYPE``) instead of
+  a non-null default being substituted.
 * A correlated ``EXISTS`` over one table, correlated only by equalities, becomes a
   NULL-safe ``IN``. Any other shape is left as written.
 * ``SUM(c) AS c ... HAVING SUM(c) > 0``: ClickHouse resolves the alias ``c``
@@ -60,6 +68,39 @@ _NOT_NULLABLE = frozenset(
         exp.DataType.Type.MULTIPOLYGON,
     }
 )
+
+# Whether ClickHouse accepts ``CAST(NULL AS Nullable(T))`` (``rej`` means
+# ``ILLEGAL_TYPE_OF_ARGUMENT``, Code 43) across the supported version matrix
+# (24.3 connector tests, 25.3, 26.4, 26.10):
+#
+#   Type                      24.3    25.3    26.4 (default)   26.10
+#   -----------------------   -----   -----   --------------   -----
+#   _NOT_NULLABLE (Array,     rej     rej     rej              rej
+#     Map, Nested, AggFn,
+#     Variant, Dynamic, Geo)
+#   Tuple (STRUCT)            rej     rej     rej*             ok
+#   Point                     rej     rej     rej*             ok
+#   Geometry                  ok      ok      rej              rej
+#   JSON                      rej+    ok      ok               ok
+#   SimpleAggFn / Nothing     ok      ok      ok               ok
+#
+# * On 26.4, Tuple and Point require ``allow_experimental_nullable_tuple_type = 1``.
+# + From the v24.3 source (JSON is the experimental ``Object`` type there, which
+#   cannot be inside ``Nullable``), not from a server run. A bare ``Object`` has
+#   no NULL either, so wrapping is not worse.
+# Note: ``LowCardinality(T)`` is omitted from the table above because ClickHouse
+# rejects ``Nullable(LowCardinality(T))``; ``_null_cast`` emits the inner form
+# ``LowCardinality(Nullable(T))`` instead when ``T`` allows it.
+#
+# ``translate()`` has no server version metadata, so each type gets the form that
+# fails on the fewest versions. Tuple and Point keep ``Nullable(...)``: the bare
+# ``CAST(NULL AS Tuple/Point)`` raises ``CANNOT_CONVERT_TYPE`` (Code 70) on every
+# version, and the wrapped form runs on 26.10. Geometry is left bare: on 26.4 and
+# 26.10 it holds NULL natively, and ``Nullable(Geometry)`` is rejected. For the
+# ``_NOT_NULLABLE`` types that cannot hold NULL at all, ClickHouse raises Code 70
+# either way; we leave the cast as written rather than silently changing NULL to
+# a default.
+_CANNOT_BE_INSIDE_NULLABLE = _NOT_NULLABLE | frozenset({exp.DataType.Type.GEOMETRY})
 
 _VALUE_TAG = "wren_window_value"
 
@@ -291,7 +332,7 @@ def _extract_dow(ast: exp.Expression) -> None:
 
 
 def _null_cast(ast: exp.Expression) -> None:
-    """``CAST(NULL AS T)`` -> ``CAST(NULL AS Nullable(T))``."""
+    """``CAST(NULL AS T)`` -> ``CAST(NULL AS Nullable(T))`` when ``T`` allows it."""
     for cast in list(ast.find_all(exp.Cast)):
         to = cast.args.get("to")
         if not isinstance(cast.this, exp.Null) or not isinstance(to, exp.DataType):
@@ -301,11 +342,16 @@ def _null_cast(ast: exp.Expression) -> None:
             continue
         nullable = to.copy()
         # ClickHouse only accepts the nullable inside: LowCardinality(Nullable(T)).
-        target = (
-            nullable.expressions[0]
-            if to.this == exp.DataType.Type.LOWCARDINALITY
-            else nullable
-        )
+        if to.this == exp.DataType.Type.LOWCARDINALITY:
+            if not nullable.expressions or not isinstance(
+                nullable.expressions[0], exp.DataType
+            ):
+                continue
+            target = nullable.expressions[0]
+        else:
+            target = nullable
+        if target.args.get("nullable") or target.this in _CANNOT_BE_INSIDE_NULLABLE:
+            continue
         target.set("nullable", True)
         cast.set("to", nullable)
 
