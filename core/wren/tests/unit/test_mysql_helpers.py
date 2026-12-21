@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import pyarrow as pa
 import pytest
+import sqlglot
+from sqlglot.errors import ParseError, TokenError
 
 import wren.connector.mysql as mysql_connector
 from wren.connector.base import coerce_limit
@@ -134,6 +136,26 @@ def test_apply_limit_appends_when_no_own_limit() -> None:
 )
 def test_apply_limit_trailing_semicolon(sql: str, expected: str) -> None:
     assert _apply_limit(sql, 10, "mysql") == expected
+
+
+def test_apply_limit_appends_for_odbc_outer_join_escape() -> None:
+    # MySQL's ``{ OJ ... }`` join escape is valid MySQL that sqlglot may not
+    # parse. It must get ``LIMIT`` appended and never be wrapped: the wrapper
+    # would expose both ``id`` columns (ER_DUP_FIELDNAME).
+    sql = "SELECT a.id, b.id FROM { OJ t a LEFT OUTER JOIN t b ON a.id = b.id }"
+    assert _apply_limit(sql, 10, "mysql") == f"{sql}\nLIMIT 10"
+
+
+@pytest.mark.parametrize("error", [ParseError("boom"), TokenError("boom")])
+def test_apply_limit_appends_when_sql_cannot_be_parsed(
+    monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    def _raise(*args: object, **kwargs: object) -> None:
+        raise error
+
+    monkeypatch.setattr(sqlglot, "parse_one", _raise)
+    sql = "SELECT a FROM t LIMIT 5"
+    assert _apply_limit(sql, 10, "mysql") == f"{sql}\nLIMIT 10"
 
 
 # ── URL connection kwargs ─────────────────────────────────────────────────
