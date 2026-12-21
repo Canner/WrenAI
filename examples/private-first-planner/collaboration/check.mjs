@@ -39,7 +39,7 @@ export async function stepsFor(gate, out, configPath) {
   if (gate === 'behaviors') return [node('behaviors/compile.mjs', '--check'),node('interactive/behaviors/compile.mjs', '--check'),node('revenue/behaviors/compile.mjs', '--check'),node('analysis/behaviors/compile.mjs', '--check'),node('dashboard/behaviors/compile.mjs', '--check')];
   const config = JSON.parse(await readFile(configPath, 'utf8'));
   if (typeof config.python !== 'string' || !config.python.startsWith('/')) throw Error('absolute_python_required');
-  return [[config.python, ['worker/test/release_compat.py']], [config.python, ['-c',
+  return [[config.python, ['worker/test/release_compat.py']], [config.python, ['eval/test/metric_oracle_test.py']], [config.python, ['-c',
     "from pathlib import Path; [compile(Path(p).read_text(), p, 'exec') for p in ['worker/prepare.py','eval/prepare-worker.py']]" ]]];
 }
 

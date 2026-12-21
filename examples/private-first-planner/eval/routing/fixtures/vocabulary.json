@@ -1,10 +1,10 @@
 {
   "metrics": [
-    { "id": "orders_count", "name": "Orders", "definition": "Count of orders placed in the period.", "kind": "additive" },
+    { "id": "orders_count", "name": "Orders", "definition": "Count of non-cancelled orders placed in the period; test accounts excluded by default. A test-accounts-only request replaces only the account filter and still excludes cancelled orders.", "kind": "additive" },
     { "id": "net_revenue", "name": "Net revenue", "definition": "Captured payments minus refunds.", "kind": "additive" },
     { "id": "units_sold", "name": "Units sold", "definition": "Units on non-cancelled orders.", "kind": "additive" },
     { "id": "subscribers", "name": "Subscribers", "definition": "Active subscriptions at a point in time.", "kind": "point_in_time" },
-    { "id": "return_rate", "name": "Return rate", "definition": "Returned units divided by units sold.", "kind": "ratio" }
+    { "id": "return_rate", "name": "Return rate", "definition": "Units physically received as merchandise returns in the UTC event month divided by units sold on non-cancelled orders placed in that same month, excluding test accounts. Use returns.received_at for returns and orders.placed_at for sales; do not attribute returns to the original order month or substitute refunds. No sales or a zero denominator yields NULL; sales with no returns yields zero.", "kind": "ratio" }
   ],
   "dimensions": [
     { "id": "product", "name": "Product" },
