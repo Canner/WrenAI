@@ -28,6 +28,7 @@ export async function stepsFor(gate, out, configPath) {
     node('eval/data-validation.mjs', join(out, 'data-verification')),
     node('eval/run.mjs', 'private-planner', join(out, 'planner')),
     node('eval/run.mjs', 'cloud-planner', join(out, 'cloud')),
+    node('eval/routing/execute-scripted.mjs', join(out, 'planner-execution')),
     ...['dashboard-plan','dashboard-frontend'].map(unit=>node('dashboard/eval.mjs',unit,join(out,unit))),
     ...['planner', 'worker', 'host'].map(unit => node('analysis/eval.mjs', unit, join(out, `report-${unit}`))),
   ];

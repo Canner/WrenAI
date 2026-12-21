@@ -157,6 +157,12 @@ factory/scorer code must also be versioned by the integration that supplies it.
 
 ## Evidence and remaining work
 
+The experimental [bounded plan executor](routing/EXECUTION.md) adds private per-step
+traces, an explicitly bound runtime mean, dependency blocking and unsupported
+member-dependent retrievals for `planner-decision/2`. Its four-case scripted
+execution gate is part of the offline check and remains separate from historical
+results and the product's `wren-data-task/2` path.
+
 `manifest.json` freezes releases, binding, case/oracle hashes, schedule, scorer
 version and built-in eval source hashes. Each `<case>-<repeat>.json` includes
 output, attempts, elapsed time, scores and trace references. `summary.json`
