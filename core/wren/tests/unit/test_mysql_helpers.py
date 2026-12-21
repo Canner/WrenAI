@@ -112,6 +112,30 @@ def test_apply_limit_zero() -> None:
     assert out.endswith("LIMIT 0")
 
 
+def test_apply_limit_wraps_query_with_own_limit() -> None:
+    out = _apply_limit("SELECT a FROM t LIMIT 5", 1001, "mysql")
+    assert out == "SELECT * FROM (\nSELECT a FROM t LIMIT 5\n) AS _sub LIMIT 1001"
+
+
+def test_apply_limit_appends_when_no_own_limit() -> None:
+    out = _apply_limit("SELECT a FROM t ORDER BY a", 1001, "mysql")
+    assert out == "SELECT a FROM t ORDER BY a\nLIMIT 1001"
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        (
+            "SELECT a FROM t LIMIT 5;",
+            "SELECT * FROM (\nSELECT a FROM t LIMIT 5\n) AS _sub LIMIT 10",
+        ),
+        ("SELECT a FROM t;", "SELECT a FROM t\nLIMIT 10"),
+    ],
+)
+def test_apply_limit_trailing_semicolon(sql: str, expected: str) -> None:
+    assert _apply_limit(sql, 10, "mysql") == expected
+
+
 # ── URL connection kwargs ─────────────────────────────────────────────────
 
 

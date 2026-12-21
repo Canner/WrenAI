@@ -24,23 +24,31 @@ from wren.connector.base import (
     coerce_limit,
     strip_trailing_semicolon,
 )
+from wren.connector.pinot import _has_own_limit
 from wren.model.data_source import DataSource
 from wren.model.error import ErrorCode, WrenError
 
 
 def _apply_limit(sql: str, limit: int, dialect: str | None = None) -> str:
-    """Append ``LIMIT n`` to a user-supplied SQL string.
+    """Apply ``LIMIT n`` to a user-supplied SQL string.
 
-    Strips any trailing semicolon and whitespace, then appends ``LIMIT n``.
+    Strips any trailing semicolon and whitespace first. A query whose outer
+    SELECT already has ``LIMIT``/``OFFSET`` is wrapped as
+    ``SELECT * FROM (...) AS _sub LIMIT n``, because a second ``LIMIT`` is a
+    syntax error; any other query gets ``LIMIT n`` appended.
     ``limit`` MUST already be validated as a non-negative ``int`` by the caller
     — this helper does not re-validate to keep the call site explicit.
 
-    Wrapping the user SQL in ``SELECT * FROM (...) AS _sub LIMIT n`` was
-    rejected because it fails with ``ER_DUP_FIELDNAME`` whenever the inner
-    SELECT projects two columns with the same name (e.g. a join that selects
-    ``a.id`` and ``b.id``).
+    Wrapping is only done when the query has its own ``LIMIT``/``OFFSET``.
+    Otherwise it is avoided because it fails with ``ER_DUP_FIELDNAME``
+    whenever the inner SELECT projects two columns with the same name (e.g. a
+    join that selects ``a.id`` and ``b.id``); a query with its own ``LIMIT``
+    and such columns still hits that error.
     """
-    return f"{strip_trailing_semicolon(sql, dialect)}\nLIMIT {limit}"
+    sql = strip_trailing_semicolon(sql, dialect)
+    if _has_own_limit(sql, dialect):
+        return f"SELECT * FROM (\n{sql}\n) AS _sub LIMIT {limit}"
+    return f"{sql}\nLIMIT {limit}"
 
 
 class MySqlConnector(ConnectorABC):
