@@ -629,13 +629,14 @@ def _print_result(table, output: str) -> None:
         )
     elif output == "csv":
         try:
-            df = table.to_pandas()
+            # Without this, an integer column holding a NULL becomes float64.
+            df = table.to_pandas(integer_object_nulls=True)
             typer.echo(df.to_csv(index=False))
         except Exception:
             typer.echo(str(table))
     else:
         try:
-            df = table.to_pandas()
+            df = table.to_pandas(integer_object_nulls=True)
             typer.echo(df.to_string(index=False))
         except Exception:
             typer.echo(str(table))
