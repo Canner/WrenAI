@@ -629,6 +629,66 @@ FX_GUARDED = f"SELECT SUM(CASE WHEN i.currency = 'USD' THEN i.amount ELSE i.amou
 FX_UNGUARDED = f"SELECT SUM(i.amount * r.rate_to_usd) FROM invoices i ASOF LEFT JOIN fx_rates r ON {JOIN}"
 
 
+@pytest.mark.parametrize("default_rate", [False, True])
+@pytest.mark.parametrize("qualified_columns", [False, True])
+def test_latest_prior_scalar_rate_lookup_still_passes_the_same_gate(
+    adhoc, default_rate, qualified_columns
+):
+    s = adhoc()
+    lookup = "(SELECT r.rate_to_usd FROM fx_rates r WHERE r.currency=i.currency AND r.rate_date<=i.invoice_date ORDER BY r.rate_date DESC LIMIT 1)"
+    value = f"COALESCE({lookup}, 1)" if default_rate else lookup
+    sql = f"SELECT SUM(CASE WHEN i.currency='USD' THEN i.amount ELSE i.amount*{value} END) FROM invoices i"
+    if not qualified_columns:
+        sql = sql.replace("WHEN i.currency", "WHEN currency").replace(
+            "i.amount", "amount"
+        )
+    # Reproduce the original resolver failure, then exercise the actual service repair path.
+    with pytest.raises(QueryFormError, match="unresolved_column"):
+        s.sql.prepare(sql)
+    answers, result = run(s, sql)
+    if default_rate:
+        assert answers[0]["rules"] == [f"{FX}:rate_default_literal"]
+        assert not events(s, "private_sql")
+    else:
+        assert result["status"] == "completed"
+        assert result["result"]["rows"] == [{"c1": 1550.0}]
+    assert events(s, "private_sql_syntax_repaired")[0]["repairs"] == [
+        "latest_prior_lookup"
+    ]
+
+
+def test_lowered_lookup_does_not_make_a_denied_column_queryable(adhoc):
+    from wren.agent_sql_repair import repair_syntax  # noqa: PLC0415
+
+    s = adhoc()
+    sql = "SELECT (SELECT c.email FROM customers c WHERE c.region=i.currency AND c.id<=i.id ORDER BY c.id DESC LIMIT 1) FROM invoices i"
+    fixed, codes = repair_syntax(sql, s.sql.schema)
+    assert codes == ["latest_prior_lookup"]
+    with pytest.raises(QueryDenied, match="denied_column"):
+        s.sql.prepare(fixed)
+    _, result = run(s, sql)
+    assert isinstance(result, PermissionError)
+    assert not events(s, "private_sql")
+
+
+def test_grouped_scalar_lookup_stays_on_the_original_gate_rejection_path(adhoc):
+    s = adhoc()
+    sql = "SELECT i.currency,i.invoice_date,(SELECT r.rate_to_usd FROM fx_rates r WHERE r.currency=i.currency AND r.rate_date<=i.invoice_date ORDER BY r.rate_date DESC LIMIT 1) AS rate FROM invoices i GROUP BY i.currency,i.invoice_date"
+    answers, _ = run(s, sql)
+    assert answers[0]["code"] == "unresolved_column"
+    assert not events(s, "private_sql_syntax_repaired")
+    assert not events(s, "private_sql")
+    assert not events(s, "private_sql_failed")
+
+
+def test_lowering_does_not_erase_an_unsupported_natural_join(adhoc):
+    s = adhoc()
+    sql = "SELECT SUM(i.amount * (SELECT r.rate_to_usd FROM fx_rates r WHERE r.currency=i.currency AND r.rate_date<=i.invoice_date ORDER BY r.rate_date DESC LIMIT 1)) FROM invoices i NATURAL JOIN fx_rates spare"
+    answers, _ = run(s, sql)
+    assert answers[0]["code"] == "natural_join"
+    assert not events(s, "private_sql")
+
+
 def test_a_rejected_rate_query_is_rewritten_into_the_base_currency_form(adhoc):
     s = adhoc()
     answers, result = run(
