@@ -567,7 +567,25 @@ def test_ontology_mcp_exposes_only_reviewed_tools(tmp_path):
     assert set(
         tools["resolve_entity"].parameters["properties"]["entity"]["enum"]
     ) == set(spec["entities"])
-    assert "sql" not in _get_tool(server, "list_concepts")()["metrics"]["net_revenue"]
+    concepts = _get_tool(server, "list_concepts")
+    listing = concepts()
+    assert "sql" not in listing["metrics"]["net_revenue"]
+    policy = listing["policy"]
+    assert policy["approved_models"] == sorted(spec["approved_models"])
+    for instructions in [
+        server.instructions,
+        tools["query_metric"].description,
+        tools["list_concepts"].description,
+    ]:
+        assert policy["instructions"] in instructions
+        assert all(name in instructions for name in spec["approved_models"])
+    assert concepts(requested_metric="net_revenue") == listing
+    ctx.engine.query.reset_mock()
+    refused = concepts(requested_metric="unlisted")
+    assert refused == {**policy["unsupported_metric"], "metric": "unlisted"}
+    assert refused["reason"] == "NO_APPROVED_DATA_SOURCE"
+    assert refused["status"] == "unsupported"
+    ctx.engine.query.assert_not_called()
     for flags in [{"no_connect": True}, {"allow_write": True}]:
         with pytest.raises(ValueError, match="Ontology mode"):
             build_server(_make_ctx(tmp_path, ontology=path, **flags))
@@ -603,4 +621,6 @@ def test_ontology_scope_is_available_before_tool_calls(tmp_path):
         in server._tool_manager._tools["query_metric"].description
     )
     ctx.engine.query.return_value.to_pylist.return_value = [{"scope_value": "draft"}]
-    assert not build_server(ctx).instructions
+    updated = build_server(ctx)
+    assert "Only finalized orders" not in updated.instructions
+    assert "No approved data source" in updated.instructions

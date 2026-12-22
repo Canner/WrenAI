@@ -19,6 +19,28 @@ from wren.engine import WrenEngine
 
 MAX_ALIASES = 10000
 
+# Derive public instructions from the restricted catalog contract. Never
+# promote arbitrary project notes or conversation text to system instructions.
+REFUSAL_MESSAGE = (
+    "No approved data source in this catalog supports the requested metric."
+)
+REPORTING_POLICY = (
+    "Only use approved metrics and their documented scope. Resolve ambiguous names "
+    "with the user. If no metric covers the request, do not query a substitute or "
+    "give a number. Explicitly tell the user in their language: " + REFUSAL_MESSAGE
+)
+
+
+def _unsupported(metric: str | None = None) -> dict:
+    result = {
+        "status": "unsupported",
+        "reason": "NO_APPROVED_DATA_SOURCE",
+        "message": REFUSAL_MESSAGE,
+    }
+    if metric is not None:
+        result["metric"] = metric
+    return result
+
 
 class _Spec(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -194,8 +216,18 @@ class Ontology:
             + json.dumps(facts, ensure_ascii=False)
         )
 
-    def list_concepts(self) -> dict:
-        """List supported metrics and verified populations. A matching population already covers the entire fact table. Query its total without an extra filter. Decline unsupported subsets."""
+    def policy_instructions(self) -> str:
+        """Expose only the reviewed catalog's allowlist and execution rules."""
+        return (
+            REPORTING_POLICY
+            + " Approved sources (metadata only): "
+            + json.dumps(sorted(self.catalog.approved_models), ensure_ascii=False)
+        )
+
+    def list_concepts(self, requested_metric: str | None = None) -> dict:
+        """List supported metrics and verified populations. Optionally check an exact catalog key with requested_metric before execution. A matching population already covers the entire fact table. Query its total without an extra filter. Decline unsupported subsets."""
+        if requested_metric is not None and requested_metric not in self.queries:
+            return _unsupported(requested_metric)
         scopes = self._verified_scopes()
         metrics = {}
         for key, spec in self.catalog.metrics.items():
@@ -207,6 +239,11 @@ class Ontology:
         return {
             "entities": {k: v.description for k, v in self.catalog.entities.items()},
             "metrics": metrics,
+            "policy": {
+                "approved_models": sorted(self.catalog.approved_models),
+                "instructions": REPORTING_POLICY,
+                "unsupported_metric": _unsupported(),
+            },
         }
 
     def _lookup_rows(self, entity):
@@ -258,7 +295,7 @@ class Ontology:
     ) -> dict:
         """Compute an approved metric for [start, end). Use entity_id for the exact id returned by resolve_entity, or entity_name for the original name, never both. Never guess ambiguous matches. Omit both for totals over the documented dataset scope."""
         if metric not in self.queries:
-            return {"status": "unsupported", "metric": metric}
+            return _unsupported(metric)
         if start >= end:
             raise ValueError("End must follow start")
         spec = self.catalog.metrics[metric]

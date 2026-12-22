@@ -663,7 +663,7 @@ def _register_prompts(mcp: FastMCP, ctx: ServeContext) -> None:
         return _workflow_text(ctx, question)
 
 
-def _register_ontology_tools(mcp: FastMCP, runtime, scope: str) -> None:
+def _register_ontology_tools(mcp: FastMCP, runtime, instructions: str) -> None:
     from datetime import date  # noqa: PLC0415
     from typing import Literal  # noqa: PLC0415
 
@@ -691,11 +691,13 @@ def _register_ontology_tools(mcp: FastMCP, runtime, scope: str) -> None:
         end=date,
         entity_id=str | StrictInt | None,
     )
-    mcp.tool()(runtime.list_concepts)
+    mcp.tool(
+        description=f"{runtime.list_concepts.__doc__} {runtime.policy_instructions()}"
+    )(runtime.list_concepts)
     mcp.tool(description=runtime.resolve_entity.__doc__)(resolve_entity)
     # Some clients only send tool definitions, omitting MCP initialization instructions.
     description = runtime.query_metric.__doc__ or ""
-    mcp.tool(description=(description + " " + scope).strip())(query_metric)
+    mcp.tool(description=(description + " " + instructions).strip())(query_metric)
 
 
 def build_server(ctx: ServeContext) -> FastMCP:
@@ -709,9 +711,11 @@ def build_server(ctx: ServeContext) -> FastMCP:
             raise ValueError("Ontology mode currently requires PostgreSQL")
         runtime = Ontology(ctx.engine, ctx.ontology)
         runtime.validate_execution()
-        scope = runtime.scope_instructions()
-        mcp = FastMCP("wren", instructions=scope or None)
-        _register_ontology_tools(mcp, runtime, scope)
+        instructions = (
+            f"{runtime.policy_instructions()} {runtime.scope_instructions()}".strip()
+        )
+        mcp = FastMCP("wren", instructions=instructions)
+        _register_ontology_tools(mcp, runtime, instructions)
         return mcp
 
     mcp = FastMCP("wren")
