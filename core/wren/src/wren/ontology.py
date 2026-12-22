@@ -226,9 +226,10 @@ class Ontology:
 
     def list_concepts(self, requested_metric: str | None = None) -> dict:
         """List supported metrics and verified populations. Optionally check an exact catalog key with requested_metric before execution. A matching population already covers the entire fact table. Query its total without an extra filter. Decline unsupported subsets."""
-        if requested_metric is not None and requested_metric not in self.queries:
-            return _unsupported(requested_metric)
-        scopes = self._verified_scopes()
+        # A free-text name may refer to an approved metric under another key.
+        # Return the vocabulary without probing the database on a lookup miss.
+        missing = requested_metric is not None and requested_metric not in self.queries
+        scopes = {} if missing else self._verified_scopes()
         metrics = {}
         for key, spec in self.catalog.metrics.items():
             info = spec.model_dump(exclude={"sql"})
@@ -236,7 +237,7 @@ class Ontology:
             if model in scopes:
                 info["dataset_scope"] = scopes[model]
             metrics[key] = info
-        return {
+        listing = {
             "entities": {k: v.description for k, v in self.catalog.entities.items()},
             "metrics": metrics,
             "policy": {
@@ -245,6 +246,16 @@ class Ontology:
                 "unsupported_metric": _unsupported(),
             },
         }
+        if missing:
+            listing.update(
+                status="unknown_metric_key",
+                requested_metric=requested_metric,
+                message=(
+                    "Check the listed metric definitions for an equivalent before "
+                    "using the unsupported_metric refusal."
+                ),
+            )
+        return listing
 
     def _lookup_rows(self, entity):
         rows = self.engine.query(

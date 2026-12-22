@@ -53,7 +53,8 @@ def test_metrics(engine):
 def test_unresolved_names_do_not_fall_back_to_totals(engine):
     o = Ontology(engine, SPEC)
     refused = o.query_metric("unknown", START, END)
-    assert refused == o.list_concepts(requested_metric="unknown")
+    listing = o.list_concepts(requested_metric="unknown")
+    assert refused == {**listing["policy"]["unsupported_metric"], "metric": "unknown"}
     assert refused["status"] == "unsupported"
     assert refused["reason"] == "NO_APPROVED_DATA_SOURCE"
     with pytest.raises(ValueError, match="End"):

@@ -581,8 +581,10 @@ def test_ontology_mcp_exposes_only_reviewed_tools(tmp_path):
         assert all(name in instructions for name in spec["approved_models"])
     assert concepts(requested_metric="net_revenue") == listing
     ctx.engine.query.reset_mock()
-    refused = concepts(requested_metric="unlisted")
-    assert refused == {**policy["unsupported_metric"], "metric": "unlisted"}
+    missing = concepts(requested_metric="net revenue")
+    assert missing["status"] == "unknown_metric_key"
+    assert "net_revenue" in missing["metrics"]
+    refused = missing["policy"]["unsupported_metric"]
     assert refused["reason"] == "NO_APPROVED_DATA_SOURCE"
     assert refused["status"] == "unsupported"
     ctx.engine.query.assert_not_called()
