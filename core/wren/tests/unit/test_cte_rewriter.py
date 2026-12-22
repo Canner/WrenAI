@@ -1436,7 +1436,7 @@ class TestDialectMapping:
         assert get_sqlglot_dialect(DataSource.local_file) == "duckdb"
 
 
-def _extract_column_manifest(part: str) -> dict:
+def _extract_column_manifest(part: str, column_type: str = "timestamp") -> dict:
     return {
         "catalog": "wren",
         "schema": "public",
@@ -1446,7 +1446,7 @@ def _extract_column_manifest(part: str) -> dict:
                 "tableReference": {"schema": "main", "table": "orders"},
                 "columns": [
                     {"name": "o_orderkey", "type": "integer"},
-                    {"name": "o_orderdate", "type": "timestamp"},
+                    {"name": "o_orderdate", "type": column_type},
                     {
                         "name": "order_part",
                         "type": "integer",
@@ -1460,8 +1460,10 @@ def _extract_column_manifest(part: str) -> dict:
     }
 
 
-def _plan_extract(part: str, data_source: DataSource) -> str:
-    manifest = _b64(_extract_column_manifest(part))
+def _plan_extract(
+    part: str, data_source: DataSource, column_type: str = "timestamp"
+) -> str:
+    manifest = _b64(_extract_column_manifest(part, column_type))
     with WrenEngine(manifest, data_source, {}) as engine:
         return engine.dry_plan("SELECT order_part FROM orders")
 
@@ -1500,7 +1502,36 @@ class TestDatePartRendering:
             part, DataSource.trino
         )
 
-    @pytest.mark.parametrize("part", ["MILLISECOND", "MICROSECOND", "CENTURY"])
+    @pytest.mark.parametrize(
+        ("part", "field"),
+        [
+            # DataFusion accepts these spellings; wren-core keeps them as written.
+            ("QTR", "QUARTER"),
+            ("years", "YEAR"),
+            ("MONS", "MONTH"),
+            ("WEEKS", "WEEK"),
+            ("DAYS", "DAY"),
+            ("HRS", "HOUR"),
+            ("MIN", "MINUTE"),
+            ("mins", "MINUTE"),
+            ("SEC", "SECOND"),
+            ("SECS", "SECOND"),
+        ],
+    )
+    def test_trino_part_alias_mapping(self, part, field):
+        assert (
+            f"SELECT EXTRACT({field} FROM orders.o_orderdate) AS order_part"
+            in _plan_extract(part, DataSource.trino)
+        )
+
+    def test_trino_epoch_of_date_column(self):
+        # Trino coerces DATE to timestamp with time zone implicitly.
+        planned_sql = _plan_extract("EPOCH", DataSource.trino, column_type="date")
+        assert "SELECT TO_UNIXTIME(orders.o_orderdate) AS order_part" in planned_sql
+
+    @pytest.mark.parametrize(
+        "part", ["MILLISECOND", "MICROSECOND", "CENTURY", "TIMEZONE_HOUR"]
+    )
     def test_trino_unsupported_part_raises(self, part):
         with pytest.raises(
             WrenError, match=f"date part '{part}' is not supported on Trino"

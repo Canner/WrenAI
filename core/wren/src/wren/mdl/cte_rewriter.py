@@ -68,17 +68,33 @@ _TRINO_EXTRACT_FIELDS = {
     "HOUR": "HOUR",
     "MINUTE": "MINUTE",
     "SECOND": "SECOND",
-    "TIMEZONE_HOUR": "TIMEZONE_HOUR",
-    "TIMEZONE_MINUTE": "TIMEZONE_MINUTE",
+}
+
+# Other spellings DataFusion's ``date_part`` accepts for the parts above:
+# ``qtr``, plus the aliases of arrow's ``IntervalUnit::from_str``. wren-core
+# keeps the spelling the author wrote, so normalize it before the lookup.
+_DATE_PART_ALIASES = {
+    "QTR": "QUARTER",
+    **dict.fromkeys(("Y", "YR", "YRS", "YEARS"), "YEAR"),
+    **dict.fromkeys(("MON", "MONS", "MONTHS"), "MONTH"),
+    **dict.fromkeys(("W", "WEEKS"), "WEEK"),
+    **dict.fromkeys(("D", "DAYS"), "DAY"),
+    **dict.fromkeys(("H", "HR", "HRS", "HOURS"), "HOUR"),
+    # In arrow, ``m`` is minute, not month.
+    **dict.fromkeys(("M", "MIN", "MINS", "MINUTES"), "MINUTE"),
+    **dict.fromkeys(("S", "SEC", "SECS", "SECONDS"), "SECOND"),
 }
 
 
 def _trino_date_part(part: str, value: exp.Expression) -> exp.Expression:
     """The Trino expression for DataFusion's ``date_part(part, value)``."""
     unit = part.upper()
+    unit = _DATE_PART_ALIASES.get(unit, unit)
     if unit == "EPOCH":
         # Not ``exp.Extract``: sqlglot would render it with
-        # ``CAST(value AS TIMESTAMP)``, which drops a time zone.
+        # ``CAST(value AS TIMESTAMP)``, which drops a time zone. A DATE
+        # operand is coerced implicitly to timestamp with time zone at
+        # midnight in the session time zone.
         return exp.TimeToUnix(this=value)
     if unit == "DOW":
         # DataFusion: Sunday = 0 .. Saturday = 6. Trino: Monday = 1 .. Sunday = 7.
