@@ -20,7 +20,7 @@ use crate::mdl::dialect::inner_dialect::{get_inner_dialect, InnerDialect};
 use crate::mdl::manifest::DataSource;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
-use datafusion::common::{internal_err, Result};
+use datafusion::common::{internal_err, plan_err, Result};
 use datafusion::logical_expr::expr::NullTreatment;
 use datafusion::logical_expr::sqlparser::keywords::ALL_KEYWORDS;
 use datafusion::logical_expr::{
@@ -70,12 +70,30 @@ impl ScalarUDFImpl for WindowNullTreatment {
     }
 }
 
+enum NullTreatmentStyle {
+    InArgs,
+    AfterArgs,
+    Unsupported(DataSource),
+}
+
+fn check_default_null_treatment(
+    source: DataSource,
+    treatment: NullTreatment,
+) -> Result<()> {
+    match treatment {
+        NullTreatment::IgnoreNulls => {
+            plan_err!("{source} does not support IGNORE NULLS in window functions")
+        }
+        NullTreatment::RespectNulls => Ok(()),
+    }
+}
+
 /// WrenDialect is a dialect for Wren engine. Handle the identifier quote style based on the
 /// original Datafusion Dialect implementation but with more strict rules.
 /// If the identifier isn't lowercase, it will be quoted.
 pub struct WrenDialect {
     inner_dialect: Box<dyn InnerDialect>,
-    null_treatment_in_args: bool,
+    null_treatment_style: NullTreatmentStyle,
 }
 
 impl Dialect for WrenDialect {
@@ -116,14 +134,22 @@ impl Dialect for WrenDialect {
             let ast::Expr::Function(mut function) = unparser.expr_to_sql(expr)? else {
                 return internal_err!("Expected window function");
             };
-            if self.null_treatment_in_args {
-                let ast::FunctionArguments::List(args) = &mut function.args else {
-                    return internal_err!("Expected window function arguments");
-                };
-                args.clauses
-                    .push(ast::FunctionArgumentClause::IgnoreOrRespectNulls(treatment));
-            } else {
-                function.null_treatment = Some(treatment);
+            match self.null_treatment_style {
+                NullTreatmentStyle::InArgs => {
+                    let ast::FunctionArguments::List(args) = &mut function.args else {
+                        return internal_err!("Expected window function arguments");
+                    };
+                    args.clauses
+                        .push(ast::FunctionArgumentClause::IgnoreOrRespectNulls(
+                            treatment,
+                        ));
+                }
+                NullTreatmentStyle::AfterArgs => {
+                    function.null_treatment = Some(treatment)
+                }
+                NullTreatmentStyle::Unsupported(source) => {
+                    check_default_null_treatment(source, treatment.into())?
+                }
             }
             return Ok(Some(ast::Expr::Function(function)));
         }
@@ -191,15 +217,31 @@ impl WrenDialect {
     pub fn new(data_source: &DataSource) -> Self {
         Self {
             inner_dialect: get_inner_dialect(data_source),
-            null_treatment_in_args: matches!(
-                data_source,
+            null_treatment_style: match data_source {
                 DataSource::BigQuery
-                    | DataSource::DuckDB
-                    | DataSource::LocalFile
-                    | DataSource::S3File
-                    | DataSource::GcsFile
-                    | DataSource::MinioFile
-            ),
+                | DataSource::DuckDB
+                | DataSource::LocalFile
+                | DataSource::S3File
+                | DataSource::GcsFile
+                | DataSource::MinioFile
+                | DataSource::StarRocks => NullTreatmentStyle::InArgs,
+                DataSource::Postgres | DataSource::MySQL => {
+                    NullTreatmentStyle::Unsupported(*data_source)
+                }
+                DataSource::Clickhouse
+                | DataSource::Canner
+                | DataSource::Trino
+                | DataSource::MSSQL
+                | DataSource::Doris
+                | DataSource::Pinot
+                | DataSource::Snowflake
+                | DataSource::Datafusion
+                | DataSource::Oracle
+                | DataSource::Athena
+                | DataSource::Redshift
+                | DataSource::Databricks
+                | DataSource::Spark => NullTreatmentStyle::AfterArgs,
+            },
         }
     }
 
@@ -207,6 +249,7 @@ impl WrenDialect {
     /// Route only affected windows through the scalar dialect hook, keeping each
     /// modifier attached to its expression even if projections reorder or reuse it.
     pub(crate) fn prepare_window_null_treatment(
+        &self,
         plan: LogicalPlan,
     ) -> Result<LogicalPlan> {
         plan.transform_with_subqueries(|plan| {
@@ -215,7 +258,16 @@ impl WrenDialect {
             }
             plan.map_expressions(|expr| {
                 expr.transform_up(|expr| match &expr {
-                    Expr::WindowFunction(w) if w.params.null_treatment.is_some() => {
+                    Expr::WindowFunction(w) => {
+                        let Some(treatment) = w.params.null_treatment else {
+                            return Ok(Transformed::no(expr));
+                        };
+                        if let NullTreatmentStyle::Unsupported(source) =
+                            self.null_treatment_style
+                        {
+                            check_default_null_treatment(source, treatment)?;
+                            return Ok(Transformed::no(expr));
+                        }
                         let signature = Signature::any(1, Volatility::Immutable);
                         let wrapper = ScalarUDF::from(WindowNullTreatment(signature));
                         Ok(Transformed::yes(wrapper.call(vec![expr])))

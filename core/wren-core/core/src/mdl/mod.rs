@@ -604,7 +604,7 @@ pub async fn transform_sql_with_ctx_with_access_control(
         .with_extension_unparsers(vec![Arc::new(
             crate::logical_plan::unparser::SqlReferenceNodeUnparser,
         )]);
-    let analyzed = WrenDialect::prepare_window_null_treatment(analyzed)?;
+    let analyzed = wren_dialect.prepare_window_null_treatment(analyzed)?;
     match unparser.plan_to_sql(&analyzed) {
         Ok(mut sql) => {
             let wren_mdl = analyzed_mdl.wren_mdl();
@@ -5522,6 +5522,9 @@ mod test {
         let over = r#"OVER (ORDER BY t."id" ASC NULLS LAST)"#;
         let inside = format!("SELECT last_value(t.v IGNORE NULLS) {over}, last_value(t.v RESPECT NULLS) {over}, last_value(t.v) {over} FROM ");
         let outside = format!("SELECT last_value(t.v) IGNORE NULLS {over}, last_value(t.v) RESPECT NULLS {over}, last_value(t.v) {over} FROM ");
+        let oracle = outside
+            .replace("t.v", r#""t"."v""#)
+            .replace("t.", r#""t"."#);
         for (source, expected) in [
             (DataSource::DuckDB, &inside),
             (DataSource::BigQuery, &inside),
@@ -5529,13 +5532,44 @@ mod test {
             (DataSource::S3File, &inside),
             (DataSource::MinioFile, &inside),
             (DataSource::GcsFile, &inside),
+            (DataSource::StarRocks, &inside),
             (DataSource::Snowflake, &outside),
-            (DataSource::Postgres, &outside),
+            (DataSource::Canner, &outside),
+            (DataSource::Trino, &outside),
+            (DataSource::MSSQL, &outside),
+            (DataSource::Doris, &outside),
+            (DataSource::Pinot, &outside),
+            (DataSource::Oracle, &oracle),
+            (DataSource::Athena, &outside),
+            (DataSource::Redshift, &outside),
+            (DataSource::Databricks, &outside),
+            (DataSource::Spark, &outside),
             (DataSource::Clickhouse, &outside),
             (DataSource::Datafusion, &outside),
         ] {
             let actual = transform_window_sql(source, sql).await?;
             assert!(actual.starts_with(expected), "{source} generated {actual}");
+        }
+
+        let respect = "SELECT LAST_VALUE(v) RESPECT NULLS OVER (ORDER BY id) FROM t";
+        let plain = "SELECT LAST_VALUE(v) OVER (ORDER BY id) FROM t";
+        for source in [DataSource::Postgres, DataSource::MySQL] {
+            assert_eq!(
+                transform_window_sql(source, respect).await?,
+                transform_window_sql(source, plain).await?,
+                "{source} should omit RESPECT NULLS"
+            );
+            for query in [
+                "SELECT LAST_VALUE(v) IGNORE NULLS OVER (ORDER BY id) FROM t",
+                "SELECT lv FROM (SELECT COALESCE(LAST_VALUE(v IGNORE NULLS) OVER (ORDER BY id), 0) AS lv FROM t) AS q",
+            ] {
+                let err = transform_window_sql(source, query).await.unwrap_err();
+                assert!(
+                    matches!(&err, crate::DataFusionError::Plan(message)
+                        if message.contains("IGNORE NULLS") && message.contains(&source.to_string())),
+                    "{source} returned {err} for {query}"
+                );
+            }
         }
         Ok(())
     }
