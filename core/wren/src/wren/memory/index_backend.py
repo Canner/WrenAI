@@ -17,17 +17,46 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 from abc import ABC, abstractmethod
 from importlib.util import find_spec
 from pathlib import Path
 
 from wren.memory.markdown import load_query_pairs
 
-_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_LATIN = r"0-9a-z\u00c0-\u024f\u1e00-\u1eff"
+# Thai, Lao, Burmese, Khmer, Japanese and Chinese have no spaces between words, and
+# Korean attaches particles to them, so these are matched by character pairs.
+_UNSEGMENTED = (
+    r"\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3005\u3040-\u30ff"
+    r"\u3400-\u9fff\uac00-\ud7a3\U00020000-\U0003ffff"
+)
+# Latin text, unsegmented text and everything else are separate tokens even when
+# they touch, so "SQL은" and "2025年" still yield "sql" and "2025".
+_TOKEN_RE = re.compile(
+    rf"[{_LATIN}][{_LATIN}\u0300-\u036f]*"
+    rf"|(?P<unsegmented>[{_UNSEGMENTED}]+)"
+    rf"|[^\s{_LATIN}{_UNSEGMENTED}]+"
+)
+# Arabic short vowels and tatweel are optional in writing.
+_ARABIC_OPTIONAL_RE = re.compile(r"[\u0640\u064b-\u0652\u0670]")
 
 
 def _tokens(text: str) -> set[str]:
-    return {t for t in _TOKEN_RE.findall((text or "").lower()) if len(t) >= 2}
+    text = unicodedata.normalize("NFC", text or "").lower()
+    text = _ARABIC_OPTIONAL_RE.sub("", text)
+    # Combining marks are part of the word (Hindi vowel signs, for example).
+    text = "".join(
+        c if c.isalnum() or unicodedata.category(c)[0] == "M" else " " for c in text
+    )
+    tokens: set[str] = set()
+    for match in _TOKEN_RE.finditer(text):
+        token = match.group()
+        if match["unsegmented"]:
+            tokens.update(token[i : i + 2] for i in range(len(token) - 1))
+        elif len(token) >= 2:
+            tokens.add(token)
+    return tokens
 
 
 def _pair_to_result(pair: dict, *, score: int | None = None) -> dict:
