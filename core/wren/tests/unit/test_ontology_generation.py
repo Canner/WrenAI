@@ -620,3 +620,49 @@ def test_foreign_key_requires_declared_parent_label(draft_project):
     req.entities["customer"].canonical_key = "customer_accounts.account_name"
     with pytest.raises(ValueError, match="canonical model"):
         gen.check_requirements(req, source)
+
+
+def test_policy_role_corrects_assignment_alias_without_retry(draft_project):
+    _, data, project = draft_project
+    _, source = gen.inputs(project)
+    source["rules"] = ["For area VP reporting use work date."]
+    raw = _contract(data)
+    raw["entities"]["area_vp"]["alternate_name"] = "branch_assignment.branch"
+    ask = Mock(return_value=raw)
+    plan, _ = gen._requirements(source, {}, "offline", ask, [])
+    assert ask.call_count == 1
+    assert plan.entities["area_vp"].alternate_name == "branch_assignment.area_vp"
+    assert raw["entities"]["area_vp"]["alternate_name"] == "branch_assignment.branch"
+
+
+def test_binding_keeps_distinct_roles_and_rejects_ambiguous_repairs(draft_project):
+    _, data, project = draft_project
+    _, source = gen.inputs(project)
+    source["rules"] = ["For area VP reporting use work date."]
+    raw = _contract(data)
+    role = raw["entities"]["area_vp"]
+    role["alternate_name"] = "branch_assignment.branch"
+    raw["entities"]["site"] = dict(
+        role,
+        canonical_key="branch_assignment.branch",
+        display_label="branch_assignment.branch",
+        alternate_name="branch_assignment.area_vp",
+    )
+    bound = gen.normalize_requirements(raw, source)["entities"]
+    assert bound["site"]["canonical_key"] == "branch_assignment.branch"
+    assert bound["area_vp"]["alternate_name"] == "branch_assignment.area_vp"
+    source["rules"].append("For branch reporting use work date.")
+    assert gen.normalize_requirements(raw, source)["entities"] == raw["entities"]
+
+
+def test_restore_parent_label_before_linking_alias(draft_project):
+    _, data, project = draft_project
+    _, source = gen.inputs(project)
+    source["rules"] = ["Include naming variants across linked accounts."]
+    req = gen.Requirements.model_validate(_contract(data))
+    customer = req.entities["customer"]
+    customer.alternate_name = customer.display_label
+    customer.display_label = customer.canonical_key
+    gen.check_requirements(req, source)
+    assert customer.display_label == "customer_master.legal_name"
+    assert customer.alternate_name == "customer_accounts.account_name"

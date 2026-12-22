@@ -175,17 +175,18 @@ def _normalize_roles(entities, fields, rules):
                 re.I,
             )
         ]
-        if (
-            len(roles) == 1
-            and roles[0] in (b.get("alternate_name"), b.get("display_label"))
-            and not any(
-                isinstance(other, dict) and other.get("canonical_key") == roles[0]
-                for other in entities.values()
-            )
+        if len(roles) != 1:
+            continue
+        role = roles[0]
+        # The holder is its own identity. The site it manages is not an alias,
+        # even when a separate site binding appears in the same draft.
+        if b["canonical_key"] == role:
+            b.update(display_label=role, alternate_name=role)
+        elif role in (b.get("alternate_name"), b.get("display_label")) and not any(
+            isinstance(other, dict) and other.get("canonical_key") == role
+            for other in entities.values()
         ):
-            b.update(
-                canonical_key=roles[0], display_label=roles[0], alternate_name=roles[0]
-            )
+            b.update(canonical_key=role, display_label=role, alternate_name=role)
 
 
 def _entity_placeholder(p, keys, rules):

@@ -549,6 +549,21 @@ def check_requirements(plan: Requirements, source: dict) -> list[str]:
                             f"Multiple required alias sources for {parent_key} exceed the single-alias runtime"
                         )
                     for binding in bindings:
+                        # Preserve the declared parent name before installing the
+                        # linked alias. An ID is not a display name for that alias.
+                        if binding.display_label == parent_key:
+                            labels = [
+                                (parent[0], c["name"])
+                                for c in models[parent[0]]["columns"]
+                                if _name_field((parent[0], c["name"]))
+                            ]
+                            if len(labels) == 1 and binding.alternate_name == ".".join(
+                                labels[0]
+                            ):
+                                binding.display_label = binding.alternate_name
+                                repairs.append(
+                                    f"Rule {i}: retained label {binding.display_label}"
+                                )
                         if binding.alternate_name != names[0]:
                             repairs.append(
                                 f"Rule {i}: bound {names[0]} to {parent_key}"
