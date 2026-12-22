@@ -18,9 +18,15 @@
  */
 use crate::mdl::dialect::inner_dialect::{get_inner_dialect, InnerDialect};
 use crate::mdl::manifest::DataSource;
-use datafusion::common::Result;
+use datafusion::arrow::datatypes::DataType;
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion::common::{internal_err, Result};
+use datafusion::logical_expr::expr::NullTreatment;
 use datafusion::logical_expr::sqlparser::keywords::ALL_KEYWORDS;
-use datafusion::logical_expr::Expr;
+use datafusion::logical_expr::{
+    ColumnarValue, Expr, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
+    Signature, Volatility,
+};
 use datafusion::scalar::ScalarValue;
 use datafusion::sql::sqlparser::ast::{self, WindowFrameBound};
 use datafusion::sql::sqlparser::tokenizer::Span;
@@ -30,11 +36,46 @@ use datafusion::sql::unparser::dialect::{
 use datafusion::sql::unparser::Unparser;
 use regex::Regex;
 
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct WindowNullTreatment(Signature);
+
+const WINDOW_NULL_TREATMENT: &str = "__wren_window_null_treatment";
+
+impl ScalarUDFImpl for WindowNullTreatment {
+    fn name(&self) -> &str {
+        WINDOW_NULL_TREATMENT
+    }
+
+    // DataFusion matches projection columns to window expressions by schema name.
+    fn schema_name(&self, args: &[Expr]) -> Result<String> {
+        let Some(arg) = args.first() else {
+            return internal_err!("WindowNullTreatment expects one argument");
+        };
+        Ok(arg.schema_name().to_string())
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.0
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        let Some(arg_type) = arg_types.first() else {
+            return internal_err!("WindowNullTreatment expects one argument type");
+        };
+        Ok(arg_type.clone())
+    }
+
+    fn invoke_with_args(&self, _: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        internal_err!("WindowNullTreatment is only used during SQL generation")
+    }
+}
+
 /// WrenDialect is a dialect for Wren engine. Handle the identifier quote style based on the
 /// original Datafusion Dialect implementation but with more strict rules.
 /// If the identifier isn't lowercase, it will be quoted.
 pub struct WrenDialect {
     inner_dialect: Box<dyn InnerDialect>,
+    null_treatment_in_args: bool,
 }
 
 impl Dialect for WrenDialect {
@@ -64,6 +105,29 @@ impl Dialect for WrenDialect {
         func_name: &str,
         args: &[Expr],
     ) -> Result<Option<ast::Expr>> {
+        if let (WINDOW_NULL_TREATMENT, [expr @ Expr::WindowFunction(window)]) =
+            (func_name, args)
+        {
+            let treatment = match window.params.null_treatment {
+                Some(NullTreatment::IgnoreNulls) => ast::NullTreatment::IgnoreNulls,
+                Some(NullTreatment::RespectNulls) => ast::NullTreatment::RespectNulls,
+                None => return internal_err!("Expected window null treatment"),
+            };
+            let ast::Expr::Function(mut function) = unparser.expr_to_sql(expr)? else {
+                return internal_err!("Expected window function");
+            };
+            if self.null_treatment_in_args {
+                let ast::FunctionArguments::List(args) = &mut function.args else {
+                    return internal_err!("Expected window function arguments");
+                };
+                args.clauses
+                    .push(ast::FunctionArgumentClause::IgnoreOrRespectNulls(treatment));
+            } else {
+                function.null_treatment = Some(treatment);
+            }
+            return Ok(Some(ast::Expr::Function(function)));
+        }
+
         if let Some(function) = self
             .inner_dialect
             .scalar_function_to_sql_overrides(unparser, func_name, args)?
@@ -127,7 +191,40 @@ impl WrenDialect {
     pub fn new(data_source: &DataSource) -> Self {
         Self {
             inner_dialect: get_inner_dialect(data_source),
+            null_treatment_in_args: matches!(
+                data_source,
+                DataSource::BigQuery
+                    | DataSource::DuckDB
+                    | DataSource::LocalFile
+                    | DataSource::S3File
+                    | DataSource::GcsFile
+                    | DataSource::MinioFile
+            ),
         }
+    }
+
+    /// DataFusion 55 drops null treatment when building the window Function AST.
+    /// Route only affected windows through the scalar dialect hook, keeping each
+    /// modifier attached to its expression even if projections reorder or reuse it.
+    pub(crate) fn prepare_window_null_treatment(
+        plan: LogicalPlan,
+    ) -> Result<LogicalPlan> {
+        plan.transform_with_subqueries(|plan| {
+            if !matches!(plan, LogicalPlan::Window(_)) {
+                return Ok(Transformed::no(plan));
+            }
+            plan.map_expressions(|expr| {
+                expr.transform_up(|expr| match &expr {
+                    Expr::WindowFunction(w) if w.params.null_treatment.is_some() => {
+                        let signature = Signature::any(1, Volatility::Immutable);
+                        let wrapper = ScalarUDF::from(WindowNullTreatment(signature));
+                        Ok(Transformed::yes(wrapper.call(vec![expr])))
+                    }
+                    _ => Ok(Transformed::no(expr)),
+                })
+            })
+        })
+        .data()
     }
 }
 
