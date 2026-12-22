@@ -70,22 +70,11 @@ impl ScalarUDFImpl for WindowNullTreatment {
     }
 }
 
-enum NullTreatmentStyle {
-    InArgs,
-    AfterArgs,
-    Unsupported(DataSource),
-}
-
-fn check_default_null_treatment(
-    source: DataSource,
-    treatment: NullTreatment,
-) -> Result<()> {
-    match treatment {
-        NullTreatment::IgnoreNulls => {
-            plan_err!("{source} does not support IGNORE NULLS in window functions")
-        }
-        NullTreatment::RespectNulls => Ok(()),
-    }
+enum NullTreatmentAction {
+    InArgs(ast::NullTreatment),
+    AfterArgs(ast::NullTreatment),
+    AppendBoolTrue,
+    Omit,
 }
 
 /// WrenDialect is a dialect for Wren engine. Handle the identifier quote style based on the
@@ -93,7 +82,7 @@ fn check_default_null_treatment(
 /// If the identifier isn't lowercase, it will be quoted.
 pub struct WrenDialect {
     inner_dialect: Box<dyn InnerDialect>,
-    null_treatment_style: NullTreatmentStyle,
+    data_source: DataSource,
 }
 
 impl Dialect for WrenDialect {
@@ -126,30 +115,34 @@ impl Dialect for WrenDialect {
         if let (WINDOW_NULL_TREATMENT, [expr @ Expr::WindowFunction(window)]) =
             (func_name, args)
         {
-            let treatment = match window.params.null_treatment {
-                Some(NullTreatment::IgnoreNulls) => ast::NullTreatment::IgnoreNulls,
-                Some(NullTreatment::RespectNulls) => ast::NullTreatment::RespectNulls,
-                None => return internal_err!("Expected window null treatment"),
+            let Some(treatment) = window.params.null_treatment else {
+                return internal_err!("Expected window null treatment");
             };
+            let action = self.resolve_null_treatment(window.fun.name(), treatment)?;
             let ast::Expr::Function(mut function) = unparser.expr_to_sql(expr)? else {
                 return internal_err!("Expected window function");
             };
-            match self.null_treatment_style {
-                NullTreatmentStyle::InArgs => {
-                    let ast::FunctionArguments::List(args) = &mut function.args else {
-                        return internal_err!("Expected window function arguments");
-                    };
+            let ast::FunctionArguments::List(args) = &mut function.args else {
+                return internal_err!("Expected window function arguments");
+            };
+            match action {
+                NullTreatmentAction::InArgs(treatment) => {
                     args.clauses
                         .push(ast::FunctionArgumentClause::IgnoreOrRespectNulls(
                             treatment,
                         ));
                 }
-                NullTreatmentStyle::AfterArgs => {
-                    function.null_treatment = Some(treatment)
+                NullTreatmentAction::AfterArgs(treatment) => {
+                    function.null_treatment = Some(treatment);
                 }
-                NullTreatmentStyle::Unsupported(source) => {
-                    check_default_null_treatment(source, treatment.into())?
+                NullTreatmentAction::AppendBoolTrue => {
+                    args.args.push(ast::FunctionArg::Unnamed(
+                        ast::FunctionArgExpr::Expr(ast::Expr::value(
+                            ast::Value::Boolean(true),
+                        )),
+                    ));
                 }
+                NullTreatmentAction::Omit => {}
             }
             return Ok(Some(ast::Expr::Function(function)));
         }
@@ -217,31 +210,74 @@ impl WrenDialect {
     pub fn new(data_source: &DataSource) -> Self {
         Self {
             inner_dialect: get_inner_dialect(data_source),
-            null_treatment_style: match data_source {
-                DataSource::BigQuery
-                | DataSource::DuckDB
-                | DataSource::LocalFile
-                | DataSource::S3File
-                | DataSource::GcsFile
-                | DataSource::MinioFile
-                | DataSource::StarRocks => NullTreatmentStyle::InArgs,
-                DataSource::Postgres | DataSource::MySQL => {
-                    NullTreatmentStyle::Unsupported(*data_source)
+            data_source: *data_source,
+        }
+    }
+
+    fn resolve_null_treatment(
+        &self,
+        func_name: &str,
+        treatment: NullTreatment,
+    ) -> Result<NullTreatmentAction> {
+        use NullTreatmentAction::{AfterArgs, AppendBoolTrue, InArgs, Omit};
+
+        let treatment = match treatment {
+            NullTreatment::IgnoreNulls => ast::NullTreatment::IgnoreNulls,
+            NullTreatment::RespectNulls => ast::NullTreatment::RespectNulls,
+        };
+        match self.data_source {
+            DataSource::BigQuery
+                if func_name.eq_ignore_ascii_case("lead")
+                    || func_name.eq_ignore_ascii_case("lag") =>
+            {
+                match treatment {
+                    ast::NullTreatment::IgnoreNulls => plan_err!(
+                        "BigQuery does not support IGNORE NULLS for {func_name}"
+                    ),
+                    ast::NullTreatment::RespectNulls => Ok(Omit),
                 }
-                DataSource::Clickhouse
-                | DataSource::Canner
-                | DataSource::Trino
-                | DataSource::MSSQL
-                | DataSource::Doris
-                | DataSource::Pinot
-                | DataSource::Snowflake
-                | DataSource::Datafusion
-                | DataSource::Oracle
-                | DataSource::Athena
-                | DataSource::Redshift
-                | DataSource::Databricks
-                | DataSource::Spark => NullTreatmentStyle::AfterArgs,
+            }
+            DataSource::BigQuery
+            | DataSource::DuckDB
+            | DataSource::LocalFile
+            | DataSource::S3File
+            | DataSource::GcsFile
+            | DataSource::MinioFile => Ok(InArgs(treatment)),
+            DataSource::StarRocks => match treatment {
+                ast::NullTreatment::IgnoreNulls => Ok(AfterArgs(treatment)),
+                ast::NullTreatment::RespectNulls => Ok(Omit),
             },
+            DataSource::Doris => match treatment {
+                ast::NullTreatment::RespectNulls => Ok(Omit),
+                ast::NullTreatment::IgnoreNulls
+                    if func_name.eq_ignore_ascii_case("first_value")
+                        || func_name.eq_ignore_ascii_case("last_value") =>
+                {
+                    Ok(AppendBoolTrue)
+                }
+                ast::NullTreatment::IgnoreNulls => {
+                    plan_err!("Doris does not support IGNORE NULLS for {func_name}")
+                }
+            },
+            DataSource::Postgres | DataSource::MySQL => match treatment {
+                ast::NullTreatment::IgnoreNulls => plan_err!(
+                    "{} does not support IGNORE NULLS in window functions",
+                    self.data_source
+                ),
+                ast::NullTreatment::RespectNulls => Ok(Omit),
+            },
+            DataSource::Clickhouse
+            | DataSource::Canner
+            | DataSource::Trino
+            | DataSource::MSSQL
+            | DataSource::Pinot
+            | DataSource::Snowflake
+            | DataSource::Datafusion
+            | DataSource::Oracle
+            | DataSource::Athena
+            | DataSource::Redshift
+            | DataSource::Databricks
+            | DataSource::Spark => Ok(AfterArgs(treatment)),
         }
     }
 
@@ -262,10 +298,9 @@ impl WrenDialect {
                         let Some(treatment) = w.params.null_treatment else {
                             return Ok(Transformed::no(expr));
                         };
-                        if let NullTreatmentStyle::Unsupported(source) =
-                            self.null_treatment_style
+                        if let NullTreatmentAction::Omit =
+                            self.resolve_null_treatment(w.fun.name(), treatment)?
                         {
-                            check_default_null_treatment(source, treatment)?;
                             return Ok(Transformed::no(expr));
                         }
                         let signature = Signature::any(1, Volatility::Immutable);

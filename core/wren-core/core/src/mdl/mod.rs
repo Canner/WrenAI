@@ -5522,6 +5522,8 @@ mod test {
         let over = r#"OVER (ORDER BY t."id" ASC NULLS LAST)"#;
         let inside = format!("SELECT last_value(t.v IGNORE NULLS) {over}, last_value(t.v RESPECT NULLS) {over}, last_value(t.v) {over} FROM ");
         let outside = format!("SELECT last_value(t.v) IGNORE NULLS {over}, last_value(t.v) RESPECT NULLS {over}, last_value(t.v) {over} FROM ");
+        let starrocks = format!("SELECT last_value(t.v) IGNORE NULLS {over}, last_value(t.v) {over}, last_value(t.v) {over} FROM ");
+        let doris = format!("SELECT last_value(t.v, true) {over}, last_value(t.v) {over}, last_value(t.v) {over} FROM ");
         let oracle = outside
             .replace("t.v", r#""t"."v""#)
             .replace("t.", r#""t"."#);
@@ -5532,12 +5534,12 @@ mod test {
             (DataSource::S3File, &inside),
             (DataSource::MinioFile, &inside),
             (DataSource::GcsFile, &inside),
-            (DataSource::StarRocks, &inside),
+            (DataSource::StarRocks, &starrocks),
             (DataSource::Snowflake, &outside),
             (DataSource::Canner, &outside),
             (DataSource::Trino, &outside),
             (DataSource::MSSQL, &outside),
-            (DataSource::Doris, &outside),
+            (DataSource::Doris, &doris),
             (DataSource::Pinot, &outside),
             (DataSource::Oracle, &oracle),
             (DataSource::Athena, &outside),
@@ -5549,6 +5551,62 @@ mod test {
         ] {
             let actual = transform_window_sql(source, sql).await?;
             assert!(actual.starts_with(expected), "{source} generated {actual}");
+        }
+
+        for (source, call, expected) in [
+            (
+                DataSource::StarRocks,
+                "LEAD(v, 2)",
+                "lead(t.v, 2) IGNORE NULLS",
+            ),
+            (
+                DataSource::StarRocks,
+                "LAG(v, 2)",
+                "lag(t.v, 2) IGNORE NULLS",
+            ),
+            (
+                DataSource::BigQuery,
+                "FIRST_VALUE(v)",
+                "first_value(t.v IGNORE NULLS)",
+            ),
+            (
+                DataSource::BigQuery,
+                "NTH_VALUE(v, 2)",
+                "nth_value(t.v, 2 IGNORE NULLS)",
+            ),
+            (
+                DataSource::Doris,
+                "FIRST_VALUE(v)",
+                "first_value(t.v, true)",
+            ),
+        ] {
+            let query = format!("SELECT {call} IGNORE NULLS OVER (ORDER BY id) FROM t");
+            let actual = transform_window_sql(source, &query).await?;
+            assert!(
+                actual.starts_with(&format!("SELECT {expected} {over} FROM ")),
+                "{source} generated {actual}"
+            );
+        }
+
+        for (source, call) in [
+            (DataSource::BigQuery, "LEAD(v)"),
+            (DataSource::BigQuery, "LAG(v)"),
+            (DataSource::Doris, "LEAD(v)"),
+            (DataSource::Doris, "LAG(v)"),
+            (DataSource::Doris, "NTH_VALUE(v, 2)"),
+        ] {
+            let query = format!("SELECT {call} IGNORE NULLS OVER (ORDER BY id) FROM t");
+            let err = transform_window_sql(source, &query).await.unwrap_err();
+            assert!(
+                matches!(&err, crate::DataFusionError::Plan(message)
+                    if message.contains("IGNORE NULLS") && message.contains(&format!("{source:?}"))),
+                "{source} returned {err} for {query}"
+            );
+            assert_eq!(
+                transform_window_sql(source, &query.replace("IGNORE", "RESPECT")).await?,
+                transform_window_sql(source, &query.replace(" IGNORE NULLS", "")).await?,
+                "{source} should omit RESPECT NULLS for {call}"
+            );
         }
 
         let respect = "SELECT LAST_VALUE(v) RESPECT NULLS OVER (ORDER BY id) FROM t";
