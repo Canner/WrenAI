@@ -746,7 +746,8 @@ def test_extra_project_cli(monkeypatch):
     run = Mock()
     monkeypatch.setattr(serve_cli, "_load_mcp_context", load)
     monkeypatch.setattr(mcp_server, "run_server", run)
-    args = ["mcp", "--extra-project", "sales=other"]
+    monkeypatch.setattr(serve_cli, "_required_project_profile", lambda path: "pinned")
+    args = ["mcp", "--project", "main", "--extra-project", "sales=other"]
     runner = CliRunner()
     for flags in (
         ["--allow-write"],
@@ -759,7 +760,7 @@ def test_extra_project_cli(monkeypatch):
     load.assert_not_called()
     result = runner.invoke(serve_cli.serve_app, args)
     assert result.exit_code == 0, result.output
-    load.assert_called_with(Path("other"), None, False, False, False)
+    load.assert_called_with(Path("other"), "pinned", False, False, False)
     run.assert_called_once_with("main", extra_projects={"sales": "other"})
 
 
@@ -786,6 +787,8 @@ def test_extra_project_uses_pinned_duckdb(tmp_path, monkeypatch):
         tmp_path,
         monkeypatch,
         "run_sql",
+        "--profile",
+        "local",
         "--extra-project",
         f"finance={other}",
         prepare=prepare,
@@ -793,3 +796,49 @@ def test_extra_project_uses_pinned_duckdb(tmp_path, monkeypatch):
     sql = "SELECT o_orderkey FROM orders"
     assert run(sql, project="finance")["rows"] == [{"o_orderkey": 42}]
     assert run(sql)["rows"] == [{"o_orderkey": 1}]
+
+
+def test_multi_project_rejects_http_before_build(tmp_path, monkeypatch):
+    from wren import mcp_server  # noqa: PLC0415
+
+    build = Mock()
+    monkeypatch.setattr(mcp_server, "build_server", build)
+    with pytest.raises(ValueError, match="stdio"):
+        mcp_server.run_server(
+            _make_ctx(tmp_path),
+            extra_projects={"other": _make_ctx(tmp_path / "other")},
+            transport="http",
+        )
+    build.assert_not_called()
+
+
+@pytest.mark.parametrize("missing", ["main", "other"])
+def test_multi_project_requires_explicit_profiles(tmp_path, monkeypatch, missing):
+    from typer.testing import CliRunner  # noqa: PLC0415
+
+    from wren import cli, mcp_server, profile, serve_cli  # noqa: PLC0415
+
+    for name in ("main", "other"):
+        root = tmp_path / name
+        (root / "target").mkdir(parents=True)
+        (root / "wren_project.yml").write_text("schema_version: 5\n")
+        (root / "target" / "mdl.json").write_text("{}")
+    build = Mock(side_effect=AssertionError("Unexpected fallback to active profile"))
+    monkeypatch.setattr(cli, "_build_engine", build)
+    monkeypatch.setattr(profile, "get_active_profile", build)
+    run = Mock()
+    monkeypatch.setattr(mcp_server, "run_server", run)
+    args = [
+        "mcp",
+        "--project",
+        str(tmp_path / "main"),
+        "--extra-project",
+        f"other={tmp_path / 'other'}",
+    ]
+    if missing == "other":
+        (tmp_path / "main" / "wren_project.yml").write_text("profile: sales\n")
+    result = CliRunner().invoke(serve_cli.serve_app, args)
+    assert result.exit_code == 2, result.output
+    assert "profile" in result.output
+    build.assert_not_called()
+    run.assert_not_called()

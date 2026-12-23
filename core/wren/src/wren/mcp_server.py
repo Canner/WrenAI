@@ -121,7 +121,10 @@ class ProjectRegistry:
 
         def register(handler):
             signature = inspect.signature(handler, eval_str=True)
-            params = list(signature.parameters.values())[1:]
+            # FastMCP reads this signature to generate the public tool schema.
+            params = [
+                param for name, param in signature.parameters.items() if name != "ctx"
+            ]
             if self.multi:
                 params.append(
                     inspect.Parameter(
@@ -133,8 +136,8 @@ class ProjectRegistry:
                 )
 
             @wraps(handler)
-            def routed(*args, **kwargs):
-                alias = kwargs.pop("project", "default")
+            def routed(*args, project="default", **kwargs):
+                alias = project
                 if alias not in self.projects:
                     raise ValueError(
                         "Unknown project alias. Use list_projects to see available projects."
@@ -767,6 +770,8 @@ def run_server(
     port: int = 8080,
 ) -> None:
     """Build the FastMCP server and run it on the given transport."""
+    if extra_projects and transport != "stdio":
+        raise ValueError("Multi-project mode requires stdio transport")
     mcp = (
         build_server(ctx, extra_projects=extra_projects)
         if extra_projects

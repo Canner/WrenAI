@@ -268,10 +268,22 @@ def serve_mcp(
             )
         paths[alias] = Path(path)
 
+    if paths:
+        from wren.context import discover_project_path  # noqa: PLC0415
+
+        project = discover_project_path(str(project) if project else None)
+        if profile is None:
+            profile = _required_project_profile(project)
+        # Validate every binding before opening any engines.
+        profiles = {
+            name: _required_project_profile(path.expanduser())
+            for name, path in paths.items()
+        }
+
     ctx = _load_mcp_context(project, profile, allow_write, no_connect, strict)
     if paths:
         extra = {
-            name: _load_mcp_context(path, None, False, False, strict)
+            name: _load_mcp_context(path, profiles[name], False, False, strict)
             for name, path in paths.items()
         }
         run_server(ctx, extra_projects=extra)
@@ -289,6 +301,24 @@ def serve_mcp(
             strict=strict,
         )
     run_server(ctx, transport=transport, host=host, port=port)
+
+
+def _required_project_profile(path: Path) -> str:
+    """Multi-project routing must never inherit the global active profile."""
+    import yaml  # noqa: PLC0415
+
+    from wren.context import load_project_config  # noqa: PLC0415
+
+    try:
+        config = load_project_config(path)
+    except (OSError, yaml.YAMLError, UnicodeError) as exc:
+        raise typer.BadParameter(f"Cannot read wren_project.yml in {path}") from exc
+    name = config.get("profile") if isinstance(config, dict) else None
+    if not isinstance(name, str) or not name.strip():
+        raise typer.BadParameter(
+            f"Multi-project mode requires a profile in {path / 'wren_project.yml'}"
+        )
+    return name.strip()
 
 
 def _load_mcp_context(

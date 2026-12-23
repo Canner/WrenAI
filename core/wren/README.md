@@ -198,8 +198,9 @@ wren serve mcp --project ./sales --extra-project finance=./finance
 
 Repeat `--extra-project NAME=PATH` to add projects. Use Python identifiers
 as names. The reserved alias `default` selects the main project (sales here).
-`--profile` applies only to the main project. Extra projects use normal
-project profile resolution.
+`--profile` applies only to the main project. Each project requires a non-empty
+`profile` in `wren_project.yml` unless the main project uses `--profile`.
+Multi-project mode never falls back to the global active profile.
 
 Call `list_projects` to discover aliases. For example, call `list_cubes`
 with `{"project":"finance"}` and pass the same alias to `query_cube`.
