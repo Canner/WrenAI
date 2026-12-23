@@ -1437,6 +1437,114 @@ class TestDialectMapping:
         assert get_sqlglot_dialect(DataSource.local_file) == "duckdb"
 
 
+def _extract_column_manifest(part: str, column_type: str = "timestamp") -> dict:
+    return {
+        "catalog": "wren",
+        "schema": "public",
+        "models": [
+            {
+                "name": "orders",
+                "tableReference": {"schema": "main", "table": "orders"},
+                "columns": [
+                    {"name": "o_orderkey", "type": "integer"},
+                    {"name": "o_orderdate", "type": column_type},
+                    {
+                        "name": "order_part",
+                        "type": "integer",
+                        "expression": f"EXTRACT({part} FROM o_orderdate)",
+                        "isCalculated": True,
+                    },
+                ],
+                "primaryKey": "o_orderkey",
+            }
+        ],
+    }
+
+
+def _plan_extract(
+    part: str, data_source: DataSource, column_type: str = "timestamp"
+) -> str:
+    manifest = _b64(_extract_column_manifest(part, column_type))
+    with WrenEngine(manifest, data_source, {}) as engine:
+        return engine.dry_plan("SELECT order_part FROM orders")
+
+
+class TestDatePartRendering:
+    """wren-core plans ``EXTRACT(part FROM x)`` as ``date_part('PART', x)``.
+
+    Trino has no ``date_part`` function (#1559), so a model CTE planned for
+    Trino must render it as ``EXTRACT``. Other dialects keep ``date_part``.
+    """
+
+    @pytest.mark.parametrize("data_source", [DataSource.trino, DataSource.canner])
+    def test_trino_model_cte_renders_extract(self, data_source):
+        planned_sql = _plan_extract("YEAR", data_source)
+        assert "date_part" not in planned_sql.lower()
+        assert "EXTRACT(YEAR FROM orders.o_orderdate) AS order_part" in planned_sql
+
+    @pytest.mark.parametrize(
+        ("part", "expected"),
+        [
+            # Same meaning in both engines.
+            ("quarter", "EXTRACT(QUARTER FROM orders.o_orderdate)"),
+            ("DOY", "EXTRACT(DOY FROM orders.o_orderdate)"),
+            # DataFusion counts Sunday as 0, Trino as 7.
+            ("DOW", "(EXTRACT(DOW FROM orders.o_orderdate) % 7)"),
+            # DataFusion's ISO parts have other names in Trino.
+            ("ISODOW", "EXTRACT(DOW FROM orders.o_orderdate)"),
+            ("ISOYEAR", "EXTRACT(YEAR_OF_WEEK FROM orders.o_orderdate)"),
+            # No cast: CAST(x AS TIMESTAMP) would drop a time zone.
+            ("EPOCH", "TO_UNIXTIME(orders.o_orderdate)"),
+            ("epoch", "TO_UNIXTIME(orders.o_orderdate)"),
+        ],
+    )
+    def test_trino_part_mapping(self, part, expected):
+        assert f"SELECT {expected} AS order_part" in _plan_extract(
+            part, DataSource.trino
+        )
+
+    @pytest.mark.parametrize(
+        ("part", "field"),
+        [
+            # DataFusion accepts these spellings; wren-core keeps them as written.
+            ("QTR", "QUARTER"),
+            ("years", "YEAR"),
+            ("MONS", "MONTH"),
+            ("WEEKS", "WEEK"),
+            ("DAYS", "DAY"),
+            ("HRS", "HOUR"),
+            ("MIN", "MINUTE"),
+            ("mins", "MINUTE"),
+            ("SEC", "SECOND"),
+            ("SECS", "SECOND"),
+        ],
+    )
+    def test_trino_part_alias_mapping(self, part, field):
+        assert (
+            f"SELECT EXTRACT({field} FROM orders.o_orderdate) AS order_part"
+            in _plan_extract(part, DataSource.trino)
+        )
+
+    def test_trino_epoch_of_date_column(self):
+        # Trino coerces DATE to timestamp with time zone implicitly.
+        planned_sql = _plan_extract("EPOCH", DataSource.trino, column_type="date")
+        assert "SELECT TO_UNIXTIME(orders.o_orderdate) AS order_part" in planned_sql
+
+    @pytest.mark.parametrize(
+        "part", ["MILLISECOND", "MICROSECOND", "CENTURY", "TIMEZONE_HOUR"]
+    )
+    def test_trino_unsupported_part_raises(self, part):
+        with pytest.raises(
+            WrenError, match=f"date part '{part}' is not supported on Trino"
+        ) as exc:
+            _plan_extract(part, DataSource.trino)
+        assert exc.value.error_code == ErrorCode.INVALID_SQL
+
+    def test_postgres_model_cte_keeps_date_part(self):
+        planned_sql = _plan_extract("YEAR", DataSource.postgres)
+        assert "DATE_PART('YEAR', orders.o_orderdate) AS order_part" in planned_sql
+
+
 # ---------------------------------------------------------------------------
 # Tests: case-insensitive column & model binding
 # ---------------------------------------------------------------------------
