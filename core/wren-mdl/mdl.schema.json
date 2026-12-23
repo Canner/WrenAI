@@ -4,6 +4,10 @@
   "title": "WrenMDL Manifest Schema",
   "description": "A schema for WrenMDL manifest file",
   "$defs": {
+    "bindingIdentifier": {
+      "type": "string",
+      "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+    },
     "column": {
       "type": "object",
       "properties": {
@@ -226,6 +230,38 @@
   },
   "type": "object",
   "properties": {
+    "entities": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": { "$ref": "#/$defs/bindingIdentifier" },
+          "source": { "$ref": "#/$defs/bindingIdentifier" },
+          "id": { "$ref": "#/$defs/bindingIdentifier" },
+          "label": { "$ref": "#/$defs/bindingIdentifier" },
+          "aliases": { "type": "array", "items": { "$ref": "#/$defs/bindingIdentifier" } }
+        },
+        "required": ["name", "source", "id", "label"],
+        "additionalProperties": false
+      }
+    },
+    "bindings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": { "$ref": "#/$defs/bindingIdentifier" },
+          "cube": { "$ref": "#/$defs/bindingIdentifier" },
+          "measure": { "$ref": "#/$defs/bindingIdentifier" },
+          "entity": { "$ref": "#/$defs/bindingIdentifier" },
+          "dimension": { "$ref": "#/$defs/bindingIdentifier" },
+          "date": { "$ref": "#/$defs/bindingIdentifier" },
+          "unit": { "type": "string", "minLength": 1, "maxLength": 64 }
+        },
+        "required": ["name", "cube", "measure", "entity", "dimension", "date", "unit"],
+        "additionalProperties": false
+      }
+    },
     "$schema": {
       "description": "the schema of WrenMDL",
       "type": "string",

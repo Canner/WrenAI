@@ -190,6 +190,9 @@ def convert_mdl_to_project(
         project_config["schema"] = mdl_json["schema"]
     if "dataSource" in mdl_json:
         project_config["data_source"] = mdl_json["dataSource"]
+    for section in ("entities", "bindings"):
+        if section in mdl_json:
+            project_config[section] = _convert_keys_to_snake(mdl_json[section])
 
     files.append(
         ProjectFile(
@@ -951,6 +954,9 @@ def build_manifest(project_path: Path) -> dict:
         "views": views,
         "cubes": cubes,
     }
+    for section in ("entities", "bindings"):
+        if section in project_config:
+            manifest[section] = project_config[section]
     data_source = project_config.get("data_source")
     if data_source:
         manifest["data_source"] = data_source
@@ -963,6 +969,10 @@ def build_json(project_path: Path) -> dict:
     Stamps layoutVersion based on schema_version mapping.
     """
     manifest = _convert_keys(build_manifest(project_path))
+    if "entities" in manifest or "bindings" in manifest:
+        from wren.mdl_bindings import validate_bindings  # noqa: PLC0415
+
+        validate_bindings(manifest)
     sv = get_schema_version(project_path)
     manifest["layoutVersion"] = _LAYOUT_VERSION_MAP.get(sv, 1)
     return manifest
@@ -1653,6 +1663,12 @@ def validate_project(project_path: Path) -> list[ValidationError]:
                                 f"references unknown dimension '{level}'",
                             )
                         )
+
+    if not errors and ("entities" in config or "bindings" in config):
+        try:
+            build_json(project_path)
+        except ValueError as exc:
+            errors.append(ValidationError("error", PROJECT_FILE, str(exc)))
 
     return errors
 
