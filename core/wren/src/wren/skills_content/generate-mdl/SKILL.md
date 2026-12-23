@@ -265,6 +265,12 @@ Ask the user to describe:
 These descriptions are indexed by `wren memory index` and significantly
 improve LLM query accuracy.
 
+### Step 5 — Generate embedded entities
+
+Infer the business entities used to filter existing cubes from the current MDL and approved vocabulary. Use the exact public names when supplied. For each entity choose a single model or view projecting the stable ID, display label and all supported aliases together. Prefer a directory view covering all account aliases and a key shared with the cube dimension. Include public employee codes as aliases even when they are the ID. Never infer identity from a relationship alone. A label need not be unique. Require explicit view projections and identifier-style column names. Omit unsupported entities.
+
+Produce a JSON object with an `entities` array. Each entry has string fields `name`, `source`, `id`, `label` and an `aliases` array of column names. Use actual column names, never literal data values or SQL expressions. Merge by name into the top level of wren_project.yml without replacing unrelated or manually maintained metadata. Validate and build. When approved named metrics are available, run the embedded bindings step of enrich-context automatically.
+
 ## Phase 5 — Validate and build
 
 ```bash

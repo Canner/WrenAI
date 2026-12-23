@@ -287,6 +287,12 @@ Decide the sink as part of the proposal (Step 6.3 in grill mode; Step 6.2 in aut
 
 Catalog-driven routing means every column-local proposal goes to the column's `properties.description` with a `[tag]` line; every cross-model rule goes to `knowledge/rules/` under a fixed heading. This keeps re-enrichment deterministic (greppable) and avoids inventing new sink locations.
 
+### Generate embedded bindings
+
+In auto-pilot, automatically bind documented metrics to existing cubes and generated entities. Use the current policy and approved vocabulary. Check formula, unit, granularity, source and identifier semantics. Choose the entity ID dimension, never its label. Select a regular DATE dimension matching the cube period for half-open ranges. Omit unsupported or suspended metrics. Never invent SQL, new measures or joins for this step. Escalate conflicting manual definitions as above.
+
+Produce a JSON object with a `bindings` array. Each entry has string fields `name` (public metric), `cube`, `measure` (local name), `entity` (public name), `dimension` (ID dimension), `date` (DATE dimension name) and `unit`. Preserve approved names and units verbatim. Merge by name into the top level of wren_project.yml. Remove explicitly suspended generated bindings for this policy version. Keep unrelated settings. Run validation and build, then check lookup columns and cube compilation. These bindings control query_metric only. They do not restrict raw SQL or cube access.
+
 ### After every MDL edit
 
 ```bash
