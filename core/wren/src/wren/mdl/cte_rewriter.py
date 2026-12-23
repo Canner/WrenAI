@@ -29,7 +29,7 @@ from sqlglot.schema import MappingSchema
 # Ensure the Wren dialect is registered with sqlglot on import.
 import wren.mdl.pinot_dialect as _pinot_dialect  # noqa: F401
 import wren.mdl.wren_dialect as _wren_dialect  # noqa: F401
-from wren.mdl import clickhouse_compat
+from wren.mdl import clickhouse_compat, mysql_compat
 from wren.model.data_source import DataSource
 from wren.model.error import ErrorCode, ErrorPhase, WrenError
 from wren.policy import resolve_model_name
@@ -408,7 +408,7 @@ class CTERewriter:
             # ``fallback=False`` so tests catch a rewriter miss.
             if self.fallback:
                 wren_sql = self.session_context.transform_sql(sql)
-                if self.dialect != "clickhouse":
+                if self.dialect not in ("clickhouse", "mysql"):
                     return sqlglot.transpile(wren_sql, read="wren", write=self.dialect)[
                         0
                     ]
@@ -430,12 +430,15 @@ class CTERewriter:
         Queries are dialect-neutral SQL (``usage/references/wren-sql.md``), and a
         few neutral constructs are emitted verbatim by sqlglot's ClickHouse
         generator although ClickHouse rejects them or answers them differently
-        from the SQL meaning; ``clickhouse_compat`` translates those. This is the
+        from the SQL meaning; ``clickhouse_compat`` translates those, and
+        ``mysql_compat`` does the same for ``DATE_TRUNC`` on MySQL. This is the
         one exception to "the user's SQL is never rewritten" above: it touches
         only those constructs, never a query's structure or its column binding.
         """
         if self.dialect == "clickhouse":
             clickhouse_compat.translate(ast)
+        elif self.dialect == "mysql":
+            ast = mysql_compat.translate(ast)
         return ast.sql(dialect=self.dialect, identify=identify)
 
     # ------------------------------------------------------------------
