@@ -32,6 +32,11 @@ from wren.ontology_coverage import (
     policy_lines,
 )
 from wren.ontology_normalization import normalize_requirements
+from wren.ontology_planning import (
+    join_plan,
+    minimize_sum_key,
+    normalize_grouped_aliases,
+)
 from wren.ontology_semantics import compile_bindings, validate_semantics
 
 PLAN = """Extract a reporting plan as JSON from the supplied schema and policy.
@@ -255,8 +260,15 @@ literal JSON numbers, booleans or exact strings authorized by policy. Never use 
 or parameter as a literal. A relationship is a JOIN, not a filter. Never put entity
 bindings, validity intervals or date ranges in filters. AVG and COUNT(column) already
 ignore missing values. Use COUNT(column) for a recorded-value denominator.
-If adjustments follow the original
-event, use the original event model and date, never the adjustment date. Use the same
+If a derived metric uses the same row population as an existing base measure,
+set population_from to its exact metric key. Otherwise use null. Only reference a
+base on the same grain, event date and entity. Inherit WHERE predicates only.
+For a status-qualified population, encode the exact status as an equality in filters,
+also on derived measures over the same rows. A description alone does not apply the restriction.
+If adjustments follow the original event, use the original event model and date,
+never the adjustment date. This applies even to a standalone adjustment total.
+When policy ignores a date, omit it from required_fields, filters and event_time.
+Only list the resulting executable metric and entity keys in coverage, never raw field paths. Use the same
 attribution for related amounts. Include only fields needed for calculation, not entity labels.
 Never use a display label in required_fields. Include non-transaction names only when they
 serve as natural filter keys. Do not write SQL."""
@@ -272,7 +284,8 @@ based on a lower-level object. Apply assignment validity on each event date and 
 open ends. Fully qualify physical columns with table aliases. Include all required fields
 in the executable SQL. Preserve exact status case. Avoid integer division. Avoid fan-out:
 when deducting related child amounts, first aggregate child amounts in a derived subquery
-grouped by foreign key, then left join and subtract the per-parent amount inside the outer
+grouped by foreign key. Explicitly alias each child SUM and use that same alias in the outer query.
+Then left join and subtract the per-parent amount inside the outer
 sum. Never join raw many-side rows into a parent sum. Never use SUM(DISTINCT amount).
 Start FROM the exact grain model. Apply :start and :end only to event_time.
 WHERE must contain exactly the date range, the (:entity IS NULL OR key = :entity) guard,
@@ -286,6 +299,11 @@ an entity key for COUNT(1). Do not put indicators in WHERE. Use direct uncast pa
 DISTINCT, CASE, FILTER or scalar subqueries. Protect denominators with NULLIF. Join only
 to declared parent keys, grouped child amounts, or assignment rows with both validity
 bounds in the JOIN ON. Use explicit aliases. Never restrict the child aggregate by date.
+Follow join_plans in order. A parent step joins the named keys. For preaggregate,
+LEFT JOIN a subquery grouped by group_by on its left/right keys. An assignment
+step joins the keys and applies start <= event AND (end IS NULL OR event < end).
+Before returning, check that every child joined to a parent is a grouped subquery,
+including standalone adjustment sums. Use each child foreign key as the GROUP BY key.
 For a repair, change only requested keys, using the supplied errors and previous SQL."""
 
 AUDIT = """Review each SQL statement against its reference policy and the fixed bindings.
@@ -373,6 +391,7 @@ def _draft(requirements, sql):
                 "numerator",
                 "ratio",
                 "average_field",
+                "population_from",
             }
         )
         metrics[name] = {**metric, "sql": query}
@@ -385,8 +404,19 @@ def _draft(requirements, sql):
 
 def _repair(engine, source, requirements, sql, targets, model, ask, history):
     """Request only failed metrics. Never let unsolicited output replace a passing one."""
+    plans = {
+        name: join_plan(
+            m,
+            requirements.entities[m.entity].canonical_key,
+            requirements.approved_models,
+            source,
+        )
+        for name, m in requirements.metrics.items()
+        if name in targets
+    }
     for attempt in range(3):
         payload = {
+            "join_plans": {name: plans[name] for name in targets},
             "source": source,
             "approved_models": requirements.approved_models,
             "entities": {k: v.model_dump() for k, v in requirements.entities.items()},
@@ -404,11 +434,22 @@ def _repair(engine, source, requirements, sql, targets, model, ask, history):
                 continue
             sql[name] = query
             try:
-                check_metric(query, requirements.metrics[name])
+                query = normalize_grouped_aliases(query, plans[name])
+                measure = requirements.metrics[name]
+                refs = minimize_sum_key(
+                    query,
+                    measure,
+                    requirements.entities[measure.entity].canonical_key,
+                    source,
+                )
+                check_metric(
+                    query, measure.model_copy(update={"required_fields": refs})
+                )
                 check_sql(
                     query,
                     requirements.metrics[name],
                     source,
+                    planned=plans[name],
                     numerator_for=[
                         m.ratio
                         for m in requirements.metrics.values()
@@ -416,6 +457,8 @@ def _repair(engine, source, requirements, sql, targets, model, ask, history):
                     ],
                 )
                 validate(engine, _draft(requirements, {name: query}), source=source)
+                sql[name] = query
+                measure.required_fields = refs
             except (ValueError, WrenError, SqlglotError) as exc:
                 remaining[name] = str(exc)[:600]
         history.append({"requested": list(targets), "failed": remaining})

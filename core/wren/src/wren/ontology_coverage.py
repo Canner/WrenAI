@@ -41,6 +41,7 @@ class Measure(BaseModel):
     numerator: str | None = None
     ratio: RatioBinding | None = None
     average_field: str | None = None
+    population_from: str | None = None
     required_fields: list[str] = Field(min_length=1)
 
     @field_validator("filters", mode="before")
@@ -130,6 +131,100 @@ def _drop_assignment_placeholder(metric, binding, fields, rules):
         return None
     metric.filters = [p for p in metric.filters if p.field != key]
     return key
+
+
+def _bind_population(plan, rules, columns):
+    """Bind explicit 'X includes <state> <records> only' clauses by metric name."""
+    changes = []
+    for index, text in rules.items():
+        for table in {m.grain for m in plan.metrics.values()}:
+            field = f"{table}.status"
+            if field not in columns or not columns[field].lower().startswith(
+                ("varchar", "text", "string")
+            ):
+                continue
+            noun = re.escape(table.replace("_", " "))
+            match = re.search(
+                rf"(?:^|[.!?]\s+)([\w ]+?)\s+includes\s+(\w+ed)\s+{noun}\s+only(?=[.]|$| by | based on )",
+                text,
+                re.I,
+            )
+            if not match:
+                continue
+            subjects = [match[1]]
+            for sentence in re.split(r"[.!?]\s+", text[match.end() :]):
+                derived = re.match(
+                    rf"([\w ]+?)\s+(?:deducts|subtracts)\b.*\bthose {noun}\b",
+                    sentence,
+                    re.I,
+                )
+                if derived:
+                    subjects.append(derived[1])
+            for key in plan.coverage[index]:
+                metric = plan.metrics.get(key)
+                if not metric or metric.grain != table:
+                    continue
+                if not any(
+                    _tokens(subject)
+                    in (_tokens(key), _tokens(key) - _tokens(metric.unit))
+                    for subject in subjects
+                ):
+                    continue
+                predicate = Predicate(
+                    field=field, scope="where", op="=", value=match[2]
+                )
+                existing = [
+                    p for p in metric.filters if p.field == field and p.scope == "where"
+                ]
+                # A required equality already excludes NULL rows.
+                if any(p != predicate and p.op != "is_not_null" for p in existing):
+                    raise ValueError(
+                        f"Rule {index}: conflicting population filter for {key} on {field}"
+                    )
+                if predicate not in existing:
+                    metric.filters = [p for p in metric.filters if p not in existing]
+                    metric.filters.append(predicate)
+                    changes.append(f"{key}: bind {field} from rule {index}")
+    resolved = set()
+
+    def inherit(name, visiting):
+        if name in resolved:
+            return
+        if name in visiting:
+            raise ValueError(f"Cyclic population binding at {name}")
+        metric = plan.metrics[name]
+        base_key = metric.population_from
+        if base_key is not None:
+            base = plan.metrics.get(base_key)
+            if base is None or (base.grain, base.entity, base.event_time) != (
+                metric.grain,
+                metric.entity,
+                metric.event_time,
+            ):
+                raise ValueError(
+                    f"{name}: population_from must name a metric with the same grain, entity and event time"
+                )
+            inherit(base_key, visiting | {name})
+            for p in base.filters:
+                if p.scope != "where" or p in metric.filters:
+                    continue
+                if any(
+                    q.field == p.field
+                    and q.scope == "where"
+                    and q not in base.filters
+                    and (q.op != "is_not_null" or p.op == "is_null")
+                    for q in metric.filters
+                ):
+                    raise ValueError(
+                        f"{name}: conflicting population filter on {p.field}"
+                    )
+                metric.filters.append(p)
+                changes.append(f"{name}: inherit {p.field} from {base_key}")
+        resolved.add(name)
+
+    for name in plan.metrics:
+        inherit(name, set())
+    return changes
 
 
 def _bind_dimensions(
@@ -505,6 +600,7 @@ def check_requirements(plan: Requirements, source: dict) -> list[str]:
     columns = {
         f"{t}.{c['name']}": c["type"] for t in allowed for c in models[t]["columns"]
     }
+    repairs.extend(_bind_population(plan, rules, columns))
     for name, metric in plan.metrics.items():
         ratio = metric.ratio
         if not ratio or ratio.numerator != "sum" or metric.numerator is not None:
@@ -682,6 +778,7 @@ def check_requirements(plan: Requirements, source: dict) -> list[str]:
             "numerator",
             "ratio",
             "average_field",
+            "population_from",
         ):
             metric.pop(field)
         metric["sql"] = ""

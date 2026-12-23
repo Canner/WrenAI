@@ -124,3 +124,55 @@ def test_only_unique_reporting_role_is_promoted():
     )
     source["rules"].append("Use manager reporting.")
     assert normalize_requirements(raw, source) == raw
+
+
+def test_excluded_child_date_not_required_for_parent_sum():
+    source = {
+        "models": [
+            {
+                "name": "sales",
+                "primaryKey": "id",
+                "columns": [{"name": "id"}, {"name": "sold", "type": "date"}],
+            },
+            {
+                "name": "returns",
+                "columns": [
+                    {"name": "sale_id"},
+                    {"name": "amount"},
+                    {"name": "returned", "type": "timestamp"},
+                ],
+            },
+        ],
+        "rules": ["Deduct all returns regardless of return date."],
+        "relationships": [
+            {"joinType": "many_to_one", "condition": "sales.id=returns.sale_id"}
+        ],
+    }
+    raw = {
+        "approved_models": ["sales", "returns"],
+        "entities": {"sale": {"canonical_key": "sales.id"}},
+        "metrics": {
+            "net": dict(
+                entity="sale",
+                grain="sales",
+                event_time="sales.sold",
+                filters=[],
+                required_fields=[
+                    "sales.sold",
+                    "returns.sale_id",
+                    "returns.amount",
+                    "returns.returned",
+                ],
+            )
+        },
+    }
+    fields = raw["metrics"]["net"]["required_fields"]
+    assert (
+        normalize_requirements(raw, source)["metrics"]["net"]["required_fields"]
+        == fields[:-1]
+    )
+    source["models"][1]["columns"].append({"name": "other", "type": "date"})
+    assert (
+        normalize_requirements(raw, source)["metrics"]["net"]["required_fields"]
+        == fields
+    )

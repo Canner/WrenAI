@@ -129,7 +129,8 @@ def _validity(node, tables, event, model):
     return None
 
 
-def _joins(tree, tables, source, event, temporal):
+def _joins(tree, tables, source, event, temporal, planned):
+    expected = {(step["left"], step["right"]): step["kind"] for step in planned}
     primary = {m["name"]: m.get("primaryKey") for m in source["models"]}
     edges = _edges(source)
     for join in tree.args.get("joins", []):
@@ -182,6 +183,19 @@ def _joins(tree, tables, source, event, temporal):
                 raise ValueError(
                     f"Grain: unsafe join to {model}. Preaggregate children by foreign key before joining"
                 )
+            pair = (f"{tables[b.table]}.{b.name}", f"{model}.{a.name}")
+            kind = (
+                "assignment"
+                if model in temporal
+                else "preaggregate"
+                if grouped
+                else "parent"
+            )
+            if pair in expected:
+                if expected.pop(pair) != kind or (
+                    kind == "preaggregate" and join.side != "LEFT"
+                ):
+                    raise ValueError(f"Grain: incorrect join strategy for {model}")
             linked = True
         if not linked:
             raise ValueError("Grain: missing join key")
@@ -189,6 +203,8 @@ def _joins(tree, tables, source, event, temporal):
             raise ValueError(
                 "Temporal: join on valid_from <= event and (valid_until IS NULL OR event < valid_until)"
             )
+    if expected:
+        raise ValueError(f"Grain: missing planned join keys {sorted(expected)}")
 
 
 _OPS = {
@@ -250,7 +266,7 @@ def _indicators(tree, tables):
             yield _predicate(term, tables, "indicator")
 
 
-def check_sql(sql, measure, source, *, numerator_for=()):
+def check_sql(sql, measure, source, *, numerator_for=(), planned=()):
     """Reject unsupported shapes instead of assuming they preserve the contract."""
     tree = sqlglot.parse_one(sql, read="postgres")
     if not isinstance(tree, exp.Select) or not tree.args.get("from_"):
@@ -301,7 +317,7 @@ def check_sql(sql, measure, source, *, numerator_for=()):
         if f.endswith(".valid_from")
     }
     tables = {fact.alias_or_name: fact.name}
-    _joins(tree, tables, source, event, temporal)
+    _joins(tree, tables, source, event, temporal, planned)
     if not temporal <= set(tables.values()):
         raise ValueError("Temporal: missing assignment join")
     _validate_ratio(tree, measure, tables)

@@ -351,3 +351,17 @@ def test_child_aggregate_must_export_referenced_columns():
         check_sql(SQL.replace("a.total", "a.missing"), MEASURE, SOURCE)
     with pytest.raises(ValueError, match="grouped"):
         check_sql(SQL.replace("SUM(amount)", "amount"), MEASURE, SOURCE)
+
+
+def test_sql_must_follow_planned_child_join():
+    plan = [dict(kind="preaggregate", left="events.id", right="adjustments.event_id")]
+    check_sql(SQL, MEASURE, SOURCE, planned=plan)
+    with pytest.raises(ValueError, match="incorrect join strategy"):
+        check_sql(SQL.replace("LEFT JOIN", "JOIN"), MEASURE, SOURCE, planned=plan)
+    with pytest.raises(ValueError, match="missing planned join"):
+        check_sql(
+            SQL,
+            MEASURE,
+            SOURCE,
+            planned=[dict(kind="parent", left="events.team", right="teams.id")],
+        )

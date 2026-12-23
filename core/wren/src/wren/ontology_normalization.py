@@ -23,17 +23,56 @@ def normalize_requirements(raw, source):
     edges = {frozenset(".".join(ref) for ref in edge) for edge in _edges(source)}
     rules = "\n".join(source.get("rules", []))
     _normalize_roles(result["entities"], fields, rules)
-    for metric in result["metrics"].values():
+    ignored_dates = {}
+    for table, model in models.items():
+        noun = re.escape(table.removesuffix("s").replace("_", " "))
+        if not re.search(rf"\bregardless of (?:the )?{noun} date\b", rules, re.I):
+            continue
+        dates = [
+            f"{table}.{c['name']}"
+            for c in model["columns"]
+            if c.get("type", "").upper().startswith(("DATE", "TIMESTAMP"))
+        ]
+        if len(dates) == 1:
+            ignored_dates[table] = dates[0]
+    for metric_name, metric in result["metrics"].items():
         if not isinstance(metric, dict) or not all(
             isinstance(metric.get(k), str) for k in ("entity", "event_time", "grain")
         ):
             continue
         binding = result["entities"].get(metric["entity"])
-        if not isinstance(binding, dict) or not isinstance(
+        # Fact names are sometimes proposed as entities. Resolve an explicitly
+        # required interval to the one reporting role named by policy first.
+        if metric["entity"] in models and isinstance(
+            metric.get("required_fields"), list
+        ):
+            roles = []
+            for name, candidate in result["entities"].items():
+                if not isinstance(candidate, dict) or not isinstance(
+                    candidate.get("canonical_key"), str
+                ):
+                    continue
+                table, _, col = candidate["canonical_key"].partition(".")
+                if all(
+                    f"{table}.{bound}" in metric["required_fields"]
+                    for bound in ("valid_from", "valid_until")
+                ) and re.search(
+                    rf"\b{re.escape(col.replace('_', ' '))}\s+reporting\b", rules, re.I
+                ):
+                    roles.append(name)
+            if len(roles) == 1 and (not binding or metric["entity"] == metric["grain"]):
+                metric["entity"] = roles[0]
+                binding = result["entities"][roles[0]]
+        # A physical fact may still be rebound to its reporting dimension in
+        # _bind_dimensions. Minimize grain identifiers even in that case.
+        if binding is None and metric["entity"] == metric["grain"]:
+            key = ""
+        elif isinstance(binding, dict) and isinstance(
             binding.get("canonical_key"), str
         ):
+            key = binding["canonical_key"]
+        else:
             continue
-        key = binding["canonical_key"]
         role = key.partition(".")[0]
         event = metric["event_time"]
         fact = event.partition(".")[0]
@@ -45,6 +84,46 @@ def normalize_requirements(raw, source):
             continue
         if event not in fields or grain not in models:
             continue
+        # An explicitly excluded date cannot be the reporting date. Only use
+        # a parent event already selected by a sibling in the same policy.
+        if ignored_dates.get(fact) == event and grain == fact:
+            siblings = (
+                {
+                    name
+                    for names in result.get("coverage", {}).values()
+                    if isinstance(names, list) and metric_name in names
+                    for name in names
+                    if isinstance(name, str)
+                }
+                if isinstance(result.get("coverage"), dict)
+                else set()
+            )
+            candidates = set()
+            for name in siblings:
+                sibling = result["metrics"].get(name)
+                if not isinstance(sibling, dict) or not isinstance(
+                    sibling.get("event_time"), str
+                ):
+                    continue
+                other = sibling["event_time"]
+                table = other.partition(".")[0]
+                if (
+                    table == fact
+                    or other not in fields
+                    or sibling.get("grain") != table
+                ):
+                    continue
+                pk = f"{table}.{models[table].get('primaryKey')}"
+                for edge in edges:
+                    if pk in edge and any(
+                        x.startswith(fact + ".") and x in required for x in edge
+                    ):
+                        candidates.add((other, edge))
+            if len(candidates) == 1:
+                event, _ = candidates.pop()
+                fact = event.partition(".")[0]
+                metric["event_time"] = event
+                required = [*required, event]
         # A single declared child FK to the event's PK establishes parent attribution.
         parent = f"{fact}.{models[fact].get('primaryKey')}"
         links = [
@@ -58,10 +137,8 @@ def normalize_requirements(raw, source):
         # Primary keys identifying fact/child rows are not mandatory SQL references
         # for additive sums. Preserve filter, identity, count and distinct keys.
         description = str(metric.get("description", "")).lower()
-        if (
-            "sum" in description
-            and "distinct" not in description
-            and "count(" not in description
+        if re.search(r"\b(sum|total|additive)\b", description) and not re.search(
+            r"\b(distinct|count|unique|minimum|maximum|min|max)\b", description
         ):
             ids = {
                 f"{t}.{m['primaryKey']}"
@@ -75,11 +152,35 @@ def normalize_requirements(raw, source):
                     )
                 )
             }
+            protected = [key, event, metric.get("average_field")]
+            ratio = metric.get("ratio")
+            if isinstance(ratio, dict):
+                protected.extend(
+                    [ratio.get("numerator_field"), ratio.get("denominator_field")]
+                )
+            if isinstance(metric.get("filters"), list):
+                protected.extend(
+                    p.get("field")
+                    for p in metric["filters"]
+                    if isinstance(p, dict)
+                    and not (isinstance(p.get("value"), str) and p["value"] in fields)
+                )
             required = [
                 x
                 for x in required
-                if x not in ids or x in (key, event) or x in description
+                if x not in ids or x in protected or x.lower() in description
             ]
+        # Ignore a child timestamp only for parent-attributed measures with
+        # an explicit policy exclusion and a declared child-to-parent link.
+        for child, date in ignored_dates.items():
+            if child == fact or date not in required or parent not in fields:
+                continue
+            if any(
+                parent in edge
+                and any(ref.startswith(child + ".") and ref in required for ref in edge)
+                for edge in edges
+            ):
+                required = [ref for ref in required if ref != date]
         metric["required_fields"] = list(dict.fromkeys(required))
         if not metric.get("ratio") and not metric.get("average_field"):
             operands = [

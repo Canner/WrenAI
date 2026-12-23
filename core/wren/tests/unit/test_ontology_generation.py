@@ -753,3 +753,49 @@ def test_coverage_ambiguous_field_must_be_qualified(draft_project):
     req.coverage = {"1": ["branch"]}
     with pytest.raises(ValueError, match="ambiguous.*branch"):
         gen.check_requirements(req, source)
+
+
+def test_rule_population_applies_to_base_and_derived_measure(draft_project):
+    _, data, project = draft_project
+    _, source = gen.inputs(project)
+    source["rules"] = [
+        "Gross revenue includes settled invoices only. Net revenue deducts returns linked to those invoices."
+    ]
+    invoices = next(m for m in source["models"] if m["name"] == "invoices")
+    invoices["columns"].append({"name": "status", "type": "varchar"})
+    req = gen.Requirements.model_validate(_contract(data))
+    gen.check_requirements(req, source)
+    for key in ("gross_revenue", "net_revenue"):
+        assert req.metrics[key].filters[0].value == "settled"
+    assert not req.metrics["overtime_hours"].filters
+    assert not gen.check_requirements(req, source)
+    source["rules"][0] += " Do not include void invoices."
+    req.metrics["net_revenue"].filters[0] = (
+        req.metrics["net_revenue"].filters[0].model_copy(update={"value": "void"})
+    )
+    with pytest.raises(ValueError, match="conflict"):
+        gen.check_requirements(req, source)
+
+
+def test_rule_binds_parent_pk_through_required_foreign_key(draft_project):
+    _, data, project = draft_project
+    _, source = gen.inputs(project)
+    for model in source["models"]:
+        if model["name"] in {"invoices", "customer_accounts"}:
+            model["columns"].append({"name": "account_id", "type": "integer"})
+        if model["name"] == "customer_accounts":
+            model["primaryKey"] = "account_id"
+    source["relationships"].append(
+        dict(
+            joinType="many_to_one",
+            condition="invoices.account_id = customer_accounts.account_id",
+        )
+    )
+    req = gen.Requirements.model_validate(_contract(data))
+    req.coverage = {"1": ["customer_accounts.account_id"]}
+    req.metrics["gross_revenue"].required_fields.append("invoices.account_id")
+    gen.check_requirements(req, source)
+    assert req.coverage["1"] == ["gross_revenue"]
+    assert (
+        "customer_accounts.account_id" in req.metrics["gross_revenue"].required_fields
+    )
