@@ -18,6 +18,21 @@ _TIME_FORMATS = {
 }
 
 
+def _keep_fraction(value: exp.Expression) -> None:
+    """Widen the planner's TIMESTAMP casts in *value* to ``DATETIME(6)``.
+
+    They render as a plain ``CAST(.. AS DATETIME)``, which MySQL rounds to whole
+    seconds, so ``09:59:59.999999`` would be truncated to hour 10. The cast may
+    be a term of interval arithmetic.
+    """
+    if isinstance(value, (exp.Paren, exp.Add, exp.Sub)):
+        for operand in (value.this, value.args.get("expression")):
+            if operand is not None:
+                _keep_fraction(operand)
+    elif isinstance(value, exp.Cast) and value.to == exp.DataType.build("TIMESTAMP"):
+        value.set("to", exp.DataType.build("DATETIME(6)", dialect="mysql"))
+
+
 def translate(ast: exp.Expression) -> exp.Expression:
     """Rewrite *ast* in place for MySQL and return it.
 
@@ -31,6 +46,7 @@ def translate(ast: exp.Expression) -> exp.Expression:
         fmt = _TIME_FORMATS.get(node.text("unit").upper())
         if fmt is None:
             continue
+        _keep_fraction(node.this)
         formatted = exp.Anonymous(
             this="DATE_FORMAT", expressions=[node.this, exp.Literal.string(fmt)]
         )

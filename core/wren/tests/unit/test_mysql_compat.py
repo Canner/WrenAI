@@ -8,6 +8,7 @@ takes, and asserts on the SQL it returns. Before ``mysql_compat``,
 from __future__ import annotations
 
 import base64
+import copy
 
 import orjson
 import pytest
@@ -28,6 +29,7 @@ _MANIFEST = {
             "columns": [
                 {"name": "id", "type": "integer"},
                 {"name": "ts", "type": "timestamp"},
+                {"name": "ts_text", "type": "varchar"},
                 {
                     "name": "ts_hour",
                     "type": "timestamp",
@@ -51,8 +53,12 @@ _MINUTE = "CAST(DATE_FORMAT({}, '%Y-%m-%d %H:%i:00') AS DATETIME)"
 _SECOND = "CAST(DATE_FORMAT({}, '%Y-%m-%d %H:%i:%s') AS DATETIME)"
 
 
-def _rewrite(sql: str, data_source: DataSource = DataSource.mysql) -> str:
-    manifest = base64.b64encode(orjson.dumps(_MANIFEST)).decode()
+def _rewrite(
+    sql: str,
+    data_source: DataSource = DataSource.mysql,
+    manifest: dict = _MANIFEST,
+) -> str:
+    manifest = base64.b64encode(orjson.dumps(manifest)).decode()
     ctx = get_session_context(manifest, None, None, data_source.name)
     return CTERewriter(manifest, ctx, data_source, fallback=False).rewrite(sql)
 
@@ -88,6 +94,57 @@ def test_query_without_a_model():
 def test_nested_date_trunc():
     out = _rewrite("SELECT DATE_TRUNC('hour', DATE_TRUNC('minute', ts)) FROM events")
     assert _HOUR.format(_MINUTE.format("ts")) in out
+
+
+def _rewrite_calculated(expression: str) -> str:
+    """Plan a calculated column; only the planner emits a plain TIMESTAMP cast."""
+    manifest = copy.deepcopy(_MANIFEST)
+    manifest["models"][0]["columns"].append(
+        {
+            "name": "calc",
+            "type": "timestamp",
+            "isCalculated": True,
+            "expression": expression,
+        }
+    )
+    return _rewrite("SELECT calc FROM events", manifest=manifest)
+
+
+# MySQL rounds a cast to plain DATETIME to whole seconds, which can move
+# 09:59:59.999999 into hour 10, so the cast under DATE_FORMAT keeps the fraction.
+
+
+def test_text_column_cast_keeps_the_fraction():
+    out = _rewrite_calculated("date_trunc('hour', ts_text)")
+    inner = "CAST(events.ts_text AS DATETIME(6))"
+    assert f"{_HOUR.format(inner)} AS calc" in out
+
+
+def test_timestamp_literal_keeps_the_fraction():
+    # A calculated column has to reference a column, hence ``ts - ts``.
+    literal = "'2024-01-01 09:59:59.999999'"
+    out = _rewrite_calculated(f"date_trunc('hour', TIMESTAMP {literal} + (ts - ts))")
+    assert f"CAST({literal} AS DATETIME(6))" in out
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "{} + INTERVAL '1' HOUR",
+        "{} - INTERVAL '1' HOUR",
+        "INTERVAL '1' HOUR + {}",
+        "({} + INTERVAL '1' HOUR) + INTERVAL '1' MINUTE",
+    ],
+)
+def test_cast_with_interval_keeps_the_fraction(template):
+    value = template.format("CAST(ts_text AS TIMESTAMP)")
+    out = _rewrite_calculated(f"date_trunc('hour', {value})")
+    assert "CAST(events.ts_text AS DATETIME(6))" in out
+
+
+def test_cast_outside_date_trunc_is_unchanged():
+    out = _rewrite_calculated("CAST(ts_text AS TIMESTAMP)")
+    assert "CAST(events.ts_text AS DATETIME) AS calc" in out
 
 
 def test_day_and_larger_units_are_unchanged():
