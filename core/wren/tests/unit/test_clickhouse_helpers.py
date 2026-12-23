@@ -301,6 +301,8 @@ def test_clickhouse_arrow_table_nullable_columns_preserve_none_values() -> None:
     [
         ("Decimal(38, 18)", Decimal("0.123456789012345678")),
         ("Decimal(76, 0)", Decimal("123456789012345678901234567890123")),
+        ("Decimal(76, 0)", Decimal("9" * 76)),
+        ("Decimal(76, 38)", Decimal("9" * 38 + "." + "9" * 38)),
         ("Array(Decimal(38, 18))", [Decimal("0.123456789012345678")]),
         # ClickHouse reports Decimal(9, 0) for the sum of two Decimal(9, 0)
         # values, also when the sum needs a tenth digit.
