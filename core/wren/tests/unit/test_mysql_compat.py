@@ -142,6 +142,19 @@ def test_cast_with_interval_keeps_the_fraction(template):
     assert "CAST(events.ts_text AS DATETIME(6))" in out
 
 
+@pytest.mark.parametrize(
+    "template",
+    [
+        "CASE WHEN ts_text <> '' THEN {} END",
+        "COALESCE({}, ts)",
+    ],
+)
+def test_nested_cast_keeps_the_fraction(template):
+    value = template.format("CAST(ts_text AS TIMESTAMP)")
+    out = _rewrite_calculated(f"date_trunc('hour', {value})")
+    assert "CAST(events.ts_text AS DATETIME(6))" in out
+
+
 def test_cast_outside_date_trunc_is_unchanged():
     out = _rewrite_calculated("CAST(ts_text AS TIMESTAMP)")
     assert "CAST(events.ts_text AS DATETIME) AS calc" in out

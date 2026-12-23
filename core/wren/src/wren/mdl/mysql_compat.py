@@ -23,14 +23,12 @@ def _keep_fraction(value: exp.Expression) -> None:
 
     They render as a plain ``CAST(.. AS DATETIME)``, which MySQL rounds to whole
     seconds, so ``09:59:59.999999`` would be truncated to hour 10. The cast may
-    be a term of interval arithmetic.
+    be *value* itself or nested at any depth, e.g. under ``CASE``, ``COALESCE``
+    or interval arithmetic.
     """
-    if isinstance(value, (exp.Paren, exp.Add, exp.Sub)):
-        for operand in (value.this, value.args.get("expression")):
-            if operand is not None:
-                _keep_fraction(operand)
-    elif isinstance(value, exp.Cast) and value.to == exp.DataType.build("TIMESTAMP"):
-        value.set("to", exp.DataType.build("DATETIME(6)", dialect="mysql"))
+    for cast in value.find_all(exp.Cast):
+        if cast.to == exp.DataType.build("TIMESTAMP"):
+            cast.set("to", exp.DataType.build("DATETIME(6)", dialect="mysql"))
 
 
 def translate(ast: exp.Expression) -> exp.Expression:
