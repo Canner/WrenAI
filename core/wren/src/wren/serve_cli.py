@@ -182,6 +182,13 @@ def serve_mcp(
     warble: Annotated[
         str, typer.Option("--warble", help="Warble compiler executable.")
     ] = "warble",
+    extra_project: Annotated[
+        Optional[list[str]],
+        typer.Option(
+            "--extra-project",
+            help="Add NAME=PATH for read-only stdio routing. Repeat for more projects.",
+        ),
+    ] = None,
     quiet: Annotated[
         bool,
         typer.Option(
@@ -195,6 +202,12 @@ def serve_mcp(
 
     Backed by an in-process WrenEngine — no ibis-server, no HTTP engine.
     """
+    if extra_project and (
+        service_config is not None or transport != "stdio" or allow_write or no_connect
+    ):
+        raise typer.BadParameter(
+            "--extra-project requires local stdio without --allow-write, --no-connect or --service-config"
+        )
     if service_config is not None:
         if (
             transport != "stdio"
@@ -244,6 +257,47 @@ def serve_mcp(
         )
         raise typer.Exit(1)
 
+    from wren.mcp_server import run_server  # noqa: PLC0415
+
+    paths = {}
+    for entry in extra_project or []:
+        alias, _, path = entry.partition("=")
+        if not alias.isidentifier() or alias == "default" or alias in paths or not path:
+            raise typer.BadParameter(
+                "Expected a unique --extra-project NAME=PATH (default is reserved)"
+            )
+        paths[alias] = Path(path)
+
+    ctx = _load_mcp_context(project, profile, allow_write, no_connect, strict)
+    if paths:
+        extra = {
+            name: _load_mcp_context(path, None, False, False, strict)
+            for name, path in paths.items()
+        }
+        run_server(ctx, extra_projects=extra)
+        return
+
+    if not quiet:
+        _print_connection_help(
+            transport=transport,
+            host=host,
+            port=port,
+            project=ctx.project,
+            profile=profile,
+            allow_write=allow_write,
+            no_connect=no_connect,
+            strict=strict,
+        )
+    run_server(ctx, transport=transport, host=host, port=port)
+
+
+def _load_mcp_context(
+    project: Path | None,
+    profile: str | None,
+    allow_write: bool,
+    no_connect: bool,
+    strict: bool,
+):
     from loguru import logger  # noqa: PLC0415
 
     from wren.cli import _build_engine  # noqa: PLC0415
@@ -309,26 +363,14 @@ def serve_mcp(
         strict_mode=strict or engine._config.strict_mode,
     )
 
-    from wren.mcp_server import ServeContext, run_server  # noqa: PLC0415
+    from wren.mcp_server import ServeContext  # noqa: PLC0415
 
-    ctx = ServeContext(
+    return ServeContext(
         project=project_path,
         engine=engine,
         allow_write=allow_write,
         no_connect=no_connect,
     )
-    if not quiet:
-        _print_connection_help(
-            transport=transport,
-            host=host,
-            port=port,
-            project=project_path,
-            profile=profile,
-            allow_write=allow_write,
-            no_connect=no_connect,
-            strict=strict,
-        )
-    run_server(ctx, transport=transport, host=host, port=port)
 
 
 @serve_app.command("agent")

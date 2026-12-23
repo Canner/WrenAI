@@ -185,6 +185,30 @@ Requires `wren context build` to have already run and the `mcp` extra:
 [CLI reference](../../docs/core/reference/cli.md#wren-serve--mcp-server) for
 the full tool/resource list and client wiring.
 
+### Select a project per MCP call
+
+For a local stdio client trusted to access **all** configured projects, build
+each project and pin its connection profile before starting the server.
+Use read-only database credentials. Aliases select projects, they do not
+enforce access control.
+
+```bash
+wren serve mcp --project ./sales --extra-project finance=./finance
+```
+
+Repeat `--extra-project NAME=PATH` to add projects. Use Python identifiers
+as names. The reserved alias `default` selects the main project (sales here).
+`--profile` applies only to the main project. Extra projects use normal
+project profile resolution.
+
+Call `list_projects` to discover aliases. For example, call `list_cubes`
+with `{"project":"finance"}` and pass the same alias to `query_cube`.
+Omitting `project` selects the default on every call. Unknown aliases fail.
+
+This mode exposes query and schema tools only. It omits knowledge, memory,
+resources and prompts, and cannot be combined with HTTP, governed mode,
+`--allow-write` or `--no-connect`.
+
 ---
 
 ## Connection profiles

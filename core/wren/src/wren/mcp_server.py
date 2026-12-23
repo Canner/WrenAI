@@ -8,8 +8,10 @@ has already verified the ``mcp`` extra is installed (see ``serve_cli.py``).
 
 from __future__ import annotations
 
+import inspect
 import json
 from dataclasses import dataclass
+from functools import wraps
 from pathlib import Path
 from typing import Any, Callable
 
@@ -91,13 +93,68 @@ def _query_cube_with_limit_probe(
     return _table_to_result(table, truncated=truncated)
 
 
-def _register_query_tools(mcp: FastMCP, ctx: ServeContext) -> None:
-    if not ctx.no_connect:
+class ProjectRegistry:
+    """Bind one project context per call without changing shared server state."""
 
-        @mcp.tool(
+    def __init__(
+        self, default: ServeContext, extra: dict[str, ServeContext] | None = None
+    ):
+        self.default = default
+        self.projects = {"default": default}
+        for name, ctx in (extra or {}).items():
+            if not name.isidentifier() or name in self.projects:
+                raise ValueError("Invalid or reserved project alias")
+            self.projects[name] = ctx
+        if self.multi and any(
+            ctx.allow_write or ctx.no_connect for ctx in self.projects.values()
+        ):
+            raise ValueError(
+                "Multi-project mode requires connected, read-only contexts"
+            )
+
+    @property
+    def multi(self) -> bool:
+        return len(self.projects) > 1
+
+    def tool(self, mcp: FastMCP, *, annotations: ToolAnnotations):
+        """Expose the handler signature to FastMCP with the internal ctx removed."""
+
+        def register(handler):
+            signature = inspect.signature(handler, eval_str=True)
+            params = list(signature.parameters.values())[1:]
+            if self.multi:
+                params.append(
+                    inspect.Parameter(
+                        "project",
+                        inspect.Parameter.KEYWORD_ONLY,
+                        default="default",
+                        annotation=str,
+                    )
+                )
+
+            @wraps(handler)
+            def routed(*args, **kwargs):
+                alias = kwargs.pop("project", "default")
+                if alias not in self.projects:
+                    raise ValueError(
+                        "Unknown project alias. Use list_projects to see available projects."
+                    )
+                return handler(self.projects[alias], *args, **kwargs)
+
+            routed.__signature__ = signature.replace(parameters=params)
+            return mcp.tool(annotations=annotations)(routed)
+
+        return register
+
+
+def _register_query_tools(mcp: FastMCP, registry: ProjectRegistry) -> None:
+    if not registry.default.no_connect:
+
+        @registry.tool(
+            mcp,
             annotations=ToolAnnotations(title="Run SQL", readOnlyHint=True),
         )
-        def run_sql(sql: str, limit: int | None = None) -> dict:
+        def run_sql(ctx: ServeContext, sql: str, limit: int | None = None) -> dict:
             """Execute a SQL query through the Wren semantic layer and return rows.
 
             SQL is written against MDL model names, not raw database tables.
@@ -107,10 +164,11 @@ def _register_query_tools(mcp: FastMCP, ctx: ServeContext) -> None:
             """
             return _query_with_limit_probe(ctx, sql, limit)
 
-        @mcp.tool(
+        @registry.tool(
+            mcp,
             annotations=ToolAnnotations(title="Dry Run SQL", readOnlyHint=True),
         )
-        def dry_run(sql: str) -> dict:
+        def dry_run(ctx: ServeContext, sql: str) -> dict:
             """Validate SQL against the connected data source without returning rows.
 
             Cheap way to check a query is valid before calling ``run_sql``.
@@ -119,10 +177,12 @@ def _register_query_tools(mcp: FastMCP, ctx: ServeContext) -> None:
             ctx.engine.dry_run(sql)
             return {"ok": True}
 
-        @mcp.tool(
+        @registry.tool(
+            mcp,
             annotations=ToolAnnotations(title="Query Cube", readOnlyHint=True),
         )
         def query_cube(
+            ctx: ServeContext,
             cube: str | None = None,
             measures: list[str] | None = None,
             dimensions: list[str] | None = None,
@@ -178,10 +238,11 @@ def _register_query_tools(mcp: FastMCP, ctx: ServeContext) -> None:
 
             return _query_cube_with_limit_probe(ctx, build_sql, limit)
 
-    @mcp.tool(
+    @registry.tool(
+        mcp,
         annotations=ToolAnnotations(title="Dry Plan SQL", readOnlyHint=True),
     )
-    def dry_plan(sql: str) -> str:
+    def dry_plan(ctx: ServeContext, sql: str) -> str:
         """Expand SQL through the MDL semantic layer and return the target-dialect SQL.
 
         No database connection is used — this only shows what would run.
@@ -189,20 +250,22 @@ def _register_query_tools(mcp: FastMCP, ctx: ServeContext) -> None:
         return ctx.engine.dry_plan(sql)
 
 
-def _register_context_tools(mcp: FastMCP, ctx: ServeContext) -> None:
-    @mcp.tool(
+def _register_context_tools(mcp: FastMCP, registry: ProjectRegistry) -> None:
+    @registry.tool(
+        mcp,
         annotations=ToolAnnotations(title="Get MDL", readOnlyHint=True),
     )
-    def get_mdl() -> dict:
+    def get_mdl(ctx: ServeContext) -> dict:
         """Return the full compiled MDL (models, relationships, cubes) as JSON."""
         from wren.context import build_json  # noqa: PLC0415
 
         return build_json(ctx.project)
 
-    @mcp.tool(
+    @registry.tool(
+        mcp,
         annotations=ToolAnnotations(title="List Models", readOnlyHint=True),
     )
-    def list_models() -> dict:
+    def list_models(ctx: ServeContext) -> dict:
         """List the semantic models available to query, with column counts.
 
         Returns ``{"models": [...]}``.
@@ -224,10 +287,11 @@ def _register_context_tools(mcp: FastMCP, ctx: ServeContext) -> None:
             )
         return {"models": result}
 
-    @mcp.tool(
+    @registry.tool(
+        mcp,
         annotations=ToolAnnotations(title="Describe Model", readOnlyHint=True),
     )
-    def describe_model(name: str) -> dict:
+    def describe_model(ctx: ServeContext, name: str) -> dict:
         """Describe a model's columns, primary key, ref SQL, and relationships."""
         from wren.context import load_models, load_relationships  # noqa: PLC0415
 
@@ -260,19 +324,21 @@ def _register_context_tools(mcp: FastMCP, ctx: ServeContext) -> None:
             "relationships": relationships,
         }
 
-    @mcp.tool(
+    @registry.tool(
+        mcp,
         annotations=ToolAnnotations(title="Get Data Source", readOnlyHint=True),
     )
-    def get_data_source() -> dict:
+    def get_data_source(ctx: ServeContext) -> dict:
         """Return the project's configured data source (SQL dialect)."""
         from wren.context import load_project_config  # noqa: PLC0415
 
         return {"data_source": load_project_config(ctx.project).get("data_source")}
 
-    @mcp.tool(
+    @registry.tool(
+        mcp,
         annotations=ToolAnnotations(title="List Cubes", readOnlyHint=True),
     )
-    def list_cubes() -> dict:
+    def list_cubes(ctx: ServeContext) -> dict:
         """List cubes defined in the project with their measures/dimensions.
 
         Returns ``{"cubes": [...]}``.
@@ -305,10 +371,11 @@ def _register_context_tools(mcp: FastMCP, ctx: ServeContext) -> None:
             )
         return {"cubes": result}
 
-    @mcp.tool(
+    @registry.tool(
+        mcp,
         annotations=ToolAnnotations(title="Describe Cube", readOnlyHint=True),
     )
-    def describe_cube(name: str) -> dict:
+    def describe_cube(ctx: ServeContext, name: str) -> dict:
         """Return the full definition of a cube (measures, dimensions, etc)."""
         from wren.context import load_cubes  # noqa: PLC0415
 
@@ -318,10 +385,11 @@ def _register_context_tools(mcp: FastMCP, ctx: ServeContext) -> None:
             raise ValueError(f"Cube '{name}' not found.")
         return cube
 
-    @mcp.tool(
+    @registry.tool(
+        mcp,
         annotations=ToolAnnotations(title="List Functions", readOnlyHint=True),
     )
-    def list_functions() -> dict:
+    def list_functions(ctx: ServeContext) -> dict:
         """List SQL functions available for the project's data source.
 
         No database connection is required — functions are registered per
@@ -663,12 +731,24 @@ def _register_prompts(mcp: FastMCP, ctx: ServeContext) -> None:
         return _workflow_text(ctx, question)
 
 
-def build_server(ctx: ServeContext) -> FastMCP:
+def build_server(
+    ctx: ServeContext, *, extra_projects: dict[str, ServeContext] | None = None
+) -> FastMCP:
     """Build and register all tools on a FastMCP server instance."""
     mcp = FastMCP("wren")
 
-    _register_query_tools(mcp, ctx)
-    _register_context_tools(mcp, ctx)
+    registry = ProjectRegistry(ctx, extra_projects)
+    _register_query_tools(mcp, registry)
+    _register_context_tools(mcp, registry)
+    if registry.multi:
+
+        @mcp.tool(annotations=ToolAnnotations(title="List Projects", readOnlyHint=True))
+        def list_projects() -> dict:
+            """List aliases accepted by the project argument. Omission selects default."""
+            return {"projects": list(registry.projects), "default": "default"}
+
+        return mcp
+
     _register_knowledge_tools(mcp, ctx)
     if ctx.allow_write:
         _register_write_tools(mcp, ctx)
@@ -681,12 +761,17 @@ def build_server(ctx: ServeContext) -> FastMCP:
 def run_server(
     ctx: ServeContext,
     *,
+    extra_projects: dict[str, ServeContext] | None = None,
     transport: str = "stdio",
     host: str = "127.0.0.1",
     port: int = 8080,
 ) -> None:
     """Build the FastMCP server and run it on the given transport."""
-    mcp = build_server(ctx)
+    mcp = (
+        build_server(ctx, extra_projects=extra_projects)
+        if extra_projects
+        else build_server(ctx)
+    )
 
     if transport == "stdio":
         mcp.run(transport="stdio")
