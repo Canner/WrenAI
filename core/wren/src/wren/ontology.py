@@ -90,19 +90,33 @@ def _score(term: str, alias: str) -> float:
     return min(0.94, SequenceMatcher(None, term, alias, autojunk=False).ratio())
 
 
-def resolve_candidates(name: str, rows) -> dict:
+def _identifier_key(value: str) -> str:
+    # Normalize width and case without discarding significant punctuation or zeros.
+    return unicodedata.normalize("NFKC", value).strip().casefold()
+
+
+def resolve_candidates(name: str, rows, *, typed: bool = False) -> dict:
     term = _normalize(name)
     if not term or len(term) > 200:
         raise ValueError("Unknown entity or invalid name")
+    identifier = _identifier_key(name)
+    numbered = typed and any(ch.isdecimal() for ch in identifier)
+
+    def similarity(value: str, exact_only: bool) -> float:
+        if typed and (numbered or exact_only or any(ch.isdecimal() for ch in value)):
+            return float(identifier == _identifier_key(value))
+        return _score(term, _normalize(value))
+
     candidates = {}
     for row in rows:
         key = row["entity_id"]
         if type(key) not in (int, str) or not row["label"]:
             continue
         score = max(
-            _score(term, _normalize(alias))
-            for alias in [row["label"], row["alias_name"]]
-            if alias
+            similarity(str(row["label"]), row.get("label_identifier", False)),
+            similarity(str(row["alias_name"]), row.get("identifier", False))
+            if row["alias_name"] is not None
+            else 0.0,
         )
         if score >= 0.85 and score > candidates.get(key, {}).get("score", 0):
             candidates[key] = {"id": key, "label": row["label"], "score": score}

@@ -239,6 +239,7 @@
           "source": { "$ref": "#/$defs/bindingIdentifier" },
           "id": { "$ref": "#/$defs/bindingIdentifier" },
           "label": { "$ref": "#/$defs/bindingIdentifier" },
+          "identifiers": { "type": "array", "items": { "$ref": "#/$defs/bindingIdentifier" } },
           "aliases": { "type": "array", "items": { "$ref": "#/$defs/bindingIdentifier" } }
         },
         "required": ["name", "source", "id", "label"],

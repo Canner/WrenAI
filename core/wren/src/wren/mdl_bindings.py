@@ -22,6 +22,7 @@ class Entity(BaseModel):
     id: Identifier
     label: Identifier
     aliases: list[Identifier] = Field(default_factory=list)
+    identifiers: list[Identifier] = Field(default_factory=list)
 
 
 class Binding(BaseModel):
@@ -64,9 +65,12 @@ def validate_bindings(manifest: dict):
         if entity.source in views:
             tree = sqlglot.parse_one(views[entity.source], read="postgres")
             sources[entity.source] = set(tree.named_selects)
-        missing = {entity.id, entity.label, *entity.aliases} - sources.get(
-            entity.source, set()
-        )
+        missing = {
+            entity.id,
+            entity.label,
+            *entity.aliases,
+            *entity.identifiers,
+        } - sources.get(entity.source, set())
         if missing:
             raise ValueError(
                 f"{entity.name}: missing explicit columns in {entity.source}: {sorted(missing)}"
@@ -109,26 +113,58 @@ class BoundMetrics:
 
     def _lookup_rows(self, entity: str):
         spec = self.entities[entity]
-        fields = dict.fromkeys([spec.id, spec.label, *spec.aliases])
+        fields = dict.fromkeys([spec.id, spec.label, *spec.aliases, *spec.identifiers])
         columns = ", ".join(f'"{key}"' for key in fields)
         rows = self.engine.query(
             f'SELECT DISTINCT {columns} FROM "{spec.source}"', limit=MAX_ALIASES + 1
         ).to_pylist()
         if len(rows) > MAX_ALIASES:
             raise ValueError("Lookup too large for in-memory matching")
+        aliases = dict.fromkeys([*spec.aliases, *spec.identifiers])
+        aliases.pop(spec.label, None)
         for row in rows:
-            for field in (set(spec.aliases) - {spec.label}) or [spec.label]:
+            for field in aliases or [spec.label]:
                 yield {
                     "entity_id": row[spec.id],
+                    "identifier": field == spec.id or field in spec.identifiers,
+                    "label_identifier": spec.label == spec.id
+                    or spec.label in spec.identifiers,
                     "label": row[spec.label],
                     "alias_name": str(row[field]) if row[field] is not None else None,
                 }
 
-    def resolve_entity(self, entity: str, name: str) -> dict:
-        """Resolve a name or alias. Ask for clarification on ambiguous matches."""
+    def metric_instructions(self) -> str:
+        catalog = ", ".join(
+            f"{b.name} (entity={b.entity})" for b in self.bindings.values()
+        )
+        return (
+            f"Supported metrics only: {catalog}. Before any lookup, check that the "
+            "requested measure is supported. Refuse unsupported measures without "
+            "calling tools. Never substitute another measure or treat a measure as a name. "
+            "For metric questions call query_metric directly with the original name "
+            "or code. The metric determines the entity type, even for unfamiliar codes."
+        )
+
+    def validate_metric(self, metric: str) -> dict | None:
+        if metric not in self.bindings:
+            return {
+                "status": "unsupported",
+                "reason": "NO_APPROVED_DATA_SOURCE",
+                "available_metrics": sorted(self.bindings),
+            }
+        return None
+
+    def resolve_entity(
+        self, entity: str | None = None, name: str = "", *, metric: str | None = None
+    ) -> dict:
+        """For metric lookups pass metric and name. Use entity only for standalone directory searches."""
+        if metric is not None:
+            if refusal := self.validate_metric(metric):
+                return refusal
+            entity = self.bindings[metric].entity
         if entity not in self.entities:
             raise ValueError("Unknown entity")
-        return resolve_candidates(name, self._lookup_rows(entity))
+        return resolve_candidates(name, self._lookup_rows(entity), typed=True)
 
     def query_metric(
         self, metric: str, start: str, end: str, entity_name: str | None = None
@@ -136,8 +172,8 @@ class BoundMetrics:
         """Query a bound metric for [start, end) using the original name. Omit entity_name only for totals."""
         from wren_core import cube_query_to_sql  # noqa: PLC0415
 
-        if metric not in self.bindings:
-            return {"status": "unsupported", "reason": "NO_APPROVED_DATA_SOURCE"}
+        if refusal := self.validate_metric(metric):
+            return refusal
         lo, hi = date.fromisoformat(start), date.fromisoformat(end)
         if lo >= hi:
             raise ValueError("Expected start before end")
@@ -148,7 +184,7 @@ class BoundMetrics:
         ]
         resolved = {}
         if entity_name is not None:
-            result = self.resolve_entity(b.entity, entity_name)
+            result = self.resolve_entity(name=entity_name, metric=metric)
             if result["status"] != "resolved":
                 return result
             key = result["candidates"][0]["id"]

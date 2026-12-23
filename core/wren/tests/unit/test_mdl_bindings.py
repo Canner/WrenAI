@@ -155,3 +155,70 @@ def test_mcp_bound_filter(tmp_path, mdl, monkeypatch):
     ]
     offline = build_server(ServeContext(tmp_path, engine, False, True))
     assert "query_metric" not in offline._tool_manager._tools
+
+
+def test_metric_routes_lookup_and_checks_support_before_access(mdl):
+    engine = Mock()
+    engine.query.return_value.to_pylist.return_value = [
+        dict(owner=9, contact="Violet", nickname="AB-007")
+    ]
+    rt = BoundMetrics(engine, mdl)
+    assert (
+        rt.resolve_entity(metric="unlisted", name="Violet")["status"] == "unsupported"
+    )
+    assert rt.query_metric("unlisted", "bad", "bad", "Violet")["available_metrics"] == [
+        "total_sales"
+    ]
+    engine.query.assert_not_called()
+    result = rt.resolve_entity("another_type", "ＡＢ－００７", metric="total_sales")
+    assert result["candidates"][0]["id"] == 9
+    assert rt.resolve_entity(name="ab-007", metric="total_sales") == result
+
+
+@pytest.mark.parametrize(
+    "value", ["AB-008", "AB-07", "AB007", "AB-0070", "Person 2002"]
+)
+def test_numbered_names_never_fall_back_to_fuzzy(mdl, value):
+    engine = Mock()
+    engine.query.return_value.to_pylist.return_value = [
+        dict(owner=7, contact="Person 2001", nickname="AB-007")
+    ]
+    result = BoundMetrics(engine, mdl).query_metric(
+        "total_sales", "2024-01-01", "2025-01-01", value
+    )
+    assert result == {"status": "not_found", "candidates": []}
+    assert engine.query.call_count == 1
+
+
+def test_non_numeric_code_and_name_matching(mdl):
+    mdl["entities"][0].update(identifiers=["nickname"], aliases=[])
+    engine = Mock()
+    engine.query.return_value.to_pylist.return_value = [
+        dict(owner=7, contact="Sunshine Harbor", nickname="FALCON"),
+        dict(owner=8, contact="West Coast", nickname="FALCON"),
+    ]
+    rt = BoundMetrics(engine, mdl)
+    assert rt.resolve_entity("person", "falcon")["status"] == "ambiguous"
+    assert rt.resolve_entity("person", "falco")["status"] == "not_found"
+    assert rt.resolve_entity("person", "Sunshine Harbr")["status"] == "resolved"
+    mdl["entities"][0]["identifiers"] = ["invalid"]
+    with pytest.raises(ValueError, match="invalid"):
+        validate_bindings(mdl)
+
+
+def test_metric_tool_catalog_is_local(mdl, tmp_path):
+    pytest.importorskip("mcp")
+    from wren.mcp_server import ServeContext, build_server  # noqa: PLC0415
+
+    engine = Mock()
+    engine.manifest_str = base64.b64encode(json.dumps(mdl).encode()).decode()
+    tools = build_server(
+        ServeContext(tmp_path, engine, False, False)
+    )._tool_manager._tools
+    for name in ["resolve_entity", "query_metric"]:
+        assert "total_sales (entity=person)" in tools[name].description
+    assert (
+        tools["resolve_entity"].fn(name="Anne", metric="unlisted")["status"]
+        == "unsupported"
+    )
+    engine.query.assert_not_called()

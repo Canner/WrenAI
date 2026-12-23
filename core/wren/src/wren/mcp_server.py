@@ -712,16 +712,21 @@ def _register_bound_metrics(mcp: FastMCP, ctx: ServeContext) -> None:
     from wren.mdl_bindings import BoundMetrics  # noqa: PLC0415
 
     runtime = BoundMetrics(ctx.engine, manifest)
+    instructions = runtime.metric_instructions() if runtime.bindings else ""
+
+    def resolve_entity(
+        name: str, metric: str | None = None, entity: str | None = None
+    ) -> dict:
+        return runtime.resolve_entity(entity, name, metric=metric)
+
     mcp.tool(
-        description=f"Resolve names and aliases. Entities: {', '.join(runtime.entities)}. "
-        "Ask for clarification on ambiguous matches."
-    )(runtime.resolve_entity)
+        description=f"{runtime.resolve_entity.__doc__} Entities: {', '.join(runtime.entities)}. "
+        f"Ask for clarification on ambiguous matches. {instructions}"
+    )(resolve_entity)
     if runtime.bindings:
-        metrics = ", ".join(f"{b.name} ({b.entity})" for b in runtime.bindings.values())
-        mcp.tool(
-            description=f"{runtime.query_metric.__doc__} Available metrics: {metrics}. "
-            "Prefer this tool over query_cube for named requests."
-        )(runtime.query_metric)
+        mcp.tool(description=f"{runtime.query_metric.__doc__} {instructions}")(
+            runtime.query_metric
+        )
 
 
 def build_server(ctx: ServeContext) -> FastMCP:
