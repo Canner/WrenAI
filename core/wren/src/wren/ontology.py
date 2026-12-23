@@ -131,6 +131,11 @@ class Ontology:
             yaml.safe_load(path.read_text(encoding="utf-8"))
         )
         manifest = json.loads(base64.b64decode(engine.manifest_str))
+        self._column_types = {
+            (m["name"], c["name"]): c.get("type", "").lower()
+            for m in manifest["models"]
+            for c in m.get("columns", [])
+        }
         models = {m["name"] for m in manifest["models"] if m.get("tableReference")}
         allowed = self.catalog.approved_models
         if not allowed <= models:
@@ -159,19 +164,51 @@ class Ontology:
                 raise ValueError(f"Unknown entity for {key}")
             self.queries[key] = _template(m.sql, allowed, {"start", "end", "entity"})
 
+    def _entity_probe(self, entity):
+        """Use a synthetic ID of the lookup key's type. Never fetch sample rows."""
+        lookup = self.lookups[entity]
+        key = next(
+            (item for item in lookup.expressions if item.alias_or_name == "entity_id"),
+            None,
+        )
+        if not isinstance(key, exp.Alias) or not isinstance(key.this, exp.Column):
+            return None
+        tables = [
+            t.name
+            for t in lookup.find_all(exp.Table)
+            if not key.this.table or t.alias_or_name == key.this.table
+        ]
+        if len(tables) != 1:
+            return None
+        dtype = self._column_types.get((tables[0], key.this.name))
+        if dtype in {"int", "integer", "bigint", "smallint", "int2", "int4", "int8"}:
+            return 1
+        if dtype in {"varchar", "text", "string", "char"}:
+            return "probe"
+        return None
+
     def validate_execution(self):
-        """Have PostgreSQL validate the compiled statements without returning rows."""
-        bindings = {"start": "2000-01-01", "end": "2000-01-02", "entity": None}
+        """Check unfiltered and typed entity paths without returning rows."""
         for kind, templates in (("lookup", self.lookups), ("metric", self.queries)):
             for key, tree in templates.items():
-                query = _bind(tree, bindings)
-                try:
-                    self.engine.dry_run(query.sql(dialect="postgres"))
-                except Exception:
-                    # Database errors can contain credentials, SQL or server details.
-                    raise ValueError(
-                        f"PostgreSQL rejected {kind} {key} during dry run. Check joins, types and aggregation"
-                    ) from None
+                probes = [None]
+                if kind == "metric":
+                    probe = self._entity_probe(self.catalog.metrics[key].entity)
+                    if probe is not None:
+                        probes.append(probe)
+                for entity in probes:
+                    query = _bind(
+                        tree,
+                        {"start": "2000-01-01", "end": "2000-01-02", "entity": entity},
+                    )
+                    try:
+                        self.engine.dry_run(query.sql(dialect="postgres"))
+                    except Exception:
+                        # Database errors can contain credentials, SQL or server details.
+                        path = " with bound entity" if entity is not None else ""
+                        raise ValueError(
+                            f"PostgreSQL rejected {kind} {key} during dry run{path}. Check joins, types and aggregation"
+                        ) from None
 
     def _verified_scopes(self):
         result = {}

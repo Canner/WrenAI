@@ -404,7 +404,6 @@ def _repair(engine, source, requirements, sql, targets, model, ask, history):
                 continue
             sql[name] = query
             try:
-                validate(engine, _draft(requirements, {name: query}), source=source)
                 check_metric(query, requirements.metrics[name])
                 check_sql(
                     query,
@@ -416,6 +415,7 @@ def _repair(engine, source, requirements, sql, targets, model, ask, history):
                         if m.ratio and m.numerator == name
                     ],
                 )
+                validate(engine, _draft(requirements, {name: query}), source=source)
             except (ValueError, WrenError, SqlglotError) as exc:
                 remaining[name] = str(exc)[:600]
         history.append({"requested": list(targets), "failed": remaining})

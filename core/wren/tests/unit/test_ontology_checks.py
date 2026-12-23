@@ -74,6 +74,7 @@ def test_assignment_window():
     )
     check_sql(query, measure, SOURCE)
     for bad in [
+        query.replace("WHERE ", "WHERE e.team IS NOT NULL AND "),
         query.replace("u.valid_from<=", "u.valid_from<"),
         query.replace("u.valid_until>", "u.valid_until>="),
         query.replace("u.valid_until IS NULL OR ", ""),
@@ -343,3 +344,10 @@ def test_parenthesized_indicator_is_still_one_sum():
     check_sql(query, rate, SOURCE)
     with pytest.raises(ValueError):
         check_sql(query.replace("::int", "::int + 1"), rate, SOURCE)
+
+
+def test_child_aggregate_must_export_referenced_columns():
+    with pytest.raises(ValueError, match="a.missing"):
+        check_sql(SQL.replace("a.total", "a.missing"), MEASURE, SOURCE)
+    with pytest.raises(ValueError, match="grouped"):
+        check_sql(SQL.replace("SUM(amount)", "amount"), MEASURE, SOURCE)

@@ -148,3 +148,18 @@ def test_execution_check_has_no_data_or_secrets(engine):
     with pytest.raises(ValueError, match="PostgreSQL rejected") as exc:
         o.validate_execution()
     assert "PRIVATE_SENTINEL" not in str(exc.value)
+
+
+def test_dry_run_checks_bound_entity_without_reading_rows(engine):
+    manifest = json.loads(base64.b64decode(engine.manifest_str))
+    for model in manifest["models"]:
+        if model["name"] == "customer_master":
+            model["columns"] = [{"name": "master_id", "type": "integer"}]
+    engine.manifest_str = base64.b64encode(json.dumps(manifest).encode()).decode()
+    engine.dry_run = Mock()
+    ontology = Ontology(engine, SPEC)
+    ontology.validate_execution()
+    queries = [call.args[0] for call in engine.dry_run.call_args_list]
+    assert any("a.master_id = 1" in sql for sql in queries)
+    assert any("a.master_id = NULL" in sql for sql in queries)
+    engine.query.assert_not_called()

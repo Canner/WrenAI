@@ -93,6 +93,45 @@ def _tokens(text: str) -> set[str]:
     return set(re.findall(r"[a-z0-9]+", text.lower()))
 
 
+def _drop_assignment_placeholder(metric, binding, fields, rules):
+    """Keep the assignment join key without inventing a population restriction."""
+    role, _, holder = binding.canonical_key.partition(".")
+    if role == metric.grain:
+        return None
+    pairs = [
+        ref
+        for ref in fields
+        if ref.startswith(metric.grain + ".")
+        and (col := ref.split(".")[1]) not in {holder, "valid_from", "valid_until"}
+        and f"{role}.{col}" in fields
+    ]
+    if len(pairs) != 1:
+        return None
+    key = pairs[0]
+    column = key.split(".")[1]
+    if not {key, f"{role}.{column}"} <= set(metric.required_fields):
+        return None
+    tests = [p for p in metric.filters if p.field == key]
+    if not tests or any(p.scope != "where" or p.op != "is_not_null" for p in tests):
+        return None
+    # Preserve explicit policy, including unsupported wording, for evidence checks.
+    if any(
+        (
+            column.lower() in line.lower()
+            or column.lower().replace("_", " ") in line.lower()
+        )
+        and re.search(
+            r"\b(?:missing|present|non[- ]?null|not null|null|exclude|without|known|recorded|unknown|absent|blank|empty|required)\b",
+            line,
+            re.I,
+        )
+        for line in rules.values()
+    ):
+        return None
+    metric.filters = [p for p in metric.filters if p.field != key]
+    return key
+
+
 def _bind_dimensions(
     plan: Requirements, source: dict, fields: set[str], rules: dict[str, str]
 ) -> list[str]:
@@ -204,12 +243,23 @@ def _bind_dimensions(
             model = binding.canonical_key.partition(".")[0]
             interval = [f"{model}.{col}" for col in ("valid_from", "valid_until")]
             if set(interval) <= fields:
+                if candidates == [m.entity]:
+                    removed = _drop_assignment_placeholder(m, binding, fields, rules)
+                    if removed:
+                        changes.append(
+                            f"{key}: remove unsupported assignment filter on {removed}"
+                        )
                 m.required_fields = list(
                     dict.fromkeys(
                         [*m.required_fields, binding.canonical_key, *interval]
                     )
                 )
     used = {m.entity for m in plan.metrics.values()}
+    # Resolve policy references only against approved, actually consumed fields.
+    named = set(plan.metrics) | set(plan.entities) | {"sources", "runtime"}
+    by_column = {}
+    for ref in fields:
+        by_column.setdefault(ref.partition(".")[2], []).append(ref)
     for rule, targets in plan.coverage.items():
         expanded = []
         for item in targets:
@@ -245,16 +295,48 @@ def _bind_dimensions(
                 and (len(parts) == 2 or parts[2] in Binding.model_fields)
             ):
                 item = parts[1]
+            if item not in named and item in by_column:
+                matches = by_column[item]
+                if len(matches) != 1:
+                    raise ValueError(
+                        f"Rule {rule}: ambiguous field {item}. Qualify using {sorted(matches)}"
+                    )
+                item = matches[0]
             if item in fields:
-                expanded.extend(
-                    k for k, m in plan.metrics.items() if item in m.required_fields
-                )
-                expanded.extend(
+                bound = [
+                    k
+                    for k, m in plan.metrics.items()
+                    if item in m.required_fields
+                    or item == m.event_time
+                    or any(p.field == item for p in m.filters)
+                ]
+                bound.extend(
                     k
                     for k, b in plan.entities.items()
                     if k in used
                     and item in (b.canonical_key, b.display_label, b.alternate_name)
                 )
+                table, column = item.split(".")
+                if not bound and primary.get(table) == column:
+                    # An explicit parent key can be enforced through its declared
+                    # foreign key. Require SQL to reference both ends of that join.
+                    for key, metric in plan.metrics.items():
+                        links = {
+                            f"{child}.{fk}"
+                            for edge in edges
+                            if (table, column) in edge
+                            for child, fk in edge
+                            if child == metric.grain and child != table
+                        }
+                        if len(links) == 1 and links <= set(metric.required_fields):
+                            metric.required_fields.append(item)
+                            bound.append(key)
+                            changes.append(f"{key}: require declared parent key {item}")
+                if not bound:
+                    raise ValueError(
+                        f"Rule {rule}: no metric or entity uses {item}. Bind the field or correct the target."
+                    )
+                expanded.extend(bound)
             elif item in plan.entities and item not in used:
                 expanded.extend(
                     k

@@ -49,6 +49,26 @@ def _group_key(sub):
         query.args.get(k) for k in ("where", "having", "limit", "offset", "qualify")
     ):
         raise ValueError("Predicate: do not filter or limit the child aggregation")
+    outputs = set()
+    for item in query.expressions:
+        if not item.alias_or_name or item.alias_or_name in outputs:
+            raise ValueError("Grain: give each grouped output a unique alias")
+        outputs.add(item.alias_or_name)
+        for col in item.find_all(exp.Column):
+            if col.name != key.name and not col.find_ancestor(exp.AggFunc):
+                raise ValueError(
+                    "Grain: aggregate all non-key columns in the grouped child"
+                )
+    outer = sub.parent.parent
+    for col in outer.find_all(exp.Column):
+        if (
+            col.find_ancestor(exp.Select) is outer
+            and col.table == sub.alias_or_name
+            and col.name not in outputs
+        ):
+            raise ValueError(
+                f"Unknown grouped output {col.table}.{col.name}. Use one of {sorted(outputs)}"
+            )
     return table.name, key.name
 
 

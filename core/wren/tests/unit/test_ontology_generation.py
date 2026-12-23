@@ -666,3 +666,90 @@ def test_restore_parent_label_before_linking_alias(draft_project):
     gen.check_requirements(req, source)
     assert customer.display_label == "customer_master.legal_name"
     assert customer.alternate_name == "customer_accounts.account_name"
+
+
+@pytest.fixture
+def assignment_filter(draft_project):
+    _, data, project = draft_project
+    _, source = gen.inputs(project)
+    source["rules"] = ["For area VP reporting use the assignment on each work date."]
+    raw = _contract(data)
+    metric = raw["metrics"]["overtime_hours"]
+    metric["required_fields"].extend(["daily_labor.branch", "branch_assignment.branch"])
+    metric["filters"] = [
+        dict(field="daily_labor.branch", scope="where", op="is_not_null")
+    ]
+    return raw, source
+
+
+def test_temporal_join_key_is_not_a_population_filter(assignment_filter):
+    raw, source = assignment_filter
+    ask = Mock(return_value=raw)
+    req, repairs = gen._requirements(source, {}, "test", ask, [])
+    assert ask.call_count == 1
+    assert any("daily_labor.branch" in change for change in repairs)
+    metric = req.metrics["overtime_hours"]
+    assert metric.filters == []
+    assert "daily_labor.branch" in metric.required_fields
+    assert "branch_assignment.branch" in metric.required_fields
+    assert not gen.check_requirements(req, source)
+
+
+@pytest.mark.parametrize("case", ["ambiguous", "indicator", "unpaired", "no_role"])
+def test_assignment_cleanup_requires_unambiguous_role_and_key(assignment_filter, case):
+    raw, source = assignment_filter
+    metric = raw["metrics"]["overtime_hours"]
+    if case == "ambiguous":
+        for model in source["models"]:
+            if model["name"] in {"daily_labor", "branch_assignment"}:
+                model["columns"].append({"name": "region", "type": "TEXT"})
+    elif case == "indicator":
+        metric["filters"][0]["scope"] = "indicator"
+    elif case == "unpaired":
+        metric["required_fields"].remove("branch_assignment.branch")
+    else:
+        source["rules"] = ["Use assignment dates."]
+    req = gen.Requirements.model_validate(gen.normalize_requirements(raw, source))
+    with pytest.raises(
+        ValueError, match="Missing policy evidence for daily_labor.branch"
+    ):
+        gen.check_requirements(req, source)
+
+
+def test_assignment_filter_keeps_explicit_policy(assignment_filter):
+    raw, source = assignment_filter
+    source["rules"][0] += " Require a known branch."
+    for metric in raw["metrics"].values():
+        if metric["entity"] == "area_vp":
+            metric["filters"] = raw["metrics"]["overtime_hours"]["filters"]
+    req = gen.Requirements.model_validate(gen.normalize_requirements(raw, source))
+    gen.check_requirements(req, source)
+    assert req.metrics["overtime_hours"].filters[0].op == "is_not_null"
+
+
+def test_coverage_binds_unique_shorthand_and_event_time(draft_project):
+    _, data, project = draft_project
+    _, source = gen.inputs(project)
+    req = gen.Requirements.model_validate(_contract(data))
+    req.coverage = {"1": ["issued_on", "entities.area_vp.canonical_key"]}
+    gen.check_requirements(req, source)
+    assert {"gross_revenue", "net_revenue", "area_vp"} <= set(req.coverage["1"])
+    assert not gen.check_requirements(req, source)
+
+
+def test_coverage_must_not_silently_drop_unbound_field(draft_project):
+    _, data, project = draft_project
+    _, source = gen.inputs(project)
+    req = gen.Requirements.model_validate(_contract(data))
+    req.coverage = {"1": ["gross_revenue", "daily_labor.branch"]}
+    with pytest.raises(ValueError, match="daily_labor.branch"):
+        gen.check_requirements(req, source)
+
+
+def test_coverage_ambiguous_field_must_be_qualified(draft_project):
+    _, data, project = draft_project
+    _, source = gen.inputs(project)
+    req = gen.Requirements.model_validate(_contract(data))
+    req.coverage = {"1": ["branch"]}
+    with pytest.raises(ValueError, match="ambiguous.*branch"):
+        gen.check_requirements(req, source)
