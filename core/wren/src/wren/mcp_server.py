@@ -8,6 +8,7 @@ has already verified the ``mcp`` extra is installed (see ``serve_cli.py``).
 
 from __future__ import annotations
 
+import base64
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -700,6 +701,29 @@ def _register_ontology_tools(mcp: FastMCP, runtime, instructions: str) -> None:
     mcp.tool(description=(description + " " + instructions).strip())(query_metric)
 
 
+def _register_bound_metrics(mcp: FastMCP, ctx: ServeContext) -> None:
+    """Use the engine snapshot so a later project edit cannot change the bindings."""
+    encoded = getattr(ctx.engine, "manifest_str", None)
+    if ctx.no_connect or not isinstance(encoded, str):
+        return
+    manifest = json.loads(base64.b64decode(encoded))
+    if not manifest.get("entities"):
+        return
+    from wren.mdl_bindings import BoundMetrics  # noqa: PLC0415
+
+    runtime = BoundMetrics(ctx.engine, manifest)
+    mcp.tool(
+        description=f"Resolve names and aliases. Entities: {', '.join(runtime.entities)}. "
+        "Ask for clarification on ambiguous matches."
+    )(runtime.resolve_entity)
+    if runtime.bindings:
+        metrics = ", ".join(f"{b.name} ({b.entity})" for b in runtime.bindings.values())
+        mcp.tool(
+            description=f"{runtime.query_metric.__doc__} Available metrics: {metrics}. "
+            "Prefer this tool over query_cube for named requests."
+        )(runtime.query_metric)
+
+
 def build_server(ctx: ServeContext) -> FastMCP:
     """Build and register all tools on a FastMCP server instance."""
     if ctx.ontology is not None:
@@ -720,6 +744,7 @@ def build_server(ctx: ServeContext) -> FastMCP:
 
     mcp = FastMCP("wren")
     _register_query_tools(mcp, ctx)
+    _register_bound_metrics(mcp, ctx)
     _register_context_tools(mcp, ctx)
     _register_knowledge_tools(mcp, ctx)
     if ctx.allow_write:

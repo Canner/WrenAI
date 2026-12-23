@@ -90,6 +90,31 @@ def _score(term: str, alias: str) -> float:
     return min(0.94, SequenceMatcher(None, term, alias, autojunk=False).ratio())
 
 
+def resolve_candidates(name: str, rows) -> dict:
+    term = _normalize(name)
+    if not term or len(term) > 200:
+        raise ValueError("Unknown entity or invalid name")
+    candidates = {}
+    for row in rows:
+        key = row["entity_id"]
+        if type(key) not in (int, str) or not row["label"]:
+            continue
+        score = max(
+            _score(term, _normalize(alias))
+            for alias in [row["label"], row["alias_name"]]
+            if alias
+        )
+        if score >= 0.85 and score > candidates.get(key, {}).get("score", 0):
+            candidates[key] = {"id": key, "label": row["label"], "score": score}
+    matches = sorted(candidates.values(), key=lambda x: (-x["score"], x["label"]))
+    exact = [m for m in matches if m["score"] == 1.0]
+    matches = exact or matches
+    status = (
+        "not_found" if not matches else "ambiguous" if len(matches) > 1 else "resolved"
+    )
+    return {"status": status, "candidates": matches[:10]}
+
+
 def _template(sql: str, allowed: set[str], params: set[str]) -> exp.Select:
     statements = sqlglot.parse(sql, read="postgres")
     tree = statements[0]
@@ -304,33 +329,9 @@ class Ontology:
 
     def resolve_entity(self, entity: str, name: str) -> dict:
         """Look up a name across aliases. Pass the resolved candidate id to query_metric as entity_id. Ask the user when ambiguous."""
-        term = _normalize(name)
-        if entity not in self.lookups or not term or len(term) > 200:
+        if entity not in self.lookups:
             raise ValueError("Unknown entity or invalid name")
-        rows = self._lookup_rows(entity)
-        candidates = {}
-        for row in rows:
-            key = row["entity_id"]
-            if type(key) not in (int, str) or not row["label"]:
-                continue
-            score = max(
-                _score(term, _normalize(alias))
-                for alias in [row["label"], row["alias_name"]]
-                if alias
-            )
-            if score >= 0.85 and score > candidates.get(key, {}).get("score", 0):
-                candidates[key] = {"id": key, "label": row["label"], "score": score}
-        matches = sorted(candidates.values(), key=lambda x: (-x["score"], x["label"]))
-        exact = [m for m in matches if m["score"] == 1.0]
-        matches = exact or matches
-        status = (
-            "not_found"
-            if not matches
-            else "ambiguous"
-            if len(matches) > 1
-            else "resolved"
-        )
-        return {"status": status, "candidates": matches[:10]}
+        return resolve_candidates(name, self._lookup_rows(entity))
 
     def query_metric(
         self,
