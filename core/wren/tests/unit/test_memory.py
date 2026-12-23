@@ -853,6 +853,76 @@ class TestSchemaReplacement:
         assert store.schema_is_current(_MANIFEST)
         assert store.get_context(_MANIFEST, "orders", threshold=0)["results"]
 
+    def test_repeated_replacement_prunes_expired_versions(self, store, monkeypatch):
+        import time  # noqa: PLC0415
+        from datetime import timedelta  # noqa: PLC0415
+
+        # Exercise real LanceDB cleanup without waiting for the production retention.
+        retention = timedelta(milliseconds=20)
+        monkeypatch.setattr(
+            "wren.memory.store._SCHEMA_VERSION_RETENTION", retention, raising=False
+        )
+        for generation in range(3):
+            old_versions = {
+                version["version"]
+                for version in store._db.open_table("schema_items").list_versions()
+            }
+            old_files = set((store._path / "schema_items.lance" / "data").iterdir())
+            assert old_files
+            time.sleep(retention.total_seconds() * 2)
+            replacement = {**_MANIFEST, "catalog": f"replacement_{generation}"}
+            store.index_schema(replacement, seed_queries=False)
+
+            table = store._db.open_table("schema_items")
+            versions = {version["version"] for version in table.list_versions()}
+            assert old_versions.isdisjoint(versions), "expired versions were retained"
+            assert all(not path.exists() for path in old_files)
+            assert store.schema_is_current(replacement)
+            assert store.get_context(replacement, "orders", threshold=0)["results"]
+
+    def test_replacement_retains_recent_reader_version(self, store, monkeypatch):
+        from datetime import timedelta  # noqa: PLC0415
+
+        from lancedb.table import LanceTable  # noqa: PLC0415
+
+        from wren.memory.store import MemoryStore  # noqa: PLC0415
+
+        reader = MemoryStore(path=store._path)._db.open_table("schema_items")
+        reader.checkout(reader.version)
+        previous = reader.to_arrow()
+        optimize = LanceTable.optimize
+        retentions = []
+
+        def record_cleanup(table, *, cleanup_older_than):
+            retentions.append(cleanup_older_than)
+            return optimize(table, cleanup_older_than=cleanup_older_than)
+
+        monkeypatch.setattr(LanceTable, "optimize", record_cleanup)
+        replacement = {**_MANIFEST, "catalog": "replacement"}
+        store.index_schema(replacement, seed_queries=False)
+
+        assert retentions == [timedelta(minutes=5)]
+        assert reader.to_arrow().equals(previous)
+        assert store.schema_is_current(replacement)
+        assert store.get_context(replacement, "orders", threshold=0)["results"]
+
+    def test_cleanup_failure_preserves_published_schema(
+        self, store, monkeypatch, caplog
+    ):
+        from lancedb.table import LanceTable  # noqa: PLC0415
+
+        def fail_cleanup(table, **kwargs):
+            raise OSError("version cleanup failed")
+
+        monkeypatch.setattr(LanceTable, "optimize", fail_cleanup)
+        replacement = {**_MANIFEST, "catalog": "replacement"}
+        result = store.index_schema(replacement, seed_queries=False)
+
+        assert "version cleanup failed" in caplog.text
+        assert result == {"schema_items": 11, "seed_queries": 0}
+        assert store.schema_is_current(replacement)
+        assert store.get_context(replacement, "orders", threshold=0)["results"]
+
     def test_append_preserves_previous_schema(self, store):
         replacement = {**_MANIFEST, "catalog": "replacement"}
         store.index_schema(replacement, replace=False, seed_queries=False)
