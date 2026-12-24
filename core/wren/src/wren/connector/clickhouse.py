@@ -127,9 +127,21 @@ def _clickhouse_data_type_to_arrow(node: Any) -> pa.DataType:
         return _CLICKHOUSE_DATA_TYPE_TO_ARROW[kind]
 
     if kind in (T.DECIMAL, T.DECIMAL32, T.DECIMAL64, T.DECIMAL128, T.DECIMAL256):
-        # Normalise every decimal to (38, 9) so downstream consumers do not
-        # have to special-case precision/scale per column.
-        return pa.decimal128(38, 9)
+        params = node.expressions
+        precision = 76 if kind == T.DECIMAL256 else 38
+        scale = 0
+        if kind == T.DECIMAL:
+            if params:
+                precision = int(params[0].this.this)
+            if len(params) == 2:
+                scale = int(params[1].this.this)
+        elif params:
+            scale = int(params[0].this.this)
+
+        # Keep full width because computed values can exceed the declared precision.
+        if precision > 38:
+            return pa.decimal256(76, scale)
+        return pa.decimal128(38, scale)
 
     if kind in (T.DATETIME, T.DATETIME64):
         tz = _clickhouse_extract_datetime_tz(node)
@@ -213,8 +225,7 @@ def _build_clickhouse_column(values: list, arrow_type: pa.DataType) -> pa.Array:
         return pa.array(processed, type=pa.string(), from_pandas=True)
 
     if pa.types.is_decimal(arrow_type):
-        # Every decimal is normalised to ``decimal128(38, 9)``, so no
-        # per-column precision/scale narrowing is needed here.
+        # Use the schema's full width to preserve values above the declared precision.
         processed = [
             None
             if v is None

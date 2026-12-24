@@ -5,6 +5,7 @@ Pure-Python — no Docker, no real ClickHouse instance.
 
 from __future__ import annotations
 
+from decimal import Decimal
 from unittest.mock import MagicMock
 
 import pyarrow as pa
@@ -224,7 +225,9 @@ def test_clickhouse_arrow_table_preserves_duplicate_column_names() -> None:
         ("Nullable(Float64)", pa.float64()),
         ("Nullable(DateTime)", pa.timestamp("ns")),
         ("Nullable(Date)", pa.date32()),
-        ("Nullable(Decimal(18, 4))", pa.decimal128(38, 9)),
+        ("Nullable(Decimal(18, 4))", pa.decimal128(38, 4)),
+        ("Nullable(Decimal(38, 18))", pa.decimal128(38, 18)),
+        ("Nullable(Decimal(76, 0))", pa.decimal256(76, 0)),
         ("Nullable(UUID)", pa.string()),
         # LowCardinality — storage-only hint, inner type must be preserved
         ("LowCardinality(String)", pa.string()),
@@ -232,6 +235,12 @@ def test_clickhouse_arrow_table_preserves_duplicate_column_names() -> None:
         ("LowCardinality(Nullable(Int64))", pa.int64()),
         # Nested: Array of Nullable elements
         ("Array(Nullable(Int32))", pa.list_(pa.int32())),
+        # Decimals keep their scale inside a container too
+        ("Array(Nullable(Decimal(38, 18)))", pa.list_(pa.decimal128(38, 18))),
+        (
+            "Map(String, Decimal(18, 11))",
+            pa.map_(pa.string(), pa.decimal128(38, 11)),
+        ),
         # None input falls back to string (driver returns null descriptor)
         (None, pa.string()),
     ],
@@ -285,6 +294,30 @@ def test_clickhouse_arrow_table_nullable_columns_preserve_none_values() -> None:
     assert table.column("id").to_pylist() == [1, None, 3]
     assert table.column("name").to_pylist() == ["Alice", "Bob", None]
     assert table.column("score").to_pylist() == [9.5, None, 7.0]
+
+
+@pytest.mark.parametrize(
+    ("type_str", "value"),
+    [
+        ("Decimal(38, 18)", Decimal("0.123456789012345678")),
+        ("Decimal(76, 0)", Decimal("123456789012345678901234567890123")),
+        ("Decimal(76, 0)", Decimal("9" * 76)),
+        ("Decimal(76, 38)", Decimal("9" * 38 + "." + "9" * 38)),
+        ("Array(Decimal(38, 18))", [Decimal("0.123456789012345678")]),
+        # ClickHouse reports Decimal(9, 0) for the sum of two Decimal(9, 0)
+        # values, also when the sum needs a tenth digit.
+        ("Decimal(9, 0)", Decimal("1000000000")),
+    ],
+)
+def test_clickhouse_arrow_table_keeps_decimals_exact(type_str: str, value) -> None:
+    fake = MagicMock()
+    fake.column_names = ["v"]
+    fake.column_types = [_FakeChType(type_str)]
+    fake.result_rows = [[value]]
+
+    table = _build_clickhouse_arrow_table(fake)
+
+    assert table.column("v").to_pylist() == [value]
 
 
 # ---------------------------------------------------------------------------
