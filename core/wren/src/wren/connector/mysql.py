@@ -17,7 +17,9 @@ from decimal import InvalidOperation
 from functools import cache
 
 import pyarrow as pa
+import sqlglot
 from loguru import logger
+from sqlglot.errors import ParseError, TokenError
 
 from wren.connector.base import (
     ConnectorABC,
@@ -28,19 +30,45 @@ from wren.model.data_source import DataSource
 from wren.model.error import ErrorCode, WrenError
 
 
-def _apply_limit(sql: str, limit: int, dialect: str | None = None) -> str:
-    """Append ``LIMIT n`` to a user-supplied SQL string.
+def _has_outer_limit(sql: str, dialect: str | None) -> bool:
+    """Whether ``sql`` parses and its outer statement has a LIMIT or OFFSET.
 
-    Strips any trailing semicolon and whitespace, then appends ``LIMIT n``.
+    SQL that sqlglot cannot parse or tokenize returns ``False``: it is left
+    as it is, so MySQL-only syntax such as the ``{ OJ ... }`` join escape is
+    never wrapped. So does SQL nested so deeply that sqlglot's recursive parser
+    raises ``RecursionError``. (``pinot._has_own_limit`` is the opposite on
+    purpose: it treats unparseable SQL as limited.)
+    """
+    try:
+        statement = sqlglot.parse_one(sql, dialect=dialect)
+    except (ParseError, TokenError, RecursionError):
+        return False
+    return any(statement.args.get(arg) is not None for arg in ("limit", "offset"))
+
+
+def _apply_limit(sql: str, limit: int, dialect: str | None = None) -> str:
+    """Apply ``LIMIT n`` to a user-supplied SQL string.
+
+    Strips any trailing semicolon and whitespace first. A query that parses and
+    whose outer SELECT already has ``LIMIT``/``OFFSET`` is wrapped as
+    ``SELECT * FROM (...) AS _sub LIMIT n``, because a second ``LIMIT`` is a
+    syntax error; any other query, including one sqlglot cannot parse, gets
+    ``LIMIT n`` appended.
     ``limit`` MUST already be validated as a non-negative ``int`` by the caller
     — this helper does not re-validate to keep the call site explicit.
 
-    Wrapping the user SQL in ``SELECT * FROM (...) AS _sub LIMIT n`` was
-    rejected because it fails with ``ER_DUP_FIELDNAME`` whenever the inner
-    SELECT projects two columns with the same name (e.g. a join that selects
-    ``a.id`` and ``b.id``).
+    Wrapping is only done when the query is known to have its own
+    ``LIMIT``/``OFFSET``. Otherwise it is avoided because it fails with
+    ``ER_DUP_FIELDNAME`` whenever the inner SELECT projects two columns with the
+    same name (e.g. a join that selects ``a.id`` and ``b.id``). A query with its
+    own ``LIMIT`` and such columns still hits that error, and so does one that
+    sqlglot cannot parse and that has its own ``LIMIT`` (it gets a second
+    ``LIMIT`` appended, as before).
     """
-    return f"{strip_trailing_semicolon(sql, dialect)}\nLIMIT {limit}"
+    sql = strip_trailing_semicolon(sql, dialect)
+    if _has_outer_limit(sql, dialect):
+        return f"SELECT * FROM (\n{sql}\n) AS _sub LIMIT {limit}"
+    return f"{sql}\nLIMIT {limit}"
 
 
 class MySqlConnector(ConnectorABC):

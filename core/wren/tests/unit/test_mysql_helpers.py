@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import pyarrow as pa
 import pytest
+import sqlglot
+from sqlglot.errors import ParseError, TokenError
 
 import wren.connector.mysql as mysql_connector
 from wren.connector.base import coerce_limit
@@ -110,6 +112,61 @@ def test_apply_limit_strips_trailing_semicolon() -> None:
 def test_apply_limit_zero() -> None:
     out = _apply_limit("SELECT a FROM t", 0)
     assert out.endswith("LIMIT 0")
+
+
+def test_apply_limit_wraps_query_with_own_limit() -> None:
+    out = _apply_limit("SELECT a FROM t LIMIT 5", 1001, "mysql")
+    assert out == "SELECT * FROM (\nSELECT a FROM t LIMIT 5\n) AS _sub LIMIT 1001"
+
+
+def test_apply_limit_appends_when_no_own_limit() -> None:
+    out = _apply_limit("SELECT a FROM t ORDER BY a", 1001, "mysql")
+    assert out == "SELECT a FROM t ORDER BY a\nLIMIT 1001"
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        (
+            "SELECT a FROM t LIMIT 5;",
+            "SELECT * FROM (\nSELECT a FROM t LIMIT 5\n) AS _sub LIMIT 10",
+        ),
+        ("SELECT a FROM t;", "SELECT a FROM t\nLIMIT 10"),
+    ],
+)
+def test_apply_limit_trailing_semicolon(sql: str, expected: str) -> None:
+    assert _apply_limit(sql, 10, "mysql") == expected
+
+
+def test_apply_limit_appends_for_odbc_outer_join_escape() -> None:
+    # MySQL's ``{ OJ ... }`` join escape is valid MySQL that sqlglot may not
+    # parse. It must get ``LIMIT`` appended and never be wrapped: the wrapper
+    # would expose both ``id`` columns (ER_DUP_FIELDNAME).
+    sql = "SELECT a.id, b.id FROM { OJ t a LEFT OUTER JOIN t b ON a.id = b.id }"
+    assert _apply_limit(sql, 10, "mysql") == f"{sql}\nLIMIT 10"
+
+
+@pytest.mark.parametrize(
+    "error", [ParseError("boom"), TokenError("boom"), RecursionError("boom")]
+)
+def test_apply_limit_appends_when_sql_cannot_be_parsed(
+    monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    def _raise(*args: object, **kwargs: object) -> None:
+        raise error
+
+    monkeypatch.setattr(sqlglot, "parse_one", _raise)
+    sql = "SELECT a FROM t LIMIT 5"
+    assert _apply_limit(sql, 10, "mysql") == f"{sql}\nLIMIT 10"
+
+
+def test_apply_limit_appends_for_deeply_nested_parentheses() -> None:
+    # sqlglot's recursive-descent parser can exceed Python's recursion limit on
+    # deeply nested input. That must not fail the query before it reaches MySQL:
+    # the SQL is left as it is and ``LIMIT`` is appended.
+    depth = 60
+    sql = f"SELECT {'(' * depth}1{')' * depth} AS a"
+    assert _apply_limit(sql, 10, "mysql") == f"{sql}\nLIMIT 10"
 
 
 # ── URL connection kwargs ─────────────────────────────────────────────────
