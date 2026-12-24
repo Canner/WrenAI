@@ -4,6 +4,7 @@ has no `profile:` field (falls back to global active)."""
 
 from __future__ import annotations
 
+import base64
 import json
 import sys
 from pathlib import Path
@@ -336,3 +337,35 @@ def test_read_only_flag_keeps_supported_positions_and_ordinary_query(
         "limit": None,
         **({"read_only": True} if governed else {}),
     }
+
+
+def test_dry_plan_accepts_base64_mdl_longer_than_a_file_name(
+    isolated_profiles, tmp_path, monkeypatch
+):
+    manifest = {
+        "catalog": "wren",
+        "schema": "public",
+        "models": [
+            {
+                "name": "orders",
+                "tableReference": {"table": "orders"},
+                "columns": [
+                    {"name": f"column_{i}", "type": "integer"} for i in range(20)
+                ],
+            }
+        ],
+    }
+    # No "/" in this one, so it reads as a single over-long file name.
+    mdl = base64.b64encode(json.dumps(manifest).encode()).decode()
+    assert len(mdl) > 1024 and "/" not in mdl
+    monkeypatch.setattr(cli_mod, "_WREN_HOME", tmp_path)
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(
+        cli_mod.app,
+        ["dry-plan", "--sql", "SELECT column_1 FROM orders", "--mdl", mdl]
+        + ["--datasource", "duckdb"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "column_1" in result.output
