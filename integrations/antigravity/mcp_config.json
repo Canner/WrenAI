@@ -27,7 +27,7 @@
         {
           "name": "WREN_HOME_DIR",
           "title": "Wren home folder",
-          "description": "Absolute path to the folder holding profiles.yml (default ~/.wren)."
+          "description": "Absolute path to the folder holding profiles.yml (for example /Users/you/.wren; ~ is not expanded)."
         }
       ]
     }

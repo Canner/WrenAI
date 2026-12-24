@@ -14,6 +14,8 @@
 // HTML into this document with the Wren rows as window.wren. No nested
 // iframe: hosts may sandbox this frame without allow-same-origin, which
 // would block any access between nested frames.
+// The IIFE keeps these names out of the agent's global scope.
+(() => {
 const PROTOCOL = "2026-01-26";
 let nextId = 1, theme = "light", rendered = false, host = { info: null, capabilities: {} };
 const pending = new Map();
@@ -52,11 +54,30 @@ const api = {
   },
 };
 
+function showMessage(text) {
+  const el = document.getElementById("msg");
+  if (rendered || !el) return;
+  el.textContent = text;
+  reportSize();
+}
+
+function setTheme(next) {
+  theme = next;
+  if (!rendered) return;
+  window.wren.theme = next;
+  document.documentElement.style.colorScheme = next;
+}
+
 function render(result) {
+  if (rendered) return;
   const data = result && result.structuredContent;
-  if (rendered || !data || typeof data.html !== "string") return;
+  if (!data || typeof data.html !== "string") {
+    const text = ((result && result.content) || []).map((c) => c.text || "").join("");
+    showMessage(text || "The tool returned nothing to show.");
+    return;
+  }
   rendered = true;
-  window.wren = { columns: data.columns, rows: data.rows, title: data.title, theme, ...api };
+  window.wren = { columns: data.columns, rows: data.rows, truncated: data.truncated, title: data.title, theme, ...api };
   document.documentElement.style.colorScheme = theme;
   document.body.innerHTML = data.html;
   // Scripts inserted with innerHTML do not run; re-create them in order.
@@ -67,7 +88,7 @@ function render(result) {
     old.replaceWith(s);
   }
   // The page has already loaded; replay the events agent code may wait for.
-  document.dispatchEvent(new Event("DOMContentLoaded"));
+  document.dispatchEvent(new Event("DOMContentLoaded", { bubbles: true }));
   window.dispatchEvent(new Event("load"));
   reportSize();
 }
@@ -81,7 +102,8 @@ window.addEventListener("message", (e) => {
     return;
   }
   if (m.method === "ui/notifications/tool-result") render(m.params);
-  else if (m.method === "ui/notifications/host-context-changed" && m.params.theme) theme = m.params.theme;
+  else if (m.method === "ui/notifications/tool-cancelled") showMessage("The query was cancelled.");
+  else if (m.method === "ui/notifications/host-context-changed" && m.params.theme) setTheme(m.params.theme);
   else if (m.id !== undefined) send({ id: m.id, result: {} });   // e.g. ui/resource-teardown
 });
 
@@ -96,6 +118,7 @@ request("ui/initialize", {
   send({ method: "ui/notifications/initialized", params: {} });
   reportSize();
 });
+})();
 </script>
 </body>
 </html>
