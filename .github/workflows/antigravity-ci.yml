@@ -1,0 +1,35 @@
+name: Antigravity plugin CI
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+    paths:
+      - 'integrations/antigravity/**'
+      - '.github/workflows/antigravity-ci.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'integrations/antigravity/**'
+      - '.github/workflows/antigravity-ci.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v4
+      - name: Run tests
+        working-directory: integrations/antigravity
+        # Test the wrenai version the plugin pins, not a second copy of the pin.
+        run: |
+          wrenai=$(jq -er '.mcpServers.wren.args[] | select(startswith("wrenai["))' mcp_config.json)
+          uv run --no-project --python 3.12 --with "$wrenai" --with pytest pytest -v tests
