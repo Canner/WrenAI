@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.19.1](https://github.com/Canner/WrenAI/compare/wren-v0.19.0...wren-v0.19.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* **wren:** preserve the live schema index during replacement ([#2931](https://github.com/Canner/WrenAI/issues/2931)) ([c24e194](https://github.com/Canner/WrenAI/commit/c24e194d7416a34fb2cae52cb3b17b0e04e4b406))
+* **wren:** render EXTRACT, not date_part, in Trino model CTEs ([#2925](https://github.com/Canner/WrenAI/issues/2925)) ([76f4f4e](https://github.com/Canner/WrenAI/commit/76f4f4ee4e71a24c3563eed1de8ccca49bc3daed))
+* **wren:** require lancedb 0.26 or newer for the memory extras ([#2972](https://github.com/Canner/WrenAI/issues/2972)) ([f985275](https://github.com/Canner/WrenAI/commit/f985275294323796f0d34c0213f91e2d24b3710f))
+* **wren:** skip Nullable wrapper for non-nullable types in ClickHouse CAST(NULL AS T) ([#2918](https://github.com/Canner/WrenAI/issues/2918)) ([3aa3405](https://github.com/Canner/WrenAI/commit/3aa34050e3429cd041b61d37d896c0e49cdf79f4))
+* **wren:** use UTF-8 for CLI stdio so piped commands stop crashing on Windows ([#2841](https://github.com/Canner/WrenAI/issues/2841)) ([44c88c3](https://github.com/Canner/WrenAI/commit/44c88c32241422d37855cd579bad8ff1f2b189d9))
+
 ## [0.19.0](https://github.com/Canner/WrenAI/compare/wren-v0.18.1...wren-v0.19.0) (2026-12-18)
 
 
