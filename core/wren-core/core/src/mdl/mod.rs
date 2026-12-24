@@ -604,7 +604,7 @@ pub async fn transform_sql_with_ctx_with_access_control(
         .with_extension_unparsers(vec![Arc::new(
             crate::logical_plan::unparser::SqlReferenceNodeUnparser,
         )]);
-    // show the planned sql
+    let analyzed = wren_dialect.prepare_window_null_treatment(analyzed)?;
     match unparser.plan_to_sql(&analyzed) {
         Ok(mut sql) => {
             let wren_mdl = analyzed_mdl.wren_mdl();
@@ -5463,6 +5463,171 @@ mod test {
                 e.to_string(),
                 @"Error during planning: Invalid weekday 'NOTFOUND' for WEEK. Valid values are SUNDAY, MONDAY, TUESDAY, WEDNESDAY, THURSDAY, FRIDAY, and SATURDAY"
             ),
+        }
+        Ok(())
+    }
+
+    async fn transform_window_sql(source: DataSource, sql: &str) -> Result<String> {
+        let ctx = create_wren_ctx(None, Some(&source));
+        let manifest = ManifestBuilder::new()
+            .catalog("wren")
+            .schema("test")
+            .model(
+                ModelBuilder::new("t")
+                    .table_reference("t")
+                    .column(ColumnBuilder::new("id", "int").build())
+                    .column(ColumnBuilder::new("v", "int").build())
+                    .build(),
+            )
+            .data_source(source)
+            .build();
+        let headers = Arc::new(HashMap::default());
+        let mdl = Arc::new(AnalyzedWrenMDL::analyze(
+            manifest,
+            Arc::clone(&headers),
+            Mode::Unparse,
+        )?);
+        transform_sql_with_ctx(&ctx, mdl, &[], headers, sql).await
+    }
+
+    #[tokio::test]
+    async fn test_window_null_treatment() -> Result<()> {
+        let sql = "SELECT LAST_VALUE(v IGNORE NULLS) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS lv FROM t";
+        let actual = transform_window_sql(DataSource::DuckDB, sql).await?;
+        assert_snapshot!(actual, @r#"SELECT last_value(t.v IGNORE NULLS) OVER (ORDER BY t."id" ASC NULLS LAST ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS lv FROM (SELECT t."id", t.v FROM (SELECT __source."id" AS "id", __source.v AS v FROM t AS __source) AS t) AS t"#);
+
+        let sql = "SELECT FIRST_VALUE(v IGNORE NULLS) OVER (ORDER BY id),
+                          NTH_VALUE(v, 2 IGNORE NULLS) OVER (ORDER BY id),
+                          LEAD(v IGNORE NULLS) OVER (ORDER BY id),
+                          LAG(v) IGNORE NULLS OVER (ORDER BY id) FROM t";
+        let actual = transform_window_sql(DataSource::DuckDB, sql).await?;
+        assert_snapshot!(actual, @r#"SELECT first_value(t.v IGNORE NULLS) OVER (ORDER BY t."id" ASC NULLS LAST), nth_value(t.v, 2 IGNORE NULLS) OVER (ORDER BY t."id" ASC NULLS LAST), lead(t.v IGNORE NULLS) OVER (ORDER BY t."id" ASC NULLS LAST), lag(t.v IGNORE NULLS) OVER (ORDER BY t."id" ASC NULLS LAST) FROM (SELECT t."id", t.v FROM (SELECT __source."id" AS "id", __source.v AS v FROM t AS __source) AS t) AS t"#);
+
+        // Wrapped in a scalar expression in SELECT (window lifted into LogicalPlan::Window).
+        let sql = "SELECT COALESCE(LAST_VALUE(v IGNORE NULLS) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), 0) AS lv FROM t";
+        let actual = transform_window_sql(DataSource::DuckDB, sql).await?;
+        assert!(
+            actual.contains("last_value(t.v IGNORE NULLS) OVER"),
+            "expected IGNORE NULLS to survive COALESCE wrapping, got: {actual}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_window_null_treatment_dialects() -> Result<()> {
+        // Identical windows must retain their individual modifiers, including none.
+        let sql = "SELECT LAST_VALUE(v) IGNORE NULLS OVER (ORDER BY id),
+                          LAST_VALUE(v RESPECT NULLS) OVER (ORDER BY id),
+                          LAST_VALUE(v) OVER (ORDER BY id) FROM t";
+        let over = r#"OVER (ORDER BY t."id" ASC NULLS LAST)"#;
+        let inside = format!("SELECT last_value(t.v IGNORE NULLS) {over}, last_value(t.v RESPECT NULLS) {over}, last_value(t.v) {over} FROM ");
+        let outside = format!("SELECT last_value(t.v) IGNORE NULLS {over}, last_value(t.v) RESPECT NULLS {over}, last_value(t.v) {over} FROM ");
+        let starrocks = format!("SELECT last_value(t.v) IGNORE NULLS {over}, last_value(t.v) {over}, last_value(t.v) {over} FROM ");
+        let doris = format!("SELECT last_value(t.v, true) {over}, last_value(t.v) {over}, last_value(t.v) {over} FROM ");
+        let oracle = outside
+            .replace("t.v", r#""t"."v""#)
+            .replace("t.", r#""t"."#);
+        for (source, expected) in [
+            (DataSource::DuckDB, &inside),
+            (DataSource::BigQuery, &inside),
+            (DataSource::LocalFile, &inside),
+            (DataSource::S3File, &inside),
+            (DataSource::MinioFile, &inside),
+            (DataSource::GcsFile, &inside),
+            (DataSource::StarRocks, &starrocks),
+            (DataSource::Snowflake, &outside),
+            (DataSource::Canner, &outside),
+            (DataSource::Trino, &outside),
+            (DataSource::MSSQL, &outside),
+            (DataSource::Doris, &doris),
+            (DataSource::Pinot, &outside),
+            (DataSource::Oracle, &oracle),
+            (DataSource::Athena, &outside),
+            (DataSource::Redshift, &outside),
+            (DataSource::Databricks, &outside),
+            (DataSource::Spark, &outside),
+            (DataSource::Clickhouse, &outside),
+            (DataSource::Datafusion, &outside),
+        ] {
+            let actual = transform_window_sql(source, sql).await?;
+            assert!(actual.starts_with(expected), "{source} generated {actual}");
+        }
+
+        for (source, call, expected) in [
+            (
+                DataSource::StarRocks,
+                "LEAD(v, 2)",
+                "lead(t.v, 2) IGNORE NULLS",
+            ),
+            (
+                DataSource::StarRocks,
+                "LAG(v, 2)",
+                "lag(t.v, 2) IGNORE NULLS",
+            ),
+            (
+                DataSource::BigQuery,
+                "FIRST_VALUE(v)",
+                "first_value(t.v IGNORE NULLS)",
+            ),
+            (
+                DataSource::BigQuery,
+                "NTH_VALUE(v, 2)",
+                "nth_value(t.v, 2 IGNORE NULLS)",
+            ),
+            (
+                DataSource::Doris,
+                "FIRST_VALUE(v)",
+                "first_value(t.v, true)",
+            ),
+        ] {
+            let query = format!("SELECT {call} IGNORE NULLS OVER (ORDER BY id) FROM t");
+            let actual = transform_window_sql(source, &query).await?;
+            assert!(
+                actual.starts_with(&format!("SELECT {expected} {over} FROM ")),
+                "{source} generated {actual}"
+            );
+        }
+
+        for (source, call) in [
+            (DataSource::BigQuery, "LEAD(v)"),
+            (DataSource::BigQuery, "LAG(v)"),
+            (DataSource::Doris, "LEAD(v)"),
+            (DataSource::Doris, "LAG(v)"),
+            (DataSource::Doris, "NTH_VALUE(v, 2)"),
+        ] {
+            let query = format!("SELECT {call} IGNORE NULLS OVER (ORDER BY id) FROM t");
+            let err = transform_window_sql(source, &query).await.unwrap_err();
+            assert!(
+                matches!(&err, crate::DataFusionError::Plan(message)
+                    if message.contains("IGNORE NULLS") && message.contains(&format!("{source:?}"))),
+                "{source} returned {err} for {query}"
+            );
+            assert_eq!(
+                transform_window_sql(source, &query.replace("IGNORE", "RESPECT")).await?,
+                transform_window_sql(source, &query.replace(" IGNORE NULLS", "")).await?,
+                "{source} should omit RESPECT NULLS for {call}"
+            );
+        }
+
+        let respect = "SELECT LAST_VALUE(v) RESPECT NULLS OVER (ORDER BY id) FROM t";
+        let plain = "SELECT LAST_VALUE(v) OVER (ORDER BY id) FROM t";
+        for source in [DataSource::Postgres, DataSource::MySQL] {
+            assert_eq!(
+                transform_window_sql(source, respect).await?,
+                transform_window_sql(source, plain).await?,
+                "{source} should omit RESPECT NULLS"
+            );
+            for query in [
+                "SELECT LAST_VALUE(v) IGNORE NULLS OVER (ORDER BY id) FROM t",
+                "SELECT lv FROM (SELECT COALESCE(LAST_VALUE(v IGNORE NULLS) OVER (ORDER BY id), 0) AS lv FROM t) AS q",
+            ] {
+                let err = transform_window_sql(source, query).await.unwrap_err();
+                assert!(
+                    matches!(&err, crate::DataFusionError::Plan(message)
+                        if message.contains("IGNORE NULLS") && message.contains(&source.to_string())),
+                    "{source} returned {err} for {query}"
+                );
+            }
         }
         Ok(())
     }
