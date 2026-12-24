@@ -91,6 +91,10 @@ class FieldDef:
     accept: str | None  # File accept filter (e.g. ".json") — only for file_base64
 
 
+_MYSQL_DRIVER_HINT = (
+    "pymysql, or mysqlclient if the wrenai[mysqlclient] extra is installed."
+)
+
 # Model-level UI overrides: model_class_name → field_name → override dict.
 # Only covers cases where auto-derivation produces wrong results.
 _MODEL_UI_OVERRIDES: dict[str, dict[str, dict]] = {
@@ -148,6 +152,13 @@ _MODEL_UI_OVERRIDES: dict[str, dict[str, dict]] = {
     "MySqlConnectionInfo": {
         "ssl_mode": {"label": "SSL Mode", "input_type": "text"},
         "ssl_ca": {"label": "SSL CA"},
+        "driver": {"hint": _MYSQL_DRIVER_HINT},
+    },
+    "DorisConnectionInfo": {
+        "driver": {"hint": _MYSQL_DRIVER_HINT},
+    },
+    "StarRocksConnectionInfo": {
+        "driver": {"hint": _MYSQL_DRIVER_HINT},
     },
     "RedshiftIAMConnectionInfo": {
         "cluster_identifier": {"label": "Cluster Identifier"},

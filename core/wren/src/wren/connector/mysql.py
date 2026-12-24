@@ -1,8 +1,9 @@
-"""Native MySQLdb connector for MySQL, Doris and StarRocks.
+"""Native PyMySQL connector for MySQL, Doris and StarRocks.
 
-Replaces the previous ibis-based implementation. Uses the ``mysqlclient``
-(``MySQLdb``) driver directly and builds PyArrow tables from cursor
-descriptions so no ibis backend is required.
+Replaces the previous ibis-based implementation. Uses the ``PyMySQL`` driver
+directly and builds PyArrow tables from cursor descriptions so no ibis
+backend is required. ``mysqlclient`` can be selected instead with the
+``driver`` connection field or a ``mysql+mysqldb://`` URL.
 
 Doris and StarRocks speak the MySQL wire protocol and reuse the same query
 path; they only differ in how the connection is opened.
@@ -10,11 +11,17 @@ path; they only differ in how the connection is opened.
 
 from __future__ import annotations
 
+import configparser
 import json
+import ssl
+import sys
+from collections.abc import Mapping
 from contextlib import closing
 from decimal import Decimal as PyDecimal
 from decimal import InvalidOperation
 from functools import cache
+from importlib import import_module
+from pathlib import Path
 
 import pyarrow as pa
 from loguru import logger
@@ -44,14 +51,12 @@ def _apply_limit(sql: str, limit: int, dialect: str | None = None) -> str:
 
 
 class MySqlConnector(ConnectorABC):
-    """Native MySQLdb connector that bypasses ibis-project."""
+    """Native PyMySQL connector that bypasses ibis-project."""
 
     def __init__(self, connection_info):
-        import MySQLdb  # noqa: PLC0415
-
         self._closed = False
-        self.connection = MySQLdb.connect(
-            **_build_mysql_connect_kwargs(connection_info)
+        self.connection = _connect(
+            _mysql_driver(connection_info), _build_mysql_connect_kwargs(connection_info)
         )
         # Append ANSI_QUOTES to the server-configured sql_mode so identifiers
         # quoted as "name" (the MDL convention) are accepted. CONCAT preserves
@@ -116,14 +121,90 @@ class DorisConnector(MySqlConnector):
     protocol and ``ANSI_QUOTES`` limitation)."""
 
     def __init__(self, connection_info):
-        import MySQLdb  # noqa: PLC0415
-
         # Skip MySqlConnector.__init__ — Doris does not accept the ANSI_QUOTES
         # init command.
         self._closed = False
-        self.connection = MySQLdb.connect(
-            **_build_doris_connect_kwargs(connection_info)
+        self.connection = _connect(
+            _mysql_driver(connection_info), _build_doris_connect_kwargs(connection_info)
         )
+
+
+_DRIVERS = ("pymysql", "mysqlclient")
+
+
+def _mysql_driver(connection_info) -> str:
+    """Return the selected driver: the URL scheme, or the ``driver`` field."""
+    if hasattr(connection_info, "connection_url"):
+        url = connection_info.connection_url.get_secret_value()
+        is_mysqldb = url.partition("://")[0].lower() == "mysql+mysqldb"
+        return "mysqlclient" if is_mysqldb else "pymysql"
+
+    driver = getattr(connection_info, "driver", None) or "pymysql"
+    if driver not in _DRIVERS:
+        raise _invalid_option(
+            f"Unknown MySQL driver {driver!r}; expected one of {', '.join(_DRIVERS)}"
+        )
+    return driver
+
+
+def _import_driver(module: str, extra: str):
+    try:
+        return import_module(module)
+    except ImportError as e:
+        raise WrenError(
+            ErrorCode.NOT_IMPLEMENTED,
+            f"The MySQL driver requires additional dependencies: {e}. "
+            f"Install with: pip install 'wrenai[{extra}]'",
+        ) from e
+
+
+def _connect(driver: str, kwargs: dict):
+    if driver == "mysqlclient":
+        return _import_driver("MySQLdb", "mysqlclient").connect(**kwargs)
+
+    return _import_driver("pymysql", "mysql").connect(
+        **kwargs, conv=_mysql_conversions(), cursorclass=_mysql_cursor_class()
+    )
+
+
+@cache
+def _mysql_cursor_class() -> type:
+    from pymysql.cursors import Cursor  # noqa: PLC0415
+
+    class FlagsCursor(Cursor):
+        """Exposes column flags, which the Arrow type mapping depends on for
+        UNSIGNED and BINARY columns. PEP 249 ``description`` omits them."""
+
+        @property
+        def description_flags(self) -> tuple[int, ...] | None:
+            if self.description is None:
+                return None
+            return tuple(field.flags for field in self._result.fields)
+
+    return FlagsCursor
+
+
+@cache
+def _mysql_conversions() -> dict:
+    """PyMySQL's converters, with unrepresentable temporal values as NULL.
+
+    PyMySQL returns values such as ``0000-00-00`` as the raw string, which
+    cannot be stored in an Arrow date or timestamp column.
+    """
+    from pymysql.constants import FIELD_TYPE as FT  # noqa: PLC0415
+    from pymysql.converters import conversions  # noqa: PLC0415
+
+    def null_if_unparsed(convert):
+        def converter(value):
+            result = convert(value)
+            return None if isinstance(result, str) else result
+
+        return converter
+
+    result = dict(conversions)
+    for code in (FT.DATE, FT.DATETIME, FT.TIMESTAMP, FT.TIME):
+        result[code] = null_if_unparsed(result[code])
+    return result
 
 
 def create_connector(data_source: DataSource, connection_info) -> MySqlConnector:
@@ -143,7 +224,7 @@ def create_connector(data_source: DataSource, connection_info) -> MySqlConnector
 _ARROW_DECIMAL128_MAX_PRECISION = 38
 _ARROW_DECIMAL256_MAX_PRECISION = 76
 # Fallback used when ``cursor.description`` does not carry precision/scale
-# (e.g. for the legacy ``FIELD_TYPE.DECIMAL`` code or non-MySQLdb cursors).
+# (e.g. for the legacy ``FIELD_TYPE.DECIMAL`` code or other cursor types).
 _MYSQL_DECIMAL_FALLBACK_PRECISION = 38
 _MYSQL_DECIMAL_FALLBACK_SCALE = 9
 
@@ -157,7 +238,7 @@ def _mysql_field_type_map() -> dict[int, pa.DataType]:
     dict or wait on the cache's GIL-protected slot — they never observe a
     partially-populated map.
     """
-    from MySQLdb.constants import FIELD_TYPE as FT  # noqa: PLC0415
+    from pymysql.constants import FIELD_TYPE as FT  # noqa: PLC0415
 
     base_map: dict[str, pa.DataType] = {
         "TINY": pa.int8(),
@@ -210,7 +291,7 @@ def _mysql_field_type_map() -> dict[int, pa.DataType]:
 @cache
 def _mysql_unsigned_variant_map() -> dict[int, pa.DataType]:
     """Build the FIELD_TYPE → unsigned-Arrow map once per process."""
-    from MySQLdb.constants import FIELD_TYPE as FT  # noqa: PLC0415
+    from pymysql.constants import FIELD_TYPE as FT  # noqa: PLC0415
 
     result: dict[int, pa.DataType] = {}
     for name, arrow_type in (
@@ -229,7 +310,7 @@ def _mysql_unsigned_variant_map() -> dict[int, pa.DataType]:
 @cache
 def _mysql_blob_codes() -> frozenset[int]:
     """Build the set of BLOB-family FIELD_TYPE codes once per process."""
-    from MySQLdb.constants import FIELD_TYPE as FT  # noqa: PLC0415
+    from pymysql.constants import FIELD_TYPE as FT  # noqa: PLC0415
 
     return frozenset(
         code
@@ -244,7 +325,7 @@ def _mysql_blob_codes() -> frozenset[int]:
 @cache
 def _mysql_string_codes() -> frozenset[int]:
     """Build the set of STRING-family FIELD_TYPE codes once per process."""
-    from MySQLdb.constants import FIELD_TYPE as FT  # noqa: PLC0415
+    from pymysql.constants import FIELD_TYPE as FT  # noqa: PLC0415
 
     return frozenset(
         code
@@ -256,7 +337,7 @@ def _mysql_string_codes() -> frozenset[int]:
 @cache
 def _mysql_decimal_codes() -> frozenset[int]:
     """Build the set of DECIMAL-family FIELD_TYPE codes once per process."""
-    from MySQLdb.constants import FIELD_TYPE as FT  # noqa: PLC0415
+    from pymysql.constants import FIELD_TYPE as FT  # noqa: PLC0415
 
     return frozenset(
         code
@@ -270,9 +351,9 @@ def _arrow_decimal_from_mysql_field(
     scale: int | None,
     is_unsigned: bool = False,
 ) -> pa.DataType:
-    """Derive an Arrow decimal type from a MySQLdb cursor description entry.
+    """Derive an Arrow decimal type from a PyMySQL cursor description entry.
 
-    MySQLdb populates ``description[4]`` (PEP 249 ``precision``) with the
+    PyMySQL populates ``description[4]`` (PEP 249 ``precision``) with the
     ``MYSQL_FIELD.length`` — i.e. the *display length*, which includes one
     byte for the decimal point (when ``D > 0``) and one byte for the sign
     when the column is signed. The declared ``DECIMAL(M, D)`` precision ``M``
@@ -398,7 +479,7 @@ def _mysql_field_arrow_type(
     scale: int | None = None,
     values: list | None = None,
 ) -> pa.DataType:
-    from MySQLdb.constants import FLAG  # noqa: PLC0415
+    from pymysql.constants import FLAG  # noqa: PLC0415
 
     field_map = _mysql_field_type_map()
     unsigned_map = _mysql_unsigned_variant_map()
@@ -475,7 +556,7 @@ def _build_mysql_result_column(
 
 
 def _build_mysql_arrow_table(cursor) -> pa.Table:
-    """Convert a MySQLdb cursor result to a PyArrow table.
+    """Convert a PyMySQL cursor result to a PyArrow table.
 
     Decimal columns optimistically use their metadata type. If concrete values
     do not fit, their type is derived from that result set and may fall back to
@@ -484,8 +565,8 @@ def _build_mysql_arrow_table(cursor) -> pa.Table:
     if cursor.description is None:
         return pa.table({})
 
-    # ``cursor.description_flags`` is a tuple of int flag bitmasks in
-    # MySQLdb 2.x. Older / non-MySQLdb cursors may not provide it; in that
+    # ``cursor.description_flags`` is a tuple of int flag bitmasks provided by
+    # the connector's cursor class. Other cursors may not provide it; in that
     # case we fall back to zero flags (BLOB → string, ignore UNSIGNED).
     flags_attr = getattr(cursor, "description_flags", None)
     if flags_attr is not None:
@@ -501,7 +582,7 @@ def _build_mysql_arrow_table(cursor) -> pa.Table:
     for i, col in enumerate(cursor.description):
         # PEP 249 ``description`` tuple:
         #   (name, type_code, display_size, internal_size, precision, scale, null_ok)
-        # MySQLdb populates ``precision``/``scale`` for ``NEWDECIMAL`` columns,
+        # PyMySQL populates ``precision``/``scale`` for ``NEWDECIMAL`` columns,
         # which lets us reflect the actual ``DECIMAL(M, D)`` instead of using
         # a hard-coded ``decimal128(38, 9)``.
         precision = col[4] if len(col) > 4 else None
@@ -529,7 +610,7 @@ def _build_mysql_arrow_table(cursor) -> pa.Table:
 
 
 def _build_mysql_column(values: list, arrow_type: pa.DataType) -> pa.Array:
-    """Convert MySQLdb values into a PyArrow array of the given Arrow type."""
+    """Convert PyMySQL values into a PyArrow array of the given Arrow type."""
     if pa.types.is_string(arrow_type):
         processed = []
         for v in values:
@@ -562,7 +643,7 @@ def _build_mysql_column(values: list, arrow_type: pa.DataType) -> pa.Array:
         return pa.array(values, type=arrow_type, from_pandas=True)
 
     if pa.types.is_duration(arrow_type):
-        # MySQLdb returns TIME columns as ``datetime.timedelta``. PyArrow's
+        # PyMySQL returns TIME columns as ``datetime.timedelta``. PyArrow's
         # ``duration("us")`` accepts ``timedelta`` directly, but we convert to
         # signed microseconds explicitly so negative values (MySQL TIME may go
         # down to ``-838:59:59``) and values beyond 24h survive without loss.
@@ -628,7 +709,7 @@ def _parse_mysql_connection_url(url: str):
 
 
 def _build_mysql_connect_kwargs(connection_info) -> dict:
-    """Translate ``MySqlConnectionInfo`` / ``ConnectionUrl`` into MySQLdb kwargs."""
+    """Translate ``MySqlConnectionInfo`` / ``ConnectionUrl`` into driver kwargs."""
     from urllib.parse import parse_qsl, unquote  # noqa: PLC0415
 
     if hasattr(connection_info, "connection_url"):
@@ -652,20 +733,18 @@ def _build_mysql_connect_kwargs(connection_info) -> dict:
             "host": host,
             "port": int(parsed.port) if parsed.port else 3306,
             "user": unquote(parsed.username) if parsed.username else None,
-            "passwd": unquote(parsed.password) if parsed.password else "",
-            "db": unquote(parsed.path.lstrip("/")) if parsed.path else None,
+            "password": unquote(parsed.password) if parsed.password else "",
+            "database": unquote(parsed.path.lstrip("/")) if parsed.path else None,
             "charset": "utf8mb4",
             "use_unicode": True,
             "autocommit": True,
         }
-        out.update(kwargs)
-        return out
+        return _to_driver_kwargs(_mysql_driver(connection_info), out, kwargs)
 
     info = connection_info
     kwargs = dict(info.kwargs) if info.kwargs else {}
 
-    # MySQLdb routes host="localhost" through a unix socket by default; force
-    # TCP by normalising it to 127.0.0.1.
+    # Connect to "localhost" over TCP on IPv4; mysqlclient would use a unix socket.
     host = info.host
     if host == "localhost":
         host = "127.0.0.1"
@@ -674,23 +753,22 @@ def _build_mysql_connect_kwargs(connection_info) -> dict:
         "host": host,
         "port": int(info.port),
         "user": info.user,
-        "passwd": (info.password.get_secret_value() if info.password else ""),
-        "db": info.database,
+        "password": (info.password.get_secret_value() if info.password else ""),
+        "database": info.database,
         "charset": "utf8mb4",
         "use_unicode": True,
         "autocommit": True,
     }
-    ssl = _mysql_ssl_kwargs(info)
-    if ssl is not None:
-        out["ssl"] = ssl
-        out["ssl_mode"] = "VERIFY_CA" if "ca" in ssl else "REQUIRED"
-    out.update(kwargs)
-    return out
+    ssl_fields = _mysql_ssl_kwargs(info)
+    if ssl_fields is not None:
+        out["ssl"] = ssl_fields
+        out["ssl_mode"] = info.ssl_mode.upper() if "ca" in ssl_fields else "REQUIRED"
+    return _to_driver_kwargs(_mysql_driver(connection_info), out, kwargs)
 
 
 def _build_doris_connect_kwargs(connection_info) -> dict:
     """Translate ``DorisConnectionInfo`` / ``StarRocksConnectionInfo`` /
-    ``ConnectionUrl`` into MySQLdb kwargs."""
+    ``ConnectionUrl`` into driver kwargs."""
     if hasattr(connection_info, "connection_url"):
         return _build_mysql_connect_kwargs(connection_info)
 
@@ -703,28 +781,231 @@ def _build_doris_connect_kwargs(connection_info) -> dict:
         "host": host,
         "port": int(info.port),
         "user": info.user,
-        "passwd": (info.password.get_secret_value() if info.password else ""),
-        "db": info.database,
+        "password": (info.password.get_secret_value() if info.password else ""),
+        "database": info.database,
         "charset": "utf8mb4",
         "use_unicode": True,
         "autocommit": True,
     }
-    out.update(kwargs)
-    return out
+    return _to_driver_kwargs(_mysql_driver(connection_info), out, kwargs)
 
 
 def _mysql_ssl_kwargs(info) -> dict | None:
-    """Build the MySQLdb ``ssl`` kwarg dict from ``MySqlConnectionInfo`` SSL fields."""
+    """Collect the TLS settings from ``MySqlConnectionInfo`` SSL fields."""
     ssl_mode = info.ssl_mode if hasattr(info, "ssl_mode") and info.ssl_mode else None
     ssl_mode = ssl_mode.lower() if ssl_mode else None
     if not ssl_mode or ssl_mode == "disabled":
         return None
-    if ssl_mode == "verify_ca":
+    if ssl_mode in ("verify_ca", "verify_identity"):
         if not info.ssl_ca:
             raise WrenError(
                 ErrorCode.INVALID_CONNECTION_INFO,
-                "SSL CA must be provided when SSL mode is VERIFY CA",
+                "SSL CA must be provided when SSL mode is "
+                f"{ssl_mode.replace('_', ' ').upper()}",
             )
         return {"ca": info.ssl_ca.get_secret_value()}
     # 'enabled' / any other non-disabled mode: require SSL without CA verification.
     return {}
+
+
+# The file PyMySQL reads when only ``read_default_group`` is given.
+_DEFAULT_OPTION_FILE = "c:\\my.ini" if sys.platform.startswith("win") else "/etc/my.cnf"
+
+_SSL_MODES = ("DISABLED", "PREFERRED", "REQUIRED", "VERIFY_CA", "VERIFY_IDENTITY")
+
+# Options handed to PyMySQL under their own name. PyMySQL's ``ssl_*`` options
+# are deliberately absent: they would replace the TLS settings built from
+# ``ssl_mode``.
+_DRIVER_OPTIONS = frozenset(
+    {
+        "autocommit",
+        "binary_prefix",
+        "charset",
+        "client_flag",
+        "collation",
+        "connect_timeout",
+        "database",
+        "host",
+        "init_command",
+        "local_infile",
+        "password",
+        "port",
+        "read_default_file",
+        "read_default_group",
+        "read_timeout",
+        "sql_mode",
+        "unix_socket",
+        "use_unicode",
+        "user",
+        "write_timeout",
+    }
+)
+_TIMEOUT_OPTIONS = ("connect_timeout", "read_timeout", "write_timeout")
+_INTEGER_OPTIONS = (
+    "port",
+    "client_flag",
+    "local_infile",
+    "multi_statements",
+    *_TIMEOUT_OPTIONS,
+)
+
+
+def _invalid_option(message: str) -> WrenError:
+    return WrenError(ErrorCode.INVALID_CONNECTION_INFO, message)
+
+
+def _to_driver_kwargs(driver: str, options: dict, user_options: dict) -> dict:
+    """Merge user options over ``options`` for the selected driver."""
+    if driver == "mysqlclient":
+        # The options already use the names of the MySQL client library.
+        return {**options, **user_options}
+    return _to_pymysql_kwargs(options, user_options)
+
+
+def _to_pymysql_kwargs(options: dict, user_options: dict) -> dict:
+    """Merge user options over ``options`` and translate them for PyMySQL.
+
+    URL query options and profile ``kwargs`` use the option names of the
+    MySQL client library (``ssl_mode``, ``passwd``, ``db``, ...), several of
+    which PyMySQL rejects or interprets differently.
+    """
+    out = {**options, **user_options}
+    for alias, name in (("passwd", "password"), ("db", "database")):
+        if alias in out:
+            out[name] = out.pop(alias)
+
+    ssl_options = _driver_ssl_options(out, explicit_mode="ssl_mode" in user_options)
+
+    if "auth_plugin" in out:
+        del out["auth_plugin"]
+        logger.warning("Ignoring 'auth_plugin': it is negotiated with the server")
+    if "compress" in out:
+        del out["compress"]
+        logger.warning("Ignoring 'compress': protocol compression is not supported")
+    public_key_path = out.pop("server_public_key_path", None)
+
+    unsupported = sorted(set(out) - _DRIVER_OPTIONS - {"multi_statements"})
+    if unsupported:
+        raise _invalid_option(
+            f"Unsupported MySQL connection option(s): {', '.join(unsupported)}"
+        )
+
+    # URL query options and ``kwargs`` values are strings. PyMySQL would read
+    # ``local_infile="0"`` as true and reject string timeouts.
+    for name in _INTEGER_OPTIONS:
+        if name in out:
+            try:
+                out[name] = int(out[name])
+            except (TypeError, ValueError) as e:
+                raise _invalid_option(f"'{name}' must be an integer") from e
+    # 0 asks for the driver default; PyMySQL only accepts positive timeouts.
+    for name in _TIMEOUT_OPTIONS:
+        if out.get(name) == 0:
+            del out[name]
+
+    if out.pop("multi_statements", 0):
+        client = _import_driver("pymysql.constants.CLIENT", "mysql")
+        out["client_flag"] = out.get("client_flag", 0) | client.MULTI_STATEMENTS
+    if public_key_path:
+        try:
+            out["server_public_key"] = Path(public_key_path).read_bytes()
+        except OSError as e:
+            raise _invalid_option(f"Cannot read server public key: {e}") from e
+    # PyMySQL encodes a ``str`` password as latin-1; the server expects UTF-8.
+    if isinstance(out.get("password"), str):
+        out["password"] = out["password"].encode("utf-8")
+
+    out.update(ssl_options)
+    return out
+
+
+def _driver_ssl_options(options: dict, explicit_mode: bool) -> dict:
+    """Pop ``ssl`` / ``ssl_mode`` from ``options`` and return PyMySQL's TLS kwargs.
+
+    An empty result means PREFERRED, PyMySQL's default: use TLS when the server
+    offers it. Any stronger mode passes an ``SSLContext``, with which PyMySQL
+    fails rather than falling back to plaintext.
+    """
+    mode = options.pop("ssl_mode", None)
+    material: Mapping = {}
+    if "ssl" in options:
+        value = options.pop("ssl")
+        if isinstance(value, Mapping):
+            material = value
+            if mode is None and material:
+                mode = "REQUIRED"
+        elif isinstance(value, str):
+            logger.warning("Ignoring string 'ssl' option; use 'ssl_mode' instead")
+        elif mode is None:
+            mode = "REQUIRED" if value else "DISABLED"
+
+    file_options = _option_file_ssl(options)
+    file_mode = file_options.get("mode", "").upper() or None
+    # A profile's default ``sslMode`` arrives here as REQUIRED. It must not turn
+    # off the certificate checks the option file asks for.
+    verified_by_file = file_mode in ("VERIFY_CA", "VERIFY_IDENTITY")
+    if mode is None or (mode == "REQUIRED" and verified_by_file and not explicit_mode):
+        mode = file_mode
+    if mode is not None and mode not in _SSL_MODES:
+        raise _invalid_option(
+            f"Unknown ssl_mode {mode!r}; expected one of {', '.join(_SSL_MODES)}"
+        )
+
+    if mode == "DISABLED":
+        return {"ssl_disabled": True}
+    if mode in (None, "PREFERRED"):
+        # A client certificate cannot be expressed without requiring TLS.
+        if not (material.get("cert") or material.get("key")):
+            return {}
+        mode = "REQUIRED"
+    return {"ssl": _mysql_ssl_context(mode, {**file_options, **material})}
+
+
+def _option_file_ssl(options: dict) -> dict[str, str]:
+    """Return the ``ssl-*`` settings of the option file PyMySQL is told to read.
+
+    PyMySQL ignores ``ssl-mode``, and skips the other settings when it is given
+    an ``SSLContext``.
+    """
+    path, group = options.get("read_default_file"), options.get("read_default_group")
+    if not (path or group):
+        return {}
+    path, group = path or _DEFAULT_OPTION_FILE, group or "client"
+    parser = _import_driver("pymysql.optionfile", "mysql").Parser()
+    try:
+        parser.read(Path(path).expanduser())
+        return {
+            name: parser.get(group, f"ssl-{name}")
+            for name in ("mode", "ca", "capath", "cert", "key", "password", "cipher")
+            if parser.has_option(group, f"ssl-{name}")
+        }
+    except (configparser.Error, TypeError, UnicodeDecodeError) as e:
+        raise _invalid_option(f"Invalid MySQL option file {path}: {e}") from e
+
+
+def _mysql_ssl_context(mode: str, material: Mapping) -> ssl.SSLContext:
+    """Build the TLS context for REQUIRED, VERIFY_CA or VERIFY_IDENTITY."""
+    ca, capath = material.get("ca"), material.get("capath")
+    if mode != "REQUIRED" and not (ca or capath):
+        raise _invalid_option(f"SSL CA must be provided when SSL mode is {mode}")
+
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = mode == "VERIFY_IDENTITY"
+    # MySQL's auto-generated certificates fail the strict X.509 checks that
+    # Python 3.13 enables by default.
+    context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+    cert, key = material.get("cert"), material.get("key")
+    try:
+        if mode == "REQUIRED":
+            context.verify_mode = ssl.CERT_NONE
+        else:
+            context.load_verify_locations(cafile=ca, capath=capath)
+        if cert or key:
+            # Without a password, OpenSSL would prompt for one on the terminal.
+            password = material.get("password", "")
+            context.load_cert_chain(cert or key, key or cert, password=password)
+        if material.get("cipher"):
+            context.set_ciphers(material["cipher"])
+    except (OSError, ssl.SSLError) as e:
+        raise _invalid_option(f"Invalid MySQL SSL settings: {e}") from e
+    return context
