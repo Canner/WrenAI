@@ -29,8 +29,8 @@ classifiers = [
 ]
 dependencies = [
   # Core: provides WrenEngine, MemoryStore, profile resolution, MDL handling.
-  # 0.17.0 adds per-project .env resolution in expand_profile_secrets.
-  "wrenai>=0.17.0",
+  # 0.18.0 adds unique_column_names, used to build the wren_query rows.
+  "wrenai>=0.18.0",
   # langchain >=1.0 ships the recommended `langchain.agents.create_agent`
   # entrypoint. Older `langgraph.prebuilt.create_react_agent` still works
   # but emits deprecation warnings and is scheduled for removal in
@@ -51,18 +51,18 @@ dependencies = [
 #   pip install "wren-langchain[mysql,memory]"
 #
 # DuckDB is built into wrenai — no extra needed.
-postgres   = ["wrenai[postgres]>=0.17.0"]
-mysql      = ["wrenai[mysql]>=0.17.0"]
-bigquery   = ["wrenai[bigquery]>=0.17.0"]
-snowflake  = ["wrenai[snowflake]>=0.17.0"]
-clickhouse = ["wrenai[clickhouse]>=0.17.0"]
-trino      = ["wrenai[trino]>=0.17.0"]
-mssql      = ["wrenai[mssql]>=0.17.0"]
-databricks = ["wrenai[databricks]>=0.17.0"]
-redshift   = ["wrenai[redshift]>=0.17.0"]
-spark      = ["wrenai[spark]>=0.17.0"]
-athena     = ["wrenai[athena]>=0.17.0"]
-oracle     = ["wrenai[oracle]>=0.17.0"]
+postgres   = ["wrenai[postgres]>=0.18.0"]
+mysql      = ["wrenai[mysql]>=0.18.0"]
+bigquery   = ["wrenai[bigquery]>=0.18.0"]
+snowflake  = ["wrenai[snowflake]>=0.18.0"]
+clickhouse = ["wrenai[clickhouse]>=0.18.0"]
+trino      = ["wrenai[trino]>=0.18.0"]
+mssql      = ["wrenai[mssql]>=0.18.0"]
+databricks = ["wrenai[databricks]>=0.18.0"]
+redshift   = ["wrenai[redshift]>=0.18.0"]
+spark      = ["wrenai[spark]>=0.18.0"]
+athena     = ["wrenai[athena]>=0.18.0"]
+oracle     = ["wrenai[oracle]>=0.18.0"]
 
 # ── Memory extra ──────────────────────────────────────────────────────────
 # Required to use the three memory tools (wren_fetch_context,
@@ -71,12 +71,12 @@ oracle     = ["wrenai[oracle]>=0.17.0"]
 #
 # Without this, the toolkit auto-detects no memory and exposes only the
 # three runtime tools.
-memory = ["wrenai[memory]>=0.17.0"]
+memory = ["wrenai[memory]>=0.18.0"]
 
 # ── Convenience aggregate ─────────────────────────────────────────────────
 # Installs every datasource + memory at once. Useful for CI / examples,
 # heavyweight for production where you usually want only one datasource.
-all = ["wrenai[all]>=0.17.0"]
+all = ["wrenai[all]>=0.18.0"]
 
 # ── Dev / test deps ───────────────────────────────────────────────────────
 dev = [
@@ -84,7 +84,7 @@ dev = [
   "pytest-mock>=3",
   "ruff>=0.4",
   # Tests run real DuckDB + LanceDB integrations, so memory deps are required.
-  "wrenai[memory]>=0.17.0",
+  "wrenai[memory]>=0.18.0",
 ]
 
 [project.urls]
