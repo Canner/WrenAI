@@ -1185,6 +1185,229 @@ def test_the_agent_presets_command_needs_no_mcp_transport(tmp_path):
     assert json.loads(result.stdout) == {"default": "q1", "presets": ["q1"]}
 
 
+def test_the_agent_presets_command_reads_utf8_whatever_the_locale(tmp_path):
+    import os  # noqa: PLC0415
+    import subprocess  # noqa: PLC0415
+    import sys  # noqa: PLC0415
+
+    config = tmp_path / "service.yml"
+    config.write_text(
+        "# 분석\ndefault_preset: q1\npolicy_presets: {q1: {}}\n", encoding="utf-8"
+    )
+    code = (
+        "import sys\n"
+        "from typer.testing import CliRunner\n"
+        "from wren.serve_cli import serve_app\n"
+        "out = CliRunner().invoke(serve_app, ['agent-presets', '--service-config', sys.argv[1]])\n"
+        "print(out.output, end='')\n"
+        "sys.exit(out.exit_code)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(config)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={
+            **os.environ,
+            "LC_ALL": "C",
+            "PYTHONUTF8": "0",
+            "PYTHONCOERCECLOCALE": "0",
+        },
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(result.stdout) == {"default": "q1", "presets": ["q1"]}
+
+
+def test_the_agent_presets_command_reports_a_non_utf8_config(tmp_path):
+    from typer.testing import CliRunner  # noqa: PLC0415
+
+    from wren.serve_cli import serve_app  # noqa: PLC0415
+
+    config = tmp_path / "service.yml"
+    config.write_bytes(
+        "# 분석\ndefault_preset: q1\npolicy_presets: {q1: {}}\n".encode("euc-kr")
+    )
+    out = CliRunner().invoke(
+        serve_app, ["agent-presets", "--service-config", str(config)]
+    )
+    assert out.exit_code == 1
+    assert isinstance(out.exception, SystemExit)
+    assert "Cannot read service config: not UTF-8." in out.output
+    assert "Invalid presets" not in out.output
+
+
+@pytest.mark.parametrize("commented", ["profile.yml", "binding.yml"])
+def test_stage_bundle_reads_utf8_whatever_the_locale(tmp_path, commented):
+    import os  # noqa: PLC0415
+    import subprocess  # noqa: PLC0415
+    import sys  # noqa: PLC0415
+
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    for name, text in {
+        "profile.yml": "context: {project: binding.yml}\n",
+        "binding.yml": "{kind: prepared, document: context.json}\n",
+    }.items():
+        comment = "# 분석\n" if name == commented else ""
+        (bundle / name).write_text(comment + text, encoding="utf-8")
+    code = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from wren.agent_service import stage_bundle\n"
+        "stage_bundle(Path(sys.argv[1]), Path(sys.argv[2]).resolve(), {'bound': True})\n"
+    )
+    staged = tmp_path / "staged"
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(bundle), str(staged)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={
+            **os.environ,
+            "LC_ALL": "C",
+            "PYTHONUTF8": "0",
+            "PYTHONCOERCECLOCALE": "0",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads((staged / "context.json").read_text()) == {"bound": True}
+
+
+@pytest.mark.skipif(
+    not os.environ.get("WARBLE_BIN"),
+    reason="Set WARBLE_BIN (the @warble/cli) to compile a bundle with non-ASCII values",
+)
+def test_a_compiled_ir_with_non_ascii_values_is_read_whatever_the_locale(tmp_path):
+    import subprocess  # noqa: PLC0415
+    import sys  # noqa: PLC0415
+
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "wren_project.yml").write_text("name: utf8-ir\n", encoding="utf-8")
+    config = tmp_path / "service.yml"
+    config.write_text(
+        yaml.safe_dump(
+            {
+                "config_version": 2,
+                "caller": "local-planner",
+                "project_id": "utf8-ir",
+                "policy": "policy.cedar",
+                "private_model": {"id": "model", "base_url": "http://127.0.0.1"},
+                "metadata_selection": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    # `warble compile` leaves non-ASCII text in a value unescaped, so the worker's Korean
+    # brief reaches `ir.json` as raw UTF-8, unlike a comment the compiler drops.
+    bundle = tmp_path / "bundle"
+    (bundle / "components/worker").mkdir(parents=True)
+    (bundle / "profile.yml").write_text(
+        "profile: utf8-ir\n"
+        "context: {project: binding.yml}\n"
+        "components:\n"
+        "- use: worker\n",
+        encoding="utf-8",
+    )
+    (bundle / "binding.yml").write_text(
+        "kind: prepared\nproject: .\ndocument: context.json\n",
+        encoding="utf-8",
+    )
+    (bundle / "components/worker/component.yml").write_text(
+        "id: worker\n"
+        "brief: 분석 요청을 처리한다\n"
+        "verb: analyze_data\n"
+        "type: analytical\n"
+        "realization_kind: skill\n"
+        "binding_mode: runtime_selected\n"
+        "params: []\n"
+        "llm_steps:\n"
+        "- name: respond\n"
+        "  tier: strong\n"
+        "  prompt_ref: respond.md\n"
+        "trigger:\n"
+        "  kind: one_shot\n"
+        "guardrails:\n"
+        "- name: read_only_execution\n"
+        "  locked: true\n"
+        "required_capabilities:\n"
+        "- llm:strong\n"
+        "borrowed_actions: []\n"
+        "effect:\n"
+        "  render_blocks: []\n"
+        "  outcome:\n"
+        "    kind: none\n",
+        encoding="utf-8",
+    )
+    (bundle / "components/worker/respond.md").write_text(
+        "You answer one question.\n", encoding="utf-8"
+    )
+    (bundle / "capabilities.yml").write_text(
+        "version: wren-agent-capabilities/1\n"
+        "entry: worker\n"
+        "capabilities:\n"
+        "- id: worker\n"
+        "  description: Answers one question.\n"
+        "  rules: false\n"
+        "  inputs: [question]\n"
+        "  outputs: [answer]\n"
+        "  limits: []\n",
+        encoding="utf-8",
+    )
+    code = (
+        "import base64, json, sys\n"
+        "from pathlib import Path\n"
+        "import wren.agent_service as module\n"
+        "root, bundle, config = (Path(value) for value in sys.argv[1:4])\n"
+        "manifest = {'models': []}\n"
+        "class Engine:\n"
+        "    manifest_str = base64.b64encode(json.dumps(manifest).encode()).decode()\n"
+        "    def close(self):\n"
+        "        pass\n"
+        "snapshot = type('Snapshot', (), {\n"
+        "    'prepared': {'context_version': 2, 'parseable': True}, 'catalog': {},\n"
+        "    'denied': frozenset(), 'declarations': (),\n"
+        "    'manifest': manifest, 'manifest_bytes': b'{}',\n"
+        "})()\n"
+        "module.load_snapshot = lambda project: snapshot\n"
+        "module.open_engine = lambda *args, **kwargs: Engine()\n"
+        "def assemble(*args, **kwargs):\n"
+        "    print(json.dumps({'entry': args[9], 'ir': args[8]}))\n"
+        "    return 'assembled'\n"
+        "module._assemble_service = assemble\n"
+        "result = module.create_service(\n"
+        "    root, bundle, config, Path('fake-runtime'), sys.argv[4], 'agent'\n"
+        ")\n"
+        "assert result == 'assembled'\n"
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            code,
+            str(root),
+            str(bundle),
+            str(config),
+            os.environ["WARBLE_BIN"],
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env={
+            **os.environ,
+            "LC_ALL": "C",
+            "PYTHONUTF8": "0",
+            "PYTHONCOERCECLOCALE": "0",
+        },
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    compiled = json.loads(result.stdout)
+    assert compiled["entry"] == "worker"
+    assert [c["brief"] for c in compiled["ir"]["components"]] == [
+        "분석 요청을 처리한다"
+    ]
+
+
 def test_the_agent_presets_command_refuses_a_legacy_file_too(tmp_path):
     from typer.testing import CliRunner  # noqa: PLC0415
 
