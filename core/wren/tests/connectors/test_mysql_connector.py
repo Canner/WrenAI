@@ -6,15 +6,22 @@ to Arrow conversion path that the native ``MySqlConnector`` supports.
 
 from __future__ import annotations
 
+import datetime
+import uuid
 from contextlib import closing
 from decimal import Decimal
 
 import pyarrow as pa
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from testcontainers.mysql import MySqlContainer
 
 from wren.connector.mysql import MySqlConnector
 from wren.model import MySqlConnectionInfo
+from wren.model.data_source import DataSource
+from wren.model.error import ErrorCode, WrenError
 
 pytestmark = pytest.mark.mysql
 
@@ -403,3 +410,289 @@ def test_empty_result(connector: MySqlConnector) -> None:
     assert tbl.num_rows == 0
     assert tbl.schema.field("a").type == pa.int32()
     assert tbl.schema.field("b").type == pa.string()
+
+
+def test_unsigned_values_beyond_signed_range(connector: MySqlConnector) -> None:
+    _exec(connector, "DROP TABLE IF EXISTS t_unsigned")
+    _exec(
+        connector,
+        "CREATE TABLE t_unsigned (a TINYINT UNSIGNED, b SMALLINT UNSIGNED, "
+        "c MEDIUMINT UNSIGNED, d INT UNSIGNED, e BIGINT UNSIGNED, "
+        "f DECIMAL(10, 2) UNSIGNED)",
+    )
+    _exec(
+        connector,
+        "INSERT INTO t_unsigned VALUES (255, 65535, 16777215, 4294967295, "
+        "18446744073709551615, 99999999.99)",
+    )
+
+    tbl = connector.query("SELECT * FROM t_unsigned")
+
+    assert tbl.schema.types == [
+        pa.uint8(),
+        pa.uint16(),
+        pa.uint32(),
+        pa.uint32(),
+        pa.uint64(),
+        pa.decimal128(10, 2),
+    ]
+    assert list(tbl.to_pylist()[0].values()) == [
+        255,
+        65535,
+        16777215,
+        4294967295,
+        18446744073709551615,
+        Decimal("99999999.99"),
+    ]
+
+
+def test_binary_values_are_not_decoded_and_text_is(connector: MySqlConnector) -> None:
+    _exec(connector, "DROP TABLE IF EXISTS t_bytes")
+    _exec(
+        connector,
+        "CREATE TABLE t_bytes (a BINARY(4), b VARBINARY(8), c TINYBLOB, "
+        "d BLOB, e MEDIUMBLOB, f LONGBLOB, g TEXT, h LONGTEXT) "
+        "DEFAULT CHARSET=utf8mb4",
+    )
+    _exec(
+        connector,
+        "INSERT INTO t_bytes VALUES (X'FF00FE80', X'FF00', X'FF', X'FFFE', "
+        "X'80', X'C328', '中文', 'é')",
+    )
+
+    tbl = connector.query("SELECT * FROM t_bytes")
+
+    assert tbl.schema.types == [pa.binary()] * 6 + [pa.string()] * 2
+    assert list(tbl.to_pylist()[0].values()) == [
+        bytes.fromhex("FF00FE80"),
+        bytes.fromhex("FF00"),
+        bytes.fromhex("FF"),
+        bytes.fromhex("FFFE"),
+        bytes.fromhex("80"),
+        bytes.fromhex("C328"),
+        "中文",
+        "é",
+    ]
+
+
+def test_zero_dates_are_null(connector: MySqlConnector) -> None:
+    _exec(connector, "DROP TABLE IF EXISTS t_zero")
+    _exec(connector, "CREATE TABLE t_zero (a DATE, b DATETIME)")
+    _exec(connector, "SET @previous_sql_mode=@@sql_mode")
+    _exec(connector, "SET sql_mode=''")
+    try:
+        _exec(
+            connector,
+            "INSERT INTO t_zero VALUES ('0000-00-00', '0000-00-00 00:00:00')",
+        )
+    finally:
+        _exec(connector, "SET sql_mode=@previous_sql_mode")
+
+    tbl = connector.query("SELECT a, b FROM t_zero")
+
+    assert tbl.schema.types == [pa.date32(), pa.timestamp("us")]
+    assert tbl.to_pylist() == [{"a": None, "b": None}]
+
+
+# ── TLS and authentication ────────────────────────────────────────────────
+#
+# MySQL 8 generates its own CA and a server certificate whose name matches
+# neither the host name nor the IP address the tests connect to.
+
+
+@pytest.fixture(scope="module")
+def plaintext_container():
+    with MySqlContainer("mysql:8.0.36").with_command("--tls-version=") as mysql:
+        yield mysql
+
+
+@pytest.fixture(scope="module")
+def server_ca(mysql_container, tmp_path_factory) -> str:
+    result = mysql_container.get_wrapped_container().exec_run(
+        "cat /var/lib/mysql/ca.pem"
+    )
+    assert result.exit_code == 0
+    path = tmp_path_factory.mktemp("tls") / "ca.pem"
+    path.write_bytes(result.output)
+    return str(path)
+
+
+@pytest.fixture(scope="module")
+def other_ca(tmp_path_factory) -> str:
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "other CA")])
+    now = datetime.datetime.now(datetime.UTC)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(days=1))
+        .not_valid_after(now + datetime.timedelta(days=1))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), True)
+        .sign(key, hashes.SHA256())
+    )
+    path = tmp_path_factory.mktemp("tls") / "other-ca.pem"
+    path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    return str(path)
+
+
+def _create_user(container, password: str) -> str:
+    """Create a ``caching_sha2_password`` user the server has not cached yet,
+    so that the first login needs full authentication."""
+    import pymysql  # noqa: PLC0415
+
+    name = f"u_{uuid.uuid4().hex[:12]}"
+    connection = pymysql.connect(
+        host="127.0.0.1",
+        port=int(container.get_exposed_port(3306)),
+        user="root",
+        password=container.root_password,
+        charset="utf8mb4",
+        autocommit=True,
+    )
+    with connection, connection.cursor() as cursor:
+        cursor.execute(
+            f"CREATE USER '{name}' IDENTIFIED WITH caching_sha2_password BY %s",
+            (password,),
+        )
+        cursor.execute(f"GRANT ALL ON test.* TO '{name}'")
+    return name
+
+
+def _info(container, user: str, password: str, **fields) -> MySqlConnectionInfo:
+    return MySqlConnectionInfo(
+        host=container.get_container_host_ip(),
+        port=container.get_exposed_port(3306),
+        database="test",
+        user=user,
+        password=password,
+        **fields,
+    )
+
+
+def _url_info(container, user: str, password: str, query: str):
+    host = container.get_container_host_ip()
+    port = container.get_exposed_port(3306)
+    url = f"mysql://{user}:{password}@{host}:{port}/test{query}"
+    return DataSource.mysql.get_connection_info({"connectionUrl": url})
+
+
+def _cipher(info) -> str:
+    """Connect, run a query, and return the TLS cipher ("" for plaintext)."""
+    connector = MySqlConnector(info)
+    try:
+        table = connector.query("SHOW SESSION STATUS LIKE 'Ssl_cipher'")
+        return table.to_pylist()[0]["Value"]
+    finally:
+        connector.close()
+
+
+@pytest.mark.parametrize("password", ["plain-password", "pässwörd-密碼"])
+def test_caching_sha2_login_over_tls(mysql_container, password: str) -> None:
+    user = _create_user(mysql_container, password)
+    info = _info(mysql_container, user, password, sslMode="ENABLED")
+
+    # Full authentication, then the server-side cached fast path.
+    assert _cipher(info)
+    assert _cipher(info)
+
+
+@pytest.mark.parametrize("password", ["plain-password", "pässwörd-密碼"])
+@pytest.mark.parametrize("ssl_mode", ["DISABLED", "PREFERRED"])
+def test_caching_sha2_login_without_tls(
+    plaintext_container, password: str, ssl_mode: str
+) -> None:
+    user = _create_user(plaintext_container, password)
+    info = _info(
+        plaintext_container,
+        user,
+        password,
+        sslMode="DISABLED",
+        kwargs={"ssl_mode": ssl_mode},
+    )
+
+    assert _cipher(info) == ""
+    assert _cipher(info) == ""
+
+
+def test_required_refuses_a_server_without_tls(plaintext_container) -> None:
+    from pymysql.err import OperationalError  # noqa: PLC0415
+
+    user = _create_user(plaintext_container, "pw")
+    for info in (
+        _info(plaintext_container, user, "pw", sslMode="ENABLED"),
+        _info(
+            plaintext_container,
+            user,
+            "pw",
+            sslMode="DISABLED",
+            kwargs={"ssl_mode": "REQUIRED"},
+        ),
+        _url_info(plaintext_container, user, "pw", "?ssl_mode=REQUIRED"),
+    ):
+        with pytest.raises(OperationalError, match="SSL is required"):
+            MySqlConnector(info)
+
+
+@pytest.mark.parametrize(
+    ("query", "uses_tls"),
+    [
+        ("", True),
+        ("?ssl_mode=PREFERRED", True),
+        ("?ssl_mode=REQUIRED", True),
+        ("?ssl_mode=DISABLED", False),
+    ],
+)
+def test_url_ssl_mode_on_a_tls_server(
+    mysql_container, query: str, uses_tls: bool
+) -> None:
+    user = _create_user(mysql_container, "pw")
+
+    assert bool(_cipher(_url_info(mysql_container, user, "pw", query))) is uses_tls
+
+
+def test_verify_ca_ignores_the_hostname(mysql_container, server_ca: str) -> None:
+    user = _create_user(mysql_container, "pw")
+    info = _info(mysql_container, user, "pw", sslMode="VERIFY_CA", sslCA=server_ca)
+
+    assert _cipher(info)
+
+
+def test_verify_ca_rejects_another_ca(mysql_container, other_ca: str) -> None:
+    from pymysql.err import OperationalError  # noqa: PLC0415
+
+    user = _create_user(mysql_container, "pw")
+    info = _info(mysql_container, user, "pw", sslMode="VERIFY_CA", sslCA=other_ca)
+
+    with pytest.raises(OperationalError, match="CERTIFICATE_VERIFY_FAILED"):
+        MySqlConnector(info)
+
+
+def test_verify_identity_checks_the_hostname(mysql_container, server_ca: str) -> None:
+    from pymysql.err import OperationalError  # noqa: PLC0415
+
+    user = _create_user(mysql_container, "pw")
+    info = _info(
+        mysql_container,
+        user,
+        "pw",
+        sslMode="VERIFY_CA",
+        sslCA=server_ca,
+        kwargs={"ssl_mode": "VERIFY_IDENTITY"},
+    )
+
+    with pytest.raises(OperationalError, match="CERTIFICATE_VERIFY_FAILED"):
+        MySqlConnector(info)
+
+
+def test_missing_ca_file_is_invalid_connection_info(mysql_container) -> None:
+    info = _info(
+        mysql_container, "u", "pw", sslMode="VERIFY_CA", sslCA="/nonexistent/ca.pem"
+    )
+
+    with pytest.raises(WrenError) as exc:
+        MySqlConnector(info)
+
+    assert exc.value.error_code == ErrorCode.INVALID_CONNECTION_INFO

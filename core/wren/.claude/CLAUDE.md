@@ -76,11 +76,6 @@ Uses `uv` (not Poetry). `pyproject.toml` uses `hatchling` as build backend.
 
 Install per data-source extras: `postgres`, `mysql`, `bigquery`, `snowflake`, `clickhouse`, `trino`, `mssql`, `databricks`, `redshift`, `spark`, `athena`, `oracle`, `memory`, `all`.
 
-On macOS, `mysql` extra needs:
-```bash
-PKG_CONFIG_PATH="$(brew --prefix mysql-client)/lib/pkgconfig" just install-extra mysql
-```
-
 ## Dependency on wren-core-py
 
 By default the engine binding comes prebuilt from PyPI (pinned in `uv.lock`), so

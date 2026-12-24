@@ -7,6 +7,8 @@ a live MySQL server.
 
 from __future__ import annotations
 
+import ssl
+
 import pyarrow as pa
 import pytest
 
@@ -124,8 +126,8 @@ def test_mysql_url_allows_raw_brackets_in_password(scheme: str) -> None:
     assert out["host"] == "db.example.com"
     assert out["port"] == 3306
     assert out["user"] == "user"
-    assert out["passwd"] == "p[a]ss"
-    assert out["db"] == "test"
+    assert out["password"] == b"p[a]ss"
+    assert out["database"] == "test"
 
 
 def test_mysql_url_decodes_user_password_and_database() -> None:
@@ -137,8 +139,8 @@ def test_mysql_url_decodes_user_password_and_database() -> None:
     )
 
     assert out["user"] == "us@er"
-    assert out["passwd"] == "p@ss word"
-    assert out["db"] == "my db"
+    assert out["password"] == b"p@ss word"
+    assert out["database"] == "my db"
     assert out["charset"] == "utf8mb4"
 
 
@@ -148,7 +150,7 @@ def test_mysql_url_preserves_literal_plus_in_userinfo() -> None:
     )
 
     assert out["user"] == "svc+etl"
-    assert out["passwd"] == "p+wd"
+    assert out["password"] == b"p+wd"
 
 
 def test_mysql_url_preserves_ipv6_host_parsing() -> None:
@@ -158,8 +160,8 @@ def test_mysql_url_preserves_ipv6_host_parsing() -> None:
 
     assert out["host"] == "::1"
     assert out["port"] == 3306
-    assert out["passwd"] == "p[a]ss"
-    assert out["db"] == "test"
+    assert out["password"] == b"p[a]ss"
+    assert out["database"] == "test"
 
 
 def test_mysql_url_kwargs_override_query_params() -> None:
@@ -172,7 +174,7 @@ def test_mysql_url_kwargs_override_query_params() -> None:
     )
 
     assert out["charset"] == "utf8mb4"
-    assert out["connect_timeout"] == "10"
+    assert out["connect_timeout"] == 10
 
 
 def test_mysql_url_invalid_scheme_raises() -> None:
@@ -188,7 +190,7 @@ def test_mysql_url_invalid_scheme_raises() -> None:
 
 
 def test_decimal_type_passthrough() -> None:
-    # DECIMAL(12, 4) signed → MySQLdb description length = 12 + 1 (sign) + 1
+    # DECIMAL(12, 4) signed → PyMySQL description length = 12 + 1 (sign) + 1
     # (decimal point) = 14.
     t = _arrow_decimal_from_mysql_field(14, 4, is_unsigned=False)
     assert t == pa.decimal128(12, 4)
@@ -488,7 +490,7 @@ def test_time_column_preserves_negative_and_over_24h() -> None:
     """MySQL ``TIME`` ranges ``-838:59:59`` to ``838:59:59`` and can be
     negative. The Arrow type must be ``duration("us")``, not ``time64("us")``
     (which only accepts 0-24h positive values), and the conversion must
-    preserve the sign and magnitude of MySQLdb's ``datetime.timedelta``
+    preserve the sign and magnitude of PyMySQL's ``datetime.timedelta``
     values.
     """
     import datetime  # noqa: PLC0415
@@ -522,7 +524,7 @@ def test_lazy_init_thread_safe() -> None:
     guarantees the initializer body runs to completion before the result is
     visible to any caller.
     """
-    pytest.importorskip("MySQLdb")
+    pytest.importorskip("pymysql")
     from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
 
     accessors = (
@@ -551,21 +553,21 @@ def test_lazy_init_thread_safe() -> None:
         for fn, got in zip(accessors, row, strict=True):
             # Every thread sees the same fully-populated object.
             assert got == expected[fn]
-            # Sanity: the field-type map is non-empty (MySQLdb constants exist).
+            # Sanity: the field-type map is non-empty (PyMySQL constants exist).
             if fn is _mysql_field_type_map:
                 assert len(got) > 0
 
 
 def test_create_connector_routes_starrocks_to_doris_connector(monkeypatch) -> None:
-    pytest.importorskip("MySQLdb")
+    pytest.importorskip("pymysql")
     from unittest.mock import MagicMock  # noqa: PLC0415
 
-    import MySQLdb  # noqa: PLC0415
+    import pymysql  # noqa: PLC0415
 
     from wren.model.data_source import DataSource  # noqa: PLC0415
 
     connection = MagicMock()
-    monkeypatch.setattr(MySQLdb, "connect", lambda **kwargs: connection)
+    monkeypatch.setattr(pymysql, "connect", lambda **kwargs: connection)
     info = DataSource.starrocks.get_connection_info(
         {"host": "sr", "port": "9030", "database": "olymp", "user": "u"}
     )
@@ -586,5 +588,141 @@ def test_starrocks_connection_info_shares_doris_fields() -> None:
     kwargs = mysql_connector._build_doris_connect_kwargs(info)
     assert kwargs["host"] == "sr"
     assert kwargs["port"] == 9030
-    assert kwargs["db"] == "olymp"
+    assert kwargs["database"] == "olymp"
     assert kwargs["autocommit"] is True
+
+
+# ── TLS options ───────────────────────────────────────────────────────────
+
+
+def _url_kwargs(query: str = "", kwargs: dict[str, str] | None = None) -> dict:
+    return _build_mysql_connect_kwargs(
+        _FakeConnInfoFromUrl(f"mysql://user:pw@db.example.com:3306/test{query}", kwargs)
+    )
+
+
+def _typed_kwargs(**fields) -> dict:
+    from wren.model import MySqlConnectionInfo  # noqa: PLC0415
+
+    info = MySqlConnectionInfo(
+        host="db.example.com", port="3306", database="test", user="u", **fields
+    )
+    return _build_mysql_connect_kwargs(info)
+
+
+@pytest.mark.parametrize(
+    ("mode", "check_hostname", "verify_mode"),
+    [
+        ("REQUIRED", False, ssl.CERT_NONE),
+        ("VERIFY_CA", False, ssl.CERT_REQUIRED),
+        ("VERIFY_IDENTITY", True, ssl.CERT_REQUIRED),
+    ],
+)
+def test_ssl_mode_builds_context(
+    mode: str, check_hostname: bool, verify_mode: ssl.VerifyMode
+) -> None:
+    import certifi  # noqa: PLC0415
+
+    out = _typed_kwargs(
+        sslMode="VERIFY_CA", sslCA=certifi.where(), kwargs={"ssl_mode": mode}
+    )
+
+    assert out["ssl"].check_hostname is check_hostname
+    assert out["ssl"].verify_mode == verify_mode
+    assert "ssl_mode" not in out
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [("DISABLED", {"ssl_disabled": True}), ("PREFERRED", {})],
+)
+def test_ssl_mode_without_context(mode: str, expected: dict) -> None:
+    for out in (
+        _url_kwargs(f"?ssl_mode={mode}"),
+        _url_kwargs(kwargs={"ssl_mode": mode}),
+        _typed_kwargs(sslMode="DISABLED", kwargs={"ssl_mode": mode}),
+    ):
+        assert {k: v for k, v in out.items() if k.startswith("ssl")} == expected
+
+
+@pytest.mark.parametrize("mode", ["VERIFY_CA", "VERIFY_IDENTITY"])
+def test_verifying_ssl_mode_without_ca_is_rejected(mode: str) -> None:
+    with pytest.raises(WrenError) as exc:
+        _url_kwargs(f"?ssl_mode={mode}")
+
+    assert exc.value.error_code == ErrorCode.INVALID_CONNECTION_INFO
+
+
+@pytest.mark.parametrize("mode", ["required", "VERIFY", "ENABLED"])
+def test_unknown_ssl_mode_is_rejected(mode: str) -> None:
+    for build in (
+        lambda: _url_kwargs(f"?ssl_mode={mode}"),
+        lambda: _url_kwargs(kwargs={"ssl_mode": mode}),
+        lambda: _typed_kwargs(kwargs={"ssl_mode": mode}),
+    ):
+        with pytest.raises(WrenError, match="Unknown ssl_mode") as exc:
+            build()
+        assert exc.value.error_code == ErrorCode.INVALID_CONNECTION_INFO
+
+
+@pytest.mark.parametrize(
+    "option",
+    ["ssl_disabled", "ssl_ca", "ssl_verify_cert", "ssl_verify_identity", "no_such"],
+)
+def test_driver_tls_and_unknown_options_are_rejected(option: str) -> None:
+    """PyMySQL's own ``ssl_*`` options would replace the ``ssl_mode`` context."""
+    with pytest.raises(WrenError, match=option) as exc:
+        _url_kwargs(f"?ssl_mode=REQUIRED&{option}=false")
+
+    assert exc.value.error_code == ErrorCode.INVALID_CONNECTION_INFO
+
+
+def test_legacy_aliases_override_url_credentials() -> None:
+    out = _url_kwargs("?passwd=%E5%AF%86&db=other")
+
+    assert out["password"] == "密".encode()
+    assert out["database"] == "other"
+    assert "passwd" not in out
+    assert "db" not in out
+
+
+def test_integer_options_are_converted() -> None:
+    out = _url_kwargs("?local_infile=0&read_timeout=5&connect_timeout=0")
+
+    assert out["local_infile"] == 0
+    assert out["read_timeout"] == 5
+    assert "connect_timeout" not in out
+
+
+def test_non_integer_option_is_rejected() -> None:
+    with pytest.raises(WrenError, match="local_infile"):
+        _url_kwargs("?local_infile=false")
+
+
+def test_multi_statements_sets_client_flag() -> None:
+    pytest.importorskip("pymysql")
+    from pymysql.constants import CLIENT  # noqa: PLC0415
+
+    assert "client_flag" not in _url_kwargs()
+    assert _url_kwargs("?multi_statements=1")["client_flag"] == CLIENT.MULTI_STATEMENTS
+
+
+def test_server_public_key_path_is_read(tmp_path) -> None:
+    key = tmp_path / "public.pem"
+    key.write_bytes(b"PEM")
+
+    out = _url_kwargs(kwargs={"server_public_key_path": str(key)})
+
+    assert out["server_public_key"] == b"PEM"
+    assert "server_public_key_path" not in out
+
+
+def test_zero_and_illegal_temporal_values_become_null() -> None:
+    pytest.importorskip("pymysql")
+    from pymysql.constants import FIELD_TYPE  # noqa: PLC0415
+
+    conv = mysql_connector._mysql_conversions()
+
+    assert conv[FIELD_TYPE.DATE]("0000-00-00") is None
+    assert conv[FIELD_TYPE.DATETIME]("0000-00-00 00:00:00") is None
+    assert conv[FIELD_TYPE.TIMESTAMP]("2024-00-10 00:00:00") is None

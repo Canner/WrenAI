@@ -73,20 +73,19 @@ class _StarRocksContainer(DockerContainer):
 
 
 def _connect(host: str, port: int, database: str | None = None):
-    import MySQLdb  # noqa: PLC0415
+    import pymysql  # noqa: PLC0415
 
-    # MySQLdb treats ``host="localhost"`` as the unix socket /tmp/mysql.sock;
     # testcontainers returns "localhost" when Docker is reached over a socket.
-    # The connector itself rewrites it the same way (_build_mysql_connect_kwargs).
+    # The connector rewrites it the same way (_build_mysql_connect_kwargs).
     kwargs = {
         "host": "127.0.0.1" if host == "localhost" else host,
         "port": port,
         "user": "root",
-        "passwd": "",
+        "password": "",
     }
     if database:
-        kwargs["db"] = database
-    conn = MySQLdb.connect(**kwargs)
+        kwargs["database"] = database
+    conn = pymysql.connect(**kwargs)
     conn.autocommit(True)
     return conn
 
