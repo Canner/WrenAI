@@ -21,6 +21,7 @@ from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlglot.optimizer.qualify import qualify
 from sqlglot.optimizer.scope import Scope, traverse_scope
 
+from wren._sqlglot_scope import set_operation_scopes
 from wren.declared_defaults import (
     Declaration,
     ExcludeRows,
@@ -132,7 +133,7 @@ class _Statement:
             self._live_scopes.add(marker)
             for _alias, child in self._read_sources(scope):
                 visit(child)
-            for child in [*scope.union_scopes, *scope.subquery_scopes]:
+            for child in [*set_operation_scopes(scope), *scope.subquery_scopes]:
                 visit(child)
 
         if scopes:
@@ -195,7 +196,7 @@ class _Statement:
         for scope in self.scopes:
             for _, source in self._read_sources(scope):
                 self._parents.setdefault(id(source.expression), []).append(scope)
-            for branch in scope.union_scopes:
+            for branch in set_operation_scopes(scope):
                 self._parents.setdefault(id(branch.expression), []).append(scope)
         # A table is read when some scope's source is that stored table. A CTE
         # that shadows a model name is a Scope source, while the table inside the
@@ -390,7 +391,7 @@ class _Statement:
     def _nth(self, scope: Scope, index: int) -> list[tuple[exp.Expression, Scope]]:
         if isinstance(scope.expression, exp.SetOperation):
             found: list[tuple[exp.Expression, Scope]] = []
-            for branch in scope.union_scopes:
+            for branch in set_operation_scopes(scope):
                 found += self._nth(branch, index)
             return found
         selects = scope.expression.selects
@@ -629,7 +630,7 @@ class _Statement:
             for name, child in self._read_sources(parent):
                 if child is scope:
                     parents.append((parent, name, child))
-            if scope in parent.union_scopes:
+            if scope in set_operation_scopes(parent):
                 parents.append((parent, None, scope))
         if not parents:
             return [[edge]]

@@ -9,6 +9,7 @@ Database credentials and trusted model definitions remain host responsibilities.
 from sqlglot import exp, parse
 from sqlglot.optimizer.scope import Scope, traverse_scope
 
+from wren._sqlglot_scope import set_operation_scopes
 from wren.model.error import ErrorCode, ErrorPhase, WrenError
 
 # Keys are sqlglot ``Expression.key`` values (the lower-cased class name), not
@@ -204,7 +205,7 @@ def consumed_scopes(scopes: list[Scope], dialect: str | None = "duckdb") -> list
             )
             if isinstance(source, Scope):
                 visit(source)
-        for child in [*scope.union_scopes, *scope.subquery_scopes]:
+        for child in [*set_operation_scopes(scope), *scope.subquery_scopes]:
             visit(child)
 
     if scopes:
