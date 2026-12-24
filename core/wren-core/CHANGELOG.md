@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.1](https://github.com/Canner/WrenAI/compare/wren-semantic-core-v0.9.0...wren-semantic-core-v0.9.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* **core:** bound the names of columns joined under a relation alias ([#2924](https://github.com/Canner/WrenAI/issues/2924)) ([5ceef2d](https://github.com/Canner/WrenAI/commit/5ceef2df4d4b826755d231f0aed44341a04a9e06))
+
 ## [0.9.0](https://github.com/Canner/WrenAI/compare/wren-semantic-core-v0.5.2...wren-semantic-core-v0.9.0) (2026-12-17)
 
 
