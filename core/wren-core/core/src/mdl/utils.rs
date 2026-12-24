@@ -193,6 +193,13 @@ pub fn create_wren_calculated_field_expr(
     if relations.is_empty() && !required_fields.is_empty() {
         return plan_err!("Relation aliases not found for {}", qualified_col);
     }
+    // An expression that reads no column (a literal) is planned against its own model.
+    let relations = if relations.is_empty() {
+        let base_model = column_rf.dataset.name().to_string();
+        BTreeSet::from([(base_model.clone(), base_model)])
+    } else {
+        relations
+    };
     // Remove all relationship fields from the expression. Only keep the target expression and its source table.
     let expr = column_rf.column.expression.clone().unwrap();
     let session_state = session_state.read();
