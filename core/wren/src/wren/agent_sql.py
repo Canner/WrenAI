@@ -41,6 +41,7 @@ from sqlglot.optimizer.annotate_types import annotate_types
 from sqlglot.optimizer.qualify import qualify
 from sqlglot.optimizer.scope import Scope, ScopeType, traverse_scope
 
+from wren._sqlglot_scope import set_operation_scopes
 from wren.declared_default_check import DefaultsChecker
 from wren.declared_default_fx import VIEW_MARK, evaluate
 from wren.governed_query import query as governed_query
@@ -445,9 +446,9 @@ class AdHocSQL:
                 # UNION can return either branch's values. INTERSECT/EXCEPT filter
                 # the left branch; their right-hand values are not projected.
                 branches = (
-                    scope.union_scopes
+                    set_operation_scopes(scope)
                     if isinstance(select, exp.Union)
-                    else scope.union_scopes[:1]
+                    else set_operation_scopes(scope)[:1]
                 )
                 outputs = [projected[b] for b in branches]
                 if select.args.get("by_name"):
@@ -651,11 +652,11 @@ class AdHocSQL:
                 unequal_width = len(select.left.selects) != len(select.right.selects)
                 nested = any(
                     isinstance(branch.expression, exp.SetOperation)
-                    for branch in scope.union_scopes
+                    for branch in set_operation_scopes(scope)
                 )
                 for index, name in enumerate(select.named_selects):
                     types = set()
-                    for branch in scope.union_scopes:
+                    for branch in set_operation_scopes(scope):
                         projections = branch.expression.selects
                         if by_name:
                             matches = [
@@ -1100,7 +1101,7 @@ class AdHocSQL:
                     parents.setdefault(id(source), []).append(
                         (scope, ("s", id(source), alias))
                     )
-            for branch in scope.union_scopes:
+            for branch in set_operation_scopes(scope):
                 parents.setdefault(id(branch), []).append((scope, ("u", id(branch))))
         reach_cache, bounded_cache, fine_cache = {}, {}, {}
 
@@ -1112,7 +1113,7 @@ class AdHocSQL:
                         found |= reach(source)
                     elif isinstance(source, exp.Table):
                         found.add(source.name.lower())
-                for branch in scope.union_scopes:
+                for branch in set_operation_scopes(scope):
                     found |= reach(branch)
                 reach_cache[id(scope)] = found & windowed
             return reach_cache[id(scope)]
@@ -1120,10 +1121,10 @@ class AdHocSQL:
         def bounded(scope, model):
             slot = (id(scope), model)
             if slot not in bounded_cache:
-                if scope.union_scopes:
+                if set_operation_scopes(scope):
                     ok = all(
                         bounded(b, model)
-                        for b in scope.union_scopes
+                        for b in set_operation_scopes(scope)
                         if model in reach(b)
                     )
                 else:
@@ -1155,7 +1156,7 @@ class AdHocSQL:
                     bool(owners)
                     and all(
                         fine(owner, model)
-                        if scope in owner.union_scopes
+                        if scope in set_operation_scopes(owner)
                         else model in marked.get((id(owner), edge), ())
                         or fine(owner, model)
                         for owner, edge in owners
@@ -1612,8 +1613,12 @@ class AdHocSQL:
     @staticmethod
     def _leaves(scope):
         """The plain selects behind a statement, first branch first."""
-        if scope.union_scopes:
-            return [leaf for u in scope.union_scopes for leaf in AdHocSQL._leaves(u)]
+        if set_operation_scopes(scope):
+            return [
+                leaf
+                for u in set_operation_scopes(scope)
+                for leaf in AdHocSQL._leaves(u)
+            ]
         return [scope]
 
     def _label(self, expr, scope, depth=0):
