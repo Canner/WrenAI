@@ -146,7 +146,9 @@ def test_apply_limit_appends_for_odbc_outer_join_escape() -> None:
     assert _apply_limit(sql, 10, "mysql") == f"{sql}\nLIMIT 10"
 
 
-@pytest.mark.parametrize("error", [ParseError("boom"), TokenError("boom")])
+@pytest.mark.parametrize(
+    "error", [ParseError("boom"), TokenError("boom"), RecursionError("boom")]
+)
 def test_apply_limit_appends_when_sql_cannot_be_parsed(
     monkeypatch: pytest.MonkeyPatch, error: Exception
 ) -> None:
@@ -155,6 +157,15 @@ def test_apply_limit_appends_when_sql_cannot_be_parsed(
 
     monkeypatch.setattr(sqlglot, "parse_one", _raise)
     sql = "SELECT a FROM t LIMIT 5"
+    assert _apply_limit(sql, 10, "mysql") == f"{sql}\nLIMIT 10"
+
+
+def test_apply_limit_appends_for_deeply_nested_parentheses() -> None:
+    # sqlglot's recursive-descent parser can exceed Python's recursion limit on
+    # deeply nested input. That must not fail the query before it reaches MySQL:
+    # the SQL is left as it is and ``LIMIT`` is appended.
+    depth = 60
+    sql = f"SELECT {'(' * depth}1{')' * depth} AS a"
     assert _apply_limit(sql, 10, "mysql") == f"{sql}\nLIMIT 10"
 
 

@@ -35,12 +35,13 @@ def _has_outer_limit(sql: str, dialect: str | None) -> bool:
 
     SQL that sqlglot cannot parse or tokenize returns ``False``: it is left
     as it is, so MySQL-only syntax such as the ``{ OJ ... }`` join escape is
-    never wrapped. (``pinot._has_own_limit`` is the opposite on purpose: it
-    treats unparseable SQL as limited.)
+    never wrapped. So does SQL nested so deeply that sqlglot's recursive parser
+    raises ``RecursionError``. (``pinot._has_own_limit`` is the opposite on
+    purpose: it treats unparseable SQL as limited.)
     """
     try:
         statement = sqlglot.parse_one(sql, dialect=dialect)
-    except (ParseError, TokenError):
+    except (ParseError, TokenError, RecursionError):
         return False
     return any(statement.args.get(arg) is not None for arg in ("limit", "offset"))
 
