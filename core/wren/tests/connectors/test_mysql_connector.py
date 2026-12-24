@@ -28,8 +28,8 @@ pytestmark = pytest.mark.mysql
 
 _DRIVER = os.getenv("WREN_TEST_MYSQL_DRIVER", "pymysql")
 
-# libmysqlclient refuses a first ``caching_sha2_password`` login without TLS, and
-# reports a bad CA file itself.
+# libmysqlclient refuses a first ``caching_sha2_password`` login without TLS,
+# ignores ``ssl-mode`` in option files, and reports a bad CA file itself.
 pymysql_only = pytest.mark.skipif(
     _DRIVER != "pymysql", reason="behaviour specific to PyMySQL"
 )
@@ -565,8 +565,9 @@ def _create_user(container, password: str) -> str:
     import pymysql  # noqa: PLC0415
 
     name = f"u_{uuid.uuid4().hex[:12]}"
+    host = container.get_container_host_ip()
     connection = pymysql.connect(
-        host="127.0.0.1",
+        host="127.0.0.1" if host == "localhost" else host,
         port=int(container.get_exposed_port(3306)),
         user="root",
         password=container.root_password,
@@ -682,6 +683,17 @@ def test_verify_ca_ignores_the_hostname(mysql_container, server_ca: str) -> None
     assert _cipher(info)
 
 
+@pymysql_only
+def test_option_file_requires_tls(plaintext_container, tmp_path) -> None:
+    user = _create_user(plaintext_container, "pw")
+    cnf = tmp_path / "client.cnf"
+    cnf.write_text("[client]\nssl-mode=REQUIRED\n")
+    info = _url_info(plaintext_container, user, "pw", f"?read_default_file={cnf}")
+
+    with pytest.raises(_operational_error(), match="SSL is required"):
+        MySqlConnector(info)
+
+
 def test_verify_ca_rejects_another_ca(mysql_container, other_ca: str) -> None:
     user = _create_user(mysql_container, "pw")
     info = _info(mysql_container, user, "pw", sslMode="VERIFY_CA", sslCA=other_ca)
@@ -696,9 +708,8 @@ def test_verify_identity_checks_the_hostname(mysql_container, server_ca: str) ->
         mysql_container,
         user,
         "pw",
-        sslMode="VERIFY_CA",
+        sslMode="VERIFY_IDENTITY",
         sslCA=server_ca,
-        kwargs={"ssl_mode": "VERIFY_IDENTITY"},
     )
 
     with pytest.raises(_operational_error(), match="(?i)certificate.verify.failed"):

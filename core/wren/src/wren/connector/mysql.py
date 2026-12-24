@@ -11,6 +11,7 @@ path; they only differ in how the connection is opened.
 
 from __future__ import annotations
 
+import configparser
 import json
 import ssl
 from collections.abc import Mapping
@@ -18,6 +19,7 @@ from contextlib import closing
 from decimal import Decimal as PyDecimal
 from decimal import InvalidOperation
 from functools import cache
+from importlib import import_module
 from pathlib import Path
 
 import pyarrow as pa
@@ -144,21 +146,22 @@ def _mysql_driver(connection_info) -> str:
     return driver
 
 
+def _import_driver(module: str, extra: str):
+    try:
+        return import_module(module)
+    except ImportError as e:
+        raise WrenError(
+            ErrorCode.NOT_IMPLEMENTED,
+            f"The MySQL driver requires additional dependencies: {e}. "
+            f"Install with: pip install 'wrenai[{extra}]'",
+        ) from e
+
+
 def _connect(driver: str, kwargs: dict):
     if driver == "mysqlclient":
-        try:
-            import MySQLdb  # noqa: PLC0415
-        except ImportError as e:
-            raise WrenError(
-                ErrorCode.INVALID_CONNECTION_INFO,
-                f"The mysqlclient driver is not available: {e}. "
-                "Install with: pip install 'wrenai[mysqlclient]'",
-            ) from e
-        return MySQLdb.connect(**kwargs)
+        return _import_driver("MySQLdb", "mysqlclient").connect(**kwargs)
 
-    import pymysql  # noqa: PLC0415
-
-    return pymysql.connect(
+    return _import_driver("pymysql", "mysql").connect(
         **kwargs, conv=_mysql_conversions(), cursorclass=_mysql_cursor_class()
     )
 
@@ -758,7 +761,7 @@ def _build_mysql_connect_kwargs(connection_info) -> dict:
     ssl_fields = _mysql_ssl_kwargs(info)
     if ssl_fields is not None:
         out["ssl"] = ssl_fields
-        out["ssl_mode"] = "VERIFY_CA" if "ca" in ssl_fields else "REQUIRED"
+        out["ssl_mode"] = info.ssl_mode.upper() if "ca" in ssl_fields else "REQUIRED"
     return _to_driver_kwargs(_mysql_driver(connection_info), out, kwargs)
 
 
@@ -792,11 +795,12 @@ def _mysql_ssl_kwargs(info) -> dict | None:
     ssl_mode = ssl_mode.lower() if ssl_mode else None
     if not ssl_mode or ssl_mode == "disabled":
         return None
-    if ssl_mode == "verify_ca":
+    if ssl_mode in ("verify_ca", "verify_identity"):
         if not info.ssl_ca:
             raise WrenError(
                 ErrorCode.INVALID_CONNECTION_INFO,
-                "SSL CA must be provided when SSL mode is VERIFY CA",
+                "SSL CA must be provided when SSL mode is "
+                f"{ssl_mode.replace('_', ' ').upper()}",
             )
         return {"ca": info.ssl_ca.get_secret_value()}
     # 'enabled' / any other non-disabled mode: require SSL without CA verification.
@@ -833,7 +837,13 @@ _DRIVER_OPTIONS = frozenset(
     }
 )
 _TIMEOUT_OPTIONS = ("connect_timeout", "read_timeout", "write_timeout")
-_INTEGER_OPTIONS = ("port", "client_flag", "local_infile", *_TIMEOUT_OPTIONS)
+_INTEGER_OPTIONS = (
+    "port",
+    "client_flag",
+    "local_infile",
+    "multi_statements",
+    *_TIMEOUT_OPTIONS,
+)
 
 
 def _invalid_option(message: str) -> WrenError:
@@ -868,10 +878,9 @@ def _to_pymysql_kwargs(options: dict, user_options: dict) -> dict:
     if "compress" in out:
         del out["compress"]
         logger.warning("Ignoring 'compress': protocol compression is not supported")
-    multi_statements = out.pop("multi_statements", False)
     public_key_path = out.pop("server_public_key_path", None)
 
-    unsupported = sorted(set(out) - _DRIVER_OPTIONS)
+    unsupported = sorted(set(out) - _DRIVER_OPTIONS - {"multi_statements"})
     if unsupported:
         raise _invalid_option(
             f"Unsupported MySQL connection option(s): {', '.join(unsupported)}"
@@ -890,10 +899,9 @@ def _to_pymysql_kwargs(options: dict, user_options: dict) -> dict:
         if out.get(name) == 0:
             del out[name]
 
-    if multi_statements:
-        from pymysql.constants import CLIENT  # noqa: PLC0415
-
-        out["client_flag"] = out.get("client_flag", 0) | CLIENT.MULTI_STATEMENTS
+    if out.pop("multi_statements", 0):
+        client = _import_driver("pymysql.constants.CLIENT", "mysql")
+        out["client_flag"] = out.get("client_flag", 0) | client.MULTI_STATEMENTS
     if public_key_path:
         try:
             out["server_public_key"] = Path(public_key_path).read_bytes()
@@ -915,11 +923,6 @@ def _driver_ssl_options(options: dict) -> dict:
     fails rather than falling back to plaintext.
     """
     mode = options.pop("ssl_mode", None)
-    if mode is not None and mode not in _SSL_MODES:
-        raise _invalid_option(
-            f"Unknown ssl_mode {mode!r}; expected one of {', '.join(_SSL_MODES)}"
-        )
-
     material: Mapping = {}
     if "ssl" in options:
         value = options.pop("ssl")
@@ -932,6 +935,14 @@ def _driver_ssl_options(options: dict) -> dict:
         elif mode is None:
             mode = "REQUIRED" if value else "DISABLED"
 
+    file_options = _option_file_ssl(options)
+    if mode is None and "mode" in file_options:
+        mode = file_options["mode"].upper()
+    if mode is not None and mode not in _SSL_MODES:
+        raise _invalid_option(
+            f"Unknown ssl_mode {mode!r}; expected one of {', '.join(_SSL_MODES)}"
+        )
+
     if mode == "DISABLED":
         return {"ssl_disabled": True}
     if mode in (None, "PREFERRED"):
@@ -939,7 +950,29 @@ def _driver_ssl_options(options: dict) -> dict:
         if not (material.get("cert") or material.get("key")):
             return {}
         mode = "REQUIRED"
-    return {"ssl": _mysql_ssl_context(mode, material)}
+    return {"ssl": _mysql_ssl_context(mode, {**file_options, **material})}
+
+
+def _option_file_ssl(options: dict) -> dict[str, str]:
+    """Return the ``ssl-*`` settings of the option file PyMySQL is told to read.
+
+    PyMySQL ignores ``ssl-mode``, and skips the other settings when it is given
+    an ``SSLContext``.
+    """
+    path, group = options.get("read_default_file"), options.get("read_default_group")
+    if not path:
+        return {}
+    group = group or "client"
+    parser = _import_driver("pymysql.optionfile", "mysql").Parser()
+    try:
+        parser.read(Path(path).expanduser())
+        return {
+            name: parser.get(group, f"ssl-{name}")
+            for name in ("mode", "ca", "capath", "cert", "key", "cipher")
+            if parser.has_option(group, f"ssl-{name}")
+        }
+    except (configparser.Error, TypeError, UnicodeDecodeError) as e:
+        raise _invalid_option(f"Invalid MySQL option file {path}: {e}") from e
 
 
 def _mysql_ssl_context(mode: str, material: Mapping) -> ssl.SSLContext:

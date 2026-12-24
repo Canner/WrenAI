@@ -632,13 +632,19 @@ def test_unknown_driver_is_rejected() -> None:
     assert exc.value.error_code == ErrorCode.INVALID_CONNECTION_INFO
 
 
-def test_missing_mysqlclient_names_the_extra(monkeypatch) -> None:
-    monkeypatch.setitem(sys.modules, "MySQLdb", None)
+@pytest.mark.parametrize(
+    ("driver", "module", "extra"),
+    [("pymysql", "pymysql", "mysql"), ("mysqlclient", "MySQLdb", "mysqlclient")],
+)
+def test_missing_driver_names_the_extra(
+    monkeypatch, driver: str, module: str, extra: str
+) -> None:
+    monkeypatch.setitem(sys.modules, module, None)
 
-    with pytest.raises(WrenError, match=r"wrenai\[mysqlclient\]") as exc:
-        mysql_connector._connect("mysqlclient", {})
+    with pytest.raises(WrenError, match=rf"wrenai\[{extra}\]") as exc:
+        mysql_connector._connect(driver, {})
 
-    assert exc.value.error_code == ErrorCode.INVALID_CONNECTION_INFO
+    assert exc.value.error_code == ErrorCode.NOT_IMPLEMENTED
 
 
 def test_mysqlclient_options_are_passed_through() -> None:
@@ -769,6 +775,60 @@ def test_multi_statements_sets_client_flag() -> None:
 
     assert "client_flag" not in _url_kwargs()
     assert _url_kwargs("?multi_statements=1")["client_flag"] == CLIENT.MULTI_STATEMENTS
+
+
+def test_multi_statements_zero_stays_off() -> None:
+    for out in (
+        _url_kwargs("?multi_statements=0"),
+        _url_kwargs(kwargs={"multi_statements": "0"}),
+    ):
+        assert "client_flag" not in out
+        assert "multi_statements" not in out
+
+
+def test_option_file_supplies_ssl_mode_and_ca(tmp_path) -> None:
+    pytest.importorskip("pymysql")
+    import certifi  # noqa: PLC0415
+
+    cnf = tmp_path / "client.cnf"
+    cnf.write_text(f"[client]\nssl-mode=verify_ca\nssl_ca='{certifi.where()}'\n")
+
+    from_file = _url_kwargs(f"?read_default_file={cnf}")
+    assert from_file["ssl"].verify_mode == ssl.CERT_REQUIRED
+    assert from_file["ssl"].check_hostname is False
+
+    explicit = _url_kwargs(f"?read_default_file={cnf}&ssl_mode=VERIFY_IDENTITY")
+    assert explicit["ssl"].check_hostname is True
+    disabled = _url_kwargs(f"?read_default_file={cnf}&ssl_mode=DISABLED")
+    assert disabled["ssl_disabled"] is True
+
+
+def test_option_file_without_ca_cannot_verify(tmp_path) -> None:
+    pytest.importorskip("pymysql")
+    cnf = tmp_path / "client.cnf"
+    cnf.write_text("[client]\nssl-mode=VERIFY_CA\n")
+
+    with pytest.raises(WrenError, match="SSL CA must be provided"):
+        _url_kwargs(f"?read_default_file={cnf}")
+
+
+@pytest.mark.parametrize("driver", ["pymysql", "mysqlclient"])
+def test_profile_verify_identity_is_not_downgraded(driver: str) -> None:
+    import certifi  # noqa: PLC0415
+
+    out = _typed_kwargs(
+        sslMode="verify_identity", sslCA=certifi.where(), driver=driver
+    )
+
+    if driver == "mysqlclient":
+        assert out["ssl_mode"] == "VERIFY_IDENTITY"
+        assert out["ssl"] == {"ca": certifi.where()}
+    else:
+        assert out["ssl"].check_hostname is True
+        assert out["ssl"].verify_mode == ssl.CERT_REQUIRED
+
+    with pytest.raises(WrenError, match="SSL CA must be provided"):
+        _typed_kwargs(sslMode="VERIFY_IDENTITY", driver=driver)
 
 
 def test_server_public_key_path_is_read(tmp_path) -> None:
