@@ -7,6 +7,7 @@ to Arrow conversion path that the native ``MySqlConnector`` supports.
 from __future__ import annotations
 
 import datetime
+import os
 import uuid
 from contextlib import closing
 from decimal import Decimal
@@ -25,6 +26,25 @@ from wren.model.error import ErrorCode, WrenError
 
 pytestmark = pytest.mark.mysql
 
+_DRIVER = os.getenv("WREN_TEST_MYSQL_DRIVER", "pymysql")
+
+# libmysqlclient refuses a first ``caching_sha2_password`` login without TLS, and
+# reports a bad CA file itself.
+pymysql_only = pytest.mark.skipif(
+    _DRIVER != "pymysql", reason="behaviour specific to PyMySQL"
+)
+
+
+def _operational_error() -> type[Exception]:
+    if _DRIVER == "mysqlclient":
+        import MySQLdb  # noqa: PLC0415
+
+        return MySQLdb.OperationalError
+
+    import pymysql  # noqa: PLC0415
+
+    return pymysql.OperationalError
+
 
 @pytest.fixture(scope="module")
 def mysql_container():
@@ -41,6 +61,7 @@ def connector(mysql_container):
         user=mysql_container.username,
         password=mysql_container.password,
         sslMode="disabled",
+        driver=_DRIVER,
     )
     c = MySqlConnector(info)
     try:
@@ -568,6 +589,7 @@ def _info(container, user: str, password: str, **fields) -> MySqlConnectionInfo:
         database="test",
         user=user,
         password=password,
+        driver=_DRIVER,
         **fields,
     )
 
@@ -575,7 +597,8 @@ def _info(container, user: str, password: str, **fields) -> MySqlConnectionInfo:
 def _url_info(container, user: str, password: str, query: str):
     host = container.get_container_host_ip()
     port = container.get_exposed_port(3306)
-    url = f"mysql://{user}:{password}@{host}:{port}/test{query}"
+    scheme = "mysql+mysqldb" if _DRIVER == "mysqlclient" else "mysql"
+    url = f"{scheme}://{user}:{password}@{host}:{port}/test{query}"
     return DataSource.mysql.get_connection_info({"connectionUrl": url})
 
 
@@ -599,6 +622,7 @@ def test_caching_sha2_login_over_tls(mysql_container, password: str) -> None:
     assert _cipher(info)
 
 
+@pymysql_only
 @pytest.mark.parametrize("password", ["plain-password", "pässwörd-密碼"])
 @pytest.mark.parametrize("ssl_mode", ["DISABLED", "PREFERRED"])
 def test_caching_sha2_login_without_tls(
@@ -618,8 +642,6 @@ def test_caching_sha2_login_without_tls(
 
 
 def test_required_refuses_a_server_without_tls(plaintext_container) -> None:
-    from pymysql.err import OperationalError  # noqa: PLC0415
-
     user = _create_user(plaintext_container, "pw")
     for info in (
         _info(plaintext_container, user, "pw", sslMode="ENABLED"),
@@ -632,7 +654,7 @@ def test_required_refuses_a_server_without_tls(plaintext_container) -> None:
         ),
         _url_info(plaintext_container, user, "pw", "?ssl_mode=REQUIRED"),
     ):
-        with pytest.raises(OperationalError, match="SSL is required"):
+        with pytest.raises(_operational_error(), match="SSL is required"):
             MySqlConnector(info)
 
 
@@ -642,7 +664,7 @@ def test_required_refuses_a_server_without_tls(plaintext_container) -> None:
         ("", True),
         ("?ssl_mode=PREFERRED", True),
         ("?ssl_mode=REQUIRED", True),
-        ("?ssl_mode=DISABLED", False),
+        pytest.param("?ssl_mode=DISABLED", False, marks=pymysql_only),
     ],
 )
 def test_url_ssl_mode_on_a_tls_server(
@@ -661,18 +683,14 @@ def test_verify_ca_ignores_the_hostname(mysql_container, server_ca: str) -> None
 
 
 def test_verify_ca_rejects_another_ca(mysql_container, other_ca: str) -> None:
-    from pymysql.err import OperationalError  # noqa: PLC0415
-
     user = _create_user(mysql_container, "pw")
     info = _info(mysql_container, user, "pw", sslMode="VERIFY_CA", sslCA=other_ca)
 
-    with pytest.raises(OperationalError, match="CERTIFICATE_VERIFY_FAILED"):
+    with pytest.raises(_operational_error(), match="(?i)certificate.verify.failed"):
         MySqlConnector(info)
 
 
 def test_verify_identity_checks_the_hostname(mysql_container, server_ca: str) -> None:
-    from pymysql.err import OperationalError  # noqa: PLC0415
-
     user = _create_user(mysql_container, "pw")
     info = _info(
         mysql_container,
@@ -683,10 +701,11 @@ def test_verify_identity_checks_the_hostname(mysql_container, server_ca: str) ->
         kwargs={"ssl_mode": "VERIFY_IDENTITY"},
     )
 
-    with pytest.raises(OperationalError, match="CERTIFICATE_VERIFY_FAILED"):
+    with pytest.raises(_operational_error(), match="(?i)certificate.verify.failed"):
         MySqlConnector(info)
 
 
+@pymysql_only
 def test_missing_ca_file_is_invalid_connection_info(mysql_container) -> None:
     info = _info(
         mysql_container, "u", "pw", sslMode="VERIFY_CA", sslCA="/nonexistent/ca.pem"

@@ -11,9 +11,17 @@ install:
     uv sync
 
 install-all:
-    uv sync --all-extras
+    uv sync --all-extras --no-extra mysqlclient
 
 install-extra extra:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ "{{ extra }}" = "mysqlclient" ]; then
+        mysql_prefix=$(brew --prefix mysql-client 2>/dev/null || true)
+        if [ -n "$mysql_prefix" ]; then
+            export PKG_CONFIG_PATH="$mysql_prefix/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+        fi
+    fi
     uv sync --extra {{ extra }}
 
 install-memory:

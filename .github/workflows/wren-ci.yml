@@ -114,6 +114,15 @@ jobs:
             extra: mysql
             test_file: tests/connectors/test_starrocks.py
             marker: starrocks
+          # The same suites with the optional mysqlclient driver.
+          - datasource: mysqlclient
+            extra: mysqlclient
+            driver: mysqlclient
+            test_file: >-
+              tests/connectors/test_mysql.py
+              tests/connectors/test_mysql_connector.py
+              tests/connectors/test_starrocks.py
+            marker: mysql or starrocks
     defaults:
       run:
         working-directory: core/wren
@@ -124,6 +133,11 @@ jobs:
           python-version: "3.11"
       - name: Install uv
         uses: astral-sh/setup-uv@v4
+      - name: Install system dependencies for mysqlclient
+        if: matrix.extra == 'mysqlclient'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y default-libmysqlclient-dev pkg-config
       - name: Cache Cargo
         uses: actions/cache@v4
         with:
@@ -146,7 +160,9 @@ jobs:
           uv sync --locked --extra ${{ matrix.extra }}
           uv pip install --reinstall --no-index --find-links ../wren-core-py/target/wheels/ wren-core-py
       - name: Run ${{ matrix.datasource }} tests
-        run: uv run --no-sync pytest ${{ matrix.test_file }} -v -m ${{ matrix.marker }}
+        env:
+          WREN_TEST_MYSQL_DRIVER: ${{ matrix.driver || 'pymysql' }}
+        run: uv run --no-sync pytest ${{ matrix.test_file }} -v -m "${{ matrix.marker }}"
 
   test-pinot:
     # Its own job, outside the connector matrix: Pinot's QuickStart container

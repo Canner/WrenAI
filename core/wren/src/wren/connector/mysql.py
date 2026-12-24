@@ -2,7 +2,8 @@
 
 Replaces the previous ibis-based implementation. Uses the ``PyMySQL`` driver
 directly and builds PyArrow tables from cursor descriptions so no ibis
-backend is required.
+backend is required. ``mysqlclient`` can be selected instead with the
+``driver`` connection field or a ``mysql+mysqldb://`` URL.
 
 Doris and StarRocks speak the MySQL wire protocol and reuse the same query
 path; they only differ in how the connection is opened.
@@ -51,7 +52,9 @@ class MySqlConnector(ConnectorABC):
 
     def __init__(self, connection_info):
         self._closed = False
-        self.connection = _connect(_build_mysql_connect_kwargs(connection_info))
+        self.connection = _connect(
+            _mysql_driver(connection_info), _build_mysql_connect_kwargs(connection_info)
+        )
         # Append ANSI_QUOTES to the server-configured sql_mode so identifiers
         # quoted as "name" (the MDL convention) are accepted. CONCAT preserves
         # the server defaults (ONLY_FULL_GROUP_BY, STRICT_TRANS_TABLES, …) —
@@ -118,10 +121,41 @@ class DorisConnector(MySqlConnector):
         # Skip MySqlConnector.__init__ — Doris does not accept the ANSI_QUOTES
         # init command.
         self._closed = False
-        self.connection = _connect(_build_doris_connect_kwargs(connection_info))
+        self.connection = _connect(
+            _mysql_driver(connection_info), _build_doris_connect_kwargs(connection_info)
+        )
 
 
-def _connect(kwargs: dict):
+_DRIVERS = ("pymysql", "mysqlclient")
+
+
+def _mysql_driver(connection_info) -> str:
+    """Return the selected driver: the URL scheme, or the ``driver`` field."""
+    if hasattr(connection_info, "connection_url"):
+        url = connection_info.connection_url.get_secret_value()
+        is_mysqldb = url.partition("://")[0].lower() == "mysql+mysqldb"
+        return "mysqlclient" if is_mysqldb else "pymysql"
+
+    driver = getattr(connection_info, "driver", None) or "pymysql"
+    if driver not in _DRIVERS:
+        raise _invalid_option(
+            f"Unknown MySQL driver {driver!r}; expected one of {', '.join(_DRIVERS)}"
+        )
+    return driver
+
+
+def _connect(driver: str, kwargs: dict):
+    if driver == "mysqlclient":
+        try:
+            import MySQLdb  # noqa: PLC0415
+        except ImportError as e:
+            raise WrenError(
+                ErrorCode.INVALID_CONNECTION_INFO,
+                f"The mysqlclient driver is not available: {e}. "
+                "Install with: pip install 'wrenai[mysqlclient]'",
+            ) from e
+        return MySQLdb.connect(**kwargs)
+
     import pymysql  # noqa: PLC0415
 
     return pymysql.connect(
@@ -671,7 +705,7 @@ def _parse_mysql_connection_url(url: str):
 
 
 def _build_mysql_connect_kwargs(connection_info) -> dict:
-    """Translate ``MySqlConnectionInfo`` / ``ConnectionUrl`` into PyMySQL kwargs."""
+    """Translate ``MySqlConnectionInfo`` / ``ConnectionUrl`` into driver kwargs."""
     from urllib.parse import parse_qsl, unquote  # noqa: PLC0415
 
     if hasattr(connection_info, "connection_url"):
@@ -701,12 +735,12 @@ def _build_mysql_connect_kwargs(connection_info) -> dict:
             "use_unicode": True,
             "autocommit": True,
         }
-        return _to_driver_kwargs(out, kwargs)
+        return _to_driver_kwargs(_mysql_driver(connection_info), out, kwargs)
 
     info = connection_info
     kwargs = dict(info.kwargs) if info.kwargs else {}
 
-    # Connect to "localhost" over TCP on IPv4.
+    # Connect to "localhost" over TCP on IPv4; mysqlclient would use a unix socket.
     host = info.host
     if host == "localhost":
         host = "127.0.0.1"
@@ -725,12 +759,12 @@ def _build_mysql_connect_kwargs(connection_info) -> dict:
     if ssl_fields is not None:
         out["ssl"] = ssl_fields
         out["ssl_mode"] = "VERIFY_CA" if "ca" in ssl_fields else "REQUIRED"
-    return _to_driver_kwargs(out, kwargs)
+    return _to_driver_kwargs(_mysql_driver(connection_info), out, kwargs)
 
 
 def _build_doris_connect_kwargs(connection_info) -> dict:
     """Translate ``DorisConnectionInfo`` / ``StarRocksConnectionInfo`` /
-    ``ConnectionUrl`` into PyMySQL kwargs."""
+    ``ConnectionUrl`` into driver kwargs."""
     if hasattr(connection_info, "connection_url"):
         return _build_mysql_connect_kwargs(connection_info)
 
@@ -749,7 +783,7 @@ def _build_doris_connect_kwargs(connection_info) -> dict:
         "use_unicode": True,
         "autocommit": True,
     }
-    return _to_driver_kwargs(out, kwargs)
+    return _to_driver_kwargs(_mysql_driver(connection_info), out, kwargs)
 
 
 def _mysql_ssl_kwargs(info) -> dict | None:
@@ -806,7 +840,15 @@ def _invalid_option(message: str) -> WrenError:
     return WrenError(ErrorCode.INVALID_CONNECTION_INFO, message)
 
 
-def _to_driver_kwargs(options: dict, user_options: dict) -> dict:
+def _to_driver_kwargs(driver: str, options: dict, user_options: dict) -> dict:
+    """Merge user options over ``options`` for the selected driver."""
+    if driver == "mysqlclient":
+        # The options already use the names of the MySQL client library.
+        return {**options, **user_options}
+    return _to_pymysql_kwargs(options, user_options)
+
+
+def _to_pymysql_kwargs(options: dict, user_options: dict) -> dict:
     """Merge user options over ``options`` and translate them for PyMySQL.
 
     URL query options and profile ``kwargs`` use the option names of the

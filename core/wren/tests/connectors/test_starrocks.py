@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import datetime as _dt
 import json
+import os
 import time
 
 import orjson
@@ -188,6 +189,7 @@ class TestStarRocks(WrenQueryTestSuite):
             "database": _DATABASE,
             "user": "root",
             "password": "",
+            "driver": os.getenv("WREN_TEST_MYSQL_DRIVER", "pymysql"),
         }
         manifest_str = base64.b64encode(orjson.dumps(self.manifest)).decode()
         with WrenEngine(

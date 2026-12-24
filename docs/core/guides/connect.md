@@ -43,6 +43,20 @@ Install one or more extras together:
 pip install "wrenai[postgres,bigquery,main]"
 ```
 
+### MySQL, Doris and StarRocks drivers
+
+These connectors use [PyMySQL](https://github.com/PyMySQL/PyMySQL) by default, which needs no system packages. To use [mysqlclient](https://github.com/PyMySQL/mysqlclient) instead, install the `mysqlclient` extra and select it in the profile:
+
+```bash
+pip install "wrenai[mysqlclient]"
+```
+
+```yaml
+driver: mysqlclient
+```
+
+With a connection URL, use the `mysql+mysqldb://` scheme. mysqlclient is GPL-licensed and, on Linux and macOS, is compiled against the MySQL client library, so that library and `pkg-config` must be installed first. It is not part of the `all` extra.
+
 ## Inspecting connection fields
 
 To see the exact fields required and accepted by a connector, run:

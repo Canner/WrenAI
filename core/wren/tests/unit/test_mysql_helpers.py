@@ -8,6 +8,7 @@ a live MySQL server.
 from __future__ import annotations
 
 import ssl
+import sys
 
 import pyarrow as pa
 import pytest
@@ -126,7 +127,8 @@ def test_mysql_url_allows_raw_brackets_in_password(scheme: str) -> None:
     assert out["host"] == "db.example.com"
     assert out["port"] == 3306
     assert out["user"] == "user"
-    assert out["password"] == b"p[a]ss"
+    expected = "p[a]ss" if scheme == "mysql+mysqldb" else b"p[a]ss"
+    assert out["password"] == expected
     assert out["database"] == "test"
 
 
@@ -590,6 +592,68 @@ def test_starrocks_connection_info_shares_doris_fields() -> None:
     assert kwargs["port"] == 9030
     assert kwargs["database"] == "olymp"
     assert kwargs["autocommit"] is True
+
+
+# ── Driver selection ──────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("source", ["mysql", "doris", "starrocks"])
+@pytest.mark.parametrize(
+    ("fields", "expected"), [({}, "pymysql"), ({"driver": "mysqlclient"}, "mysqlclient")]
+)
+def test_driver_field_selects_the_driver(source: str, fields: dict, expected) -> None:
+    from wren.model.data_source import DataSource  # noqa: PLC0415
+
+    info = DataSource(source).get_connection_info(
+        {"host": "h", "port": "1", "database": "d", "user": "u", **fields}
+    )
+
+    assert mysql_connector._mysql_driver(info) == expected
+
+
+@pytest.mark.parametrize(
+    ("scheme", "expected"),
+    [
+        ("mysql", "pymysql"),
+        ("mysql+pymysql", "pymysql"),
+        ("mysql+mysqldb", "mysqlclient"),
+    ],
+)
+def test_url_scheme_selects_the_driver(scheme: str, expected: str) -> None:
+    info = _FakeConnInfoFromUrl(f"{scheme}://user:pw@db.example.com/test")
+
+    assert mysql_connector._mysql_driver(info) == expected
+
+
+def test_unknown_driver_is_rejected() -> None:
+    with pytest.raises(WrenError, match="Unknown MySQL driver 'mysqldb'") as exc:
+        _typed_kwargs(driver="mysqldb")
+
+    assert exc.value.error_code == ErrorCode.INVALID_CONNECTION_INFO
+
+
+def test_missing_mysqlclient_names_the_extra(monkeypatch) -> None:
+    monkeypatch.setitem(sys.modules, "MySQLdb", None)
+
+    with pytest.raises(WrenError, match=r"wrenai\[mysqlclient\]") as exc:
+        mysql_connector._connect("mysqlclient", {})
+
+    assert exc.value.error_code == ErrorCode.INVALID_CONNECTION_INFO
+
+
+def test_mysqlclient_options_are_passed_through() -> None:
+    out = _typed_kwargs(
+        driver="mysqlclient",
+        password="pw",
+        sslMode="VERIFY_CA",
+        sslCA="/ca.pem",
+        kwargs={"compress": "1", "ssl_mode": "VERIFY_IDENTITY"},
+    )
+
+    assert out["password"] == "pw"
+    assert out["ssl"] == {"ca": "/ca.pem"}
+    assert out["ssl_mode"] == "VERIFY_IDENTITY"
+    assert out["compress"] == "1"
 
 
 # ── TLS options ───────────────────────────────────────────────────────────

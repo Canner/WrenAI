@@ -146,6 +146,14 @@ class MySqlConnectionInfo(BaseConnectionInfo):
     password: SecretStr | None = Field(default=None)
     ssl_mode: str | None = Field(alias="sslMode", default="ENABLED")
     ssl_ca: SecretStr | None = Field(alias="sslCA", default=None)
+    driver: str = Field(
+        default="pymysql",
+        description=(
+            "Python driver: `pymysql`, or `mysqlclient` (needs the "
+            "`wrenai[mysqlclient]` extra)."
+        ),
+        examples=["pymysql"],
+    )
     kwargs: dict[str, str] | None = Field(default=None)
 
 
@@ -155,6 +163,14 @@ class DorisConnectionInfo(BaseConnectionInfo):
     database: str = Field(examples=["default"])
     user: str = Field(examples=["root"])
     password: SecretStr | None = Field(default=None)
+    driver: str = Field(
+        default="pymysql",
+        description=(
+            "Python driver: `pymysql`, or `mysqlclient` (needs the "
+            "`wrenai[mysqlclient]` extra)."
+        ),
+        examples=["pymysql"],
+    )
     kwargs: dict[str, str] | None = Field(default=None)
 
 
