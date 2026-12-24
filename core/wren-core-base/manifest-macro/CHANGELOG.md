@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.1](https://github.com/Canner/WrenAI/compare/wren-manifest-macro-v0.9.0...wren-manifest-macro-v0.9.1) (2026-12-24)
+
+
+### Miscellaneous Chores
+
+* **wren-manifest-macro:** Synchronize wren-rust-core versions
+
 ## [0.9.0](https://github.com/Canner/WrenAI/compare/wren-manifest-macro-v0.5.2...wren-manifest-macro-v0.9.0) (2026-12-17)
 
 
