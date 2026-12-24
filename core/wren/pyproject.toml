@@ -62,11 +62,12 @@ spark = ["pyspark>=3.5"]
 athena = ["pyathena[pandas]>=3"]
 oracle = ["oracledb>=2"]
 pinot = ["httpx>=0.27"]
-memory = ["lancedb>=0.6", "sentence-transformers>=5.6.0"]
+# lancedb >=0.26: MemoryStore calls Connection.list_tables(), added there.
+memory = ["lancedb>=0.26", "sentence-transformers>=5.6.0"]
 # Alternative to `memory`, not an addition: same vectors, no torch. Deliberately
 # excluded from `all`, which installs the sentence-transformers backend.
 memory-onnx = [
-  "lancedb>=0.6",
+  "lancedb>=0.26",
   "onnxruntime>=1.17",
   "tokenizers>=0.15",
   # >=0.25: EntryNotFoundError / LocalEntryNotFoundError moved into
