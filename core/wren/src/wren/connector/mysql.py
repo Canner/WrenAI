@@ -14,6 +14,7 @@ from __future__ import annotations
 import configparser
 import json
 import ssl
+import sys
 from collections.abc import Mapping
 from contextlib import closing
 from decimal import Decimal as PyDecimal
@@ -807,6 +808,9 @@ def _mysql_ssl_kwargs(info) -> dict | None:
     return {}
 
 
+# The file PyMySQL reads when only ``read_default_group`` is given.
+_DEFAULT_OPTION_FILE = "c:\\my.ini" if sys.platform.startswith("win") else "/etc/my.cnf"
+
 _SSL_MODES = ("DISABLED", "PREFERRED", "REQUIRED", "VERIFY_CA", "VERIFY_IDENTITY")
 
 # Options handed to PyMySQL under their own name. PyMySQL's ``ssl_*`` options
@@ -870,7 +874,7 @@ def _to_pymysql_kwargs(options: dict, user_options: dict) -> dict:
         if alias in out:
             out[name] = out.pop(alias)
 
-    ssl_options = _driver_ssl_options(out)
+    ssl_options = _driver_ssl_options(out, explicit_mode="ssl_mode" in user_options)
 
     if "auth_plugin" in out:
         del out["auth_plugin"]
@@ -915,7 +919,7 @@ def _to_pymysql_kwargs(options: dict, user_options: dict) -> dict:
     return out
 
 
-def _driver_ssl_options(options: dict) -> dict:
+def _driver_ssl_options(options: dict, explicit_mode: bool) -> dict:
     """Pop ``ssl`` / ``ssl_mode`` from ``options`` and return PyMySQL's TLS kwargs.
 
     An empty result means PREFERRED, PyMySQL's default: use TLS when the server
@@ -936,8 +940,12 @@ def _driver_ssl_options(options: dict) -> dict:
             mode = "REQUIRED" if value else "DISABLED"
 
     file_options = _option_file_ssl(options)
-    if mode is None and "mode" in file_options:
-        mode = file_options["mode"].upper()
+    file_mode = file_options.get("mode", "").upper() or None
+    # A profile's default ``sslMode`` arrives here as REQUIRED. It must not turn
+    # off the certificate checks the option file asks for.
+    verified_by_file = file_mode in ("VERIFY_CA", "VERIFY_IDENTITY")
+    if mode is None or (mode == "REQUIRED" and verified_by_file and not explicit_mode):
+        mode = file_mode
     if mode is not None and mode not in _SSL_MODES:
         raise _invalid_option(
             f"Unknown ssl_mode {mode!r}; expected one of {', '.join(_SSL_MODES)}"
@@ -960,15 +968,15 @@ def _option_file_ssl(options: dict) -> dict[str, str]:
     an ``SSLContext``.
     """
     path, group = options.get("read_default_file"), options.get("read_default_group")
-    if not path:
+    if not (path or group):
         return {}
-    group = group or "client"
+    path, group = path or _DEFAULT_OPTION_FILE, group or "client"
     parser = _import_driver("pymysql.optionfile", "mysql").Parser()
     try:
         parser.read(Path(path).expanduser())
         return {
             name: parser.get(group, f"ssl-{name}")
-            for name in ("mode", "ca", "capath", "cert", "key", "cipher")
+            for name in ("mode", "ca", "capath", "cert", "key", "password", "cipher")
             if parser.has_option(group, f"ssl-{name}")
         }
     except (configparser.Error, TypeError, UnicodeDecodeError) as e:
@@ -993,7 +1001,9 @@ def _mysql_ssl_context(mode: str, material: Mapping) -> ssl.SSLContext:
         else:
             context.load_verify_locations(cafile=ca, capath=capath)
         if cert or key:
-            context.load_cert_chain(cert or key, key or cert)
+            # Without a password, OpenSSL would prompt for one on the terminal.
+            password = material.get("password", "")
+            context.load_cert_chain(cert or key, key or cert, password=password)
         if material.get("cipher"):
             context.set_ciphers(material["cipher"])
     except (OSError, ssl.SSLError) as e:

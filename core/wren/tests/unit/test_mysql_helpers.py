@@ -803,6 +803,94 @@ def test_option_file_supplies_ssl_mode_and_ca(tmp_path) -> None:
     assert disabled["ssl_disabled"] is True
 
 
+def test_option_file_verification_applies_to_default_profile_mode(tmp_path) -> None:
+    pytest.importorskip("pymysql")
+    import certifi  # noqa: PLC0415
+
+    cnf = tmp_path / "client.cnf"
+    cnf.write_text(f"[client]\nssl-mode=VERIFY_IDENTITY\nssl-ca={certifi.where()}\n")
+    file_option = {"read_default_file": str(cnf)}
+
+    out = _typed_kwargs(kwargs=file_option)
+    assert out["ssl"].verify_mode == ssl.CERT_REQUIRED
+    assert out["ssl"].check_hostname is True
+
+    explicit = _typed_kwargs(kwargs={**file_option, "ssl_mode": "REQUIRED"})
+    assert explicit["ssl"].verify_mode == ssl.CERT_NONE
+
+
+@pytest.mark.parametrize("mode", ["", "ssl-mode=DISABLED\n", "ssl-mode=PREFERRED\n"])
+def test_option_file_cannot_weaken_the_default_profile_mode(tmp_path, mode) -> None:
+    pytest.importorskip("pymysql")
+    cnf = tmp_path / "client.cnf"
+    cnf.write_text(f"[client]\n{mode}")
+
+    out = _typed_kwargs(kwargs={"read_default_file": str(cnf)})
+
+    assert isinstance(out["ssl"], ssl.SSLContext)
+    assert "ssl_disabled" not in out
+
+
+def test_option_group_alone_reads_the_default_file(monkeypatch, tmp_path) -> None:
+    pytest.importorskip("pymysql")
+    import certifi  # noqa: PLC0415
+
+    cnf = tmp_path / "my.cnf"
+    cnf.write_text(f"[wren]\nssl-mode=VERIFY_IDENTITY\nssl-ca={certifi.where()}\n")
+    monkeypatch.setattr(mysql_connector, "_DEFAULT_OPTION_FILE", str(cnf))
+
+    out = _url_kwargs("?read_default_group=wren")
+
+    assert out["ssl"].check_hostname is True
+
+
+def test_option_file_supplies_the_client_key_password(tmp_path) -> None:
+    pytest.importorskip("pymysql")
+    cert, key = _write_encrypted_client_cert(tmp_path, b"secret-pw")
+    cnf = tmp_path / "client.cnf"
+    settings = f"[client]\nssl-mode=REQUIRED\nssl-cert={cert}\nssl-key={key}\n"
+
+    cnf.write_text(settings + "ssl-password=secret-pw\n")
+    assert isinstance(_url_kwargs(f"?read_default_file={cnf}")["ssl"], ssl.SSLContext)
+
+    cnf.write_text(settings)
+    with pytest.raises(WrenError, match="Invalid MySQL SSL settings"):
+        _url_kwargs(f"?read_default_file={cnf}")
+
+
+def _write_encrypted_client_cert(directory, password: bytes) -> tuple:
+    from datetime import UTC, datetime, timedelta  # noqa: PLC0415
+
+    from cryptography import x509  # noqa: PLC0415
+    from cryptography.hazmat.primitives import hashes, serialization  # noqa: PLC0415
+    from cryptography.hazmat.primitives.asymmetric import ec  # noqa: PLC0415
+
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "client")])
+    now = datetime.now(UTC)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(private_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(days=1))
+        .not_valid_after(now + timedelta(days=1))
+        .sign(private_key, hashes.SHA256())
+    )
+    pem = serialization.Encoding.PEM
+    cert, key = directory / "client.pem", directory / "client.key"
+    cert.write_bytes(certificate.public_bytes(pem))
+    key.write_bytes(
+        private_key.private_bytes(
+            pem,
+            serialization.PrivateFormat.PKCS8,
+            serialization.BestAvailableEncryption(password),
+        )
+    )
+    return cert, key
+
+
 def test_option_file_without_ca_cannot_verify(tmp_path) -> None:
     pytest.importorskip("pymysql")
     cnf = tmp_path / "client.cnf"
