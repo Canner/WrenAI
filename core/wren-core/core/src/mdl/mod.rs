@@ -5901,6 +5901,44 @@ mod test {
         Ok(())
     }
 
+    /// A column declared `decimal(p, s)` is a decimal, so a calculated column can do
+    /// arithmetic over it. It used to fall back to `Utf8` and fail to plan.
+    #[tokio::test]
+    async fn test_calculated_column_over_parameterized_decimals() -> Result<()> {
+        let ctx = create_wren_ctx(None, None);
+        let manifest = ManifestBuilder::new()
+            .catalog("wren")
+            .schema("test")
+            .model(
+                ModelBuilder::new("item")
+                    .table_reference("item")
+                    .column(ColumnBuilder::new("id", "int").build())
+                    .column(ColumnBuilder::new("price", "decimal(12, 2)").build())
+                    .column(ColumnBuilder::new("freight", "numeric(12,2)").build())
+                    .column(
+                        ColumnBuilder::new_calculated("total", "decimal(13, 2)")
+                            .expression("price + freight")
+                            .build(),
+                    )
+                    .primary_key("id")
+                    .build(),
+            )
+            .data_source(DataSource::DuckDB)
+            .build();
+        let analyzed_mdl = Arc::new(AnalyzedWrenMDL::analyze(
+            manifest,
+            Arc::new(HashMap::default()),
+            Mode::Unparse,
+        )?);
+        let headers = Arc::new(HashMap::default());
+        let sql = "SELECT SUM(total) FROM item";
+        assert_snapshot!(
+            transform_sql_with_ctx(&ctx, Arc::clone(&analyzed_mdl), &[], Arc::clone(&headers), sql).await?,
+            @"SELECT sum(item.total) FROM (SELECT item.price + item.freight AS total FROM (SELECT __source.freight AS freight, __source.price AS price FROM item AS __source) AS item) AS item"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_disable_eliminate_cross_join() -> Result<()> {
         let ctx = create_wren_ctx(None, None);
