@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pyarrow as pa
@@ -26,6 +27,9 @@ _WREN_MEMORY_DIR = Path.home() / ".wren" / "memory"
 
 _SCHEMA_TABLE = "schema_items"
 _QUERY_TABLE = "query_history"
+# Keep recent snapshots available to readers opened before a replacement.
+# A later re-index removes expired versions; long-lived readers must reopen.
+_SCHEMA_VERSION_RETENTION = timedelta(minutes=5)
 
 # Extra token appended (space-separated, after the `source:` token) to a
 # query_history row's tags when it is written by sync_markdown_queries's own
@@ -238,13 +242,22 @@ class MemoryStore:
                 item["vector"] = vec
 
             if replace:
-                if table_exists:
-                    self._db.drop_table(_SCHEMA_TABLE)
-                self._db.create_table(
+                # Keep the live index available until the replacement is committed.
+                table = self._db.create_table(
                     _SCHEMA_TABLE,
                     items,
                     schema=self._schema_table_schema(),
+                    mode="overwrite",
                 )
+                if table_exists:
+                    try:
+                        table.optimize(cleanup_older_than=_SCHEMA_VERSION_RETENTION)
+                    except Exception as exc:
+                        # Publication succeeded; cleanup must not fail indexing.
+                        logging.getLogger(__name__).warning(
+                            "Schema index published, but old-version cleanup failed: %s",
+                            exc,
+                        )
             else:
                 if table_exists:
                     tbl = self._db.open_table(_SCHEMA_TABLE)
