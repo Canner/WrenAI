@@ -333,6 +333,108 @@ class TestConvertDbtTargetToWrenProfile:
         with pytest.raises(DbtLoadError, match="catalog"):
             convert_dbt_target_to_wren_profile(target)
 
+    def test_convert_mysql_profile_with_dbt_mysql_field_names(self, tmp_path):
+        # dbt-mysql's sample profile: ``server``, ``username`` and ``schema``.
+        project_dir, profiles_path = _write_basic_dbt_project(tmp_path)
+        profiles_path.write_text(
+            "jaffle_shop:\n"
+            "  target: dev\n"
+            "  outputs:\n"
+            "    dev:\n"
+            "      type: mysql\n"
+            "      server: mysql.example.com\n"
+            "      port: 3306\n"
+            "      schema: analytics\n"
+            "      username: etl\n"
+            "      password: secret\n"
+        )
+        target = resolve_dbt_target(project_dir, profiles_path=profiles_path)
+
+        profile = convert_dbt_target_to_wren_profile(target)
+
+        assert profile == {
+            "datasource": "mysql",
+            "host": "mysql.example.com",
+            "port": "3306",
+            "database": "analytics",
+            "user": "etl",
+            "password": "secret",
+        }
+
+    def test_convert_doris_profile_with_dbt_doris_field_names(self, tmp_path):
+        project_dir, profiles_path = _write_basic_dbt_project(tmp_path)
+        profiles_path.write_text(
+            "jaffle_shop:\n"
+            "  target: dev\n"
+            "  outputs:\n"
+            "    dev:\n"
+            "      type: doris\n"
+            "      host: doris.example.com\n"
+            "      port: 9030\n"
+            "      username: etl\n"
+            "      password: secret\n"
+            "      schema: analytics\n"
+        )
+        target = resolve_dbt_target(project_dir, profiles_path=profiles_path)
+
+        profile = convert_dbt_target_to_wren_profile(target)
+
+        assert profile == {
+            "datasource": "mysql",
+            "host": "doris.example.com",
+            "port": "9030",
+            "database": "analytics",
+            "user": "etl",
+            "password": "secret",
+        }
+
+    def test_convert_clickhouse_profile_reads_database_from_schema(self, tmp_path):
+        project_dir, profiles_path = _write_basic_dbt_project(tmp_path)
+        profiles_path.write_text(
+            "jaffle_shop:\n"
+            "  target: dev\n"
+            "  outputs:\n"
+            "    dev:\n"
+            "      type: clickhouse\n"
+            "      schema: analytics\n"
+            "      host: ch.example.com\n"
+            "      port: 8123\n"
+            "      user: etl\n"
+            "      password: secret\n"
+        )
+        target = resolve_dbt_target(project_dir, profiles_path=profiles_path)
+
+        profile = convert_dbt_target_to_wren_profile(target)
+
+        assert profile == {
+            "datasource": "clickhouse",
+            "host": "ch.example.com",
+            "port": "8123",
+            "database": "analytics",
+            "user": "etl",
+            "password": "secret",
+        }
+
+    def test_convert_mssql_profile_does_not_read_database_from_schema(self, tmp_path):
+        # On SQL Server ``schema`` is a schema inside ``database``, not the
+        # database itself.
+        project_dir, profiles_path = _write_basic_dbt_project(tmp_path)
+        profiles_path.write_text(
+            "jaffle_shop:\n"
+            "  target: dev\n"
+            "  outputs:\n"
+            "    dev:\n"
+            "      type: sqlserver\n"
+            "      server: mssql.example.com\n"
+            "      port: 1433\n"
+            "      schema: dbo\n"
+            "      user: etl\n"
+        )
+        target = resolve_dbt_target(project_dir, profiles_path=profiles_path)
+
+        with pytest.raises(DbtLoadError, match="dbname, database, catalog$"):
+            convert_dbt_target_to_wren_profile(target)
+
     def test_convert_databricks_profile_preserves_catalog(self, tmp_path):
         project_dir, profiles_path = _write_basic_dbt_project(tmp_path)
         profiles_path.write_text(

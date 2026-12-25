@@ -504,15 +504,21 @@ def convert_dbt_target_to_wren_profile(target: DbtTarget) -> dict[str, Any]:
         )
 
     if datasource in {"mysql", "redshift", "mssql", "clickhouse"}:
+        # dbt-mysql names the host ``server`` and the login ``username``;
+        # dbt-sqlserver accepts both spellings and dbt-doris (imported as
+        # mysql) uses ``username``. dbt-mysql, dbt-doris and dbt-clickhouse
+        # keep the database in ``schema`` and leave ``database`` out or equal
+        # to it.
+        database_fields = ["dbname", "database", "catalog"]
+        if datasource in {"mysql", "clickhouse"}:
+            database_fields.append("schema")
         return _build_wren_profile(
             datasource,
             {
-                "host": str(_require_output_field(output, "host")),
+                "host": str(_require_output_field(output, "host", "server")),
                 "port": str(_require_output_field(output, "port")),
-                "database": str(
-                    _require_output_field(output, "dbname", "database", "catalog")
-                ),
-                "user": str(_require_output_field(output, "user")),
+                "database": str(_require_output_field(output, *database_fields)),
+                "user": str(_require_output_field(output, "user", "username")),
                 "password": str(output["password"]) if output.get("password") else None,
             },
         )
