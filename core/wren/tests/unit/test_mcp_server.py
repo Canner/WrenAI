@@ -134,7 +134,7 @@ def test_list_stored_queries_fallback_applies_default_cap(tmp_path, monkeypatch)
     omits ``limit``; the fallback (taken on *any* MemoryStore error, not just a
     missing extra) must not return the whole corpus uncapped.
     """
-    import wren.mcp_server as mcp_mod
+    import wren.mcp_server as mcp_mod  # noqa: PLC0415
 
     ctx = _make_ctx(tmp_path)
     mcp = build_server(ctx)
@@ -162,7 +162,7 @@ def test_list_stored_queries_fallback_honours_explicit_limit(tmp_path, monkeypat
     Guards against "fix" that hard-caps the fallback at MAX_ROW_LIMIT and
     ignores the caller's smaller limit.
     """
-    import wren.mcp_server as mcp_mod
+    import wren.mcp_server as mcp_mod  # noqa: PLC0415
 
     ctx = _make_ctx(tmp_path)
     mcp = build_server(ctx)
@@ -563,7 +563,7 @@ def test_query_cube_order_by_bad_spec_is_readable():
 # ── serve mcp never reads files, strict or not ──────────────────────────────
 
 
-def _serve_tool(tmp_path, monkeypatch, name: str, *flags: str):
+def _serve_tool(tmp_path, monkeypatch, name: str, *flags: str, prepare=None):
     """Run ``wren serve mcp`` up to the transport and return one tool handler."""
     duckdb = pytest.importorskip("duckdb")
     import json  # noqa: PLC0415
@@ -608,15 +608,23 @@ def _serve_tool(tmp_path, monkeypatch, name: str, *flags: str):
     monkeypatch.setattr("wren.profile._WREN_HOME", home)
     monkeypatch.setattr("wren.profile._PROFILES_FILE", home / "profiles.yml")
 
+    if prepare:
+        prepare()
     captured = {}
     monkeypatch.setattr(
-        mcp_server, "run_server", lambda ctx, **_: captured.update(ctx=ctx)
+        mcp_server,
+        "run_server",
+        lambda ctx, **kwargs: captured.update(
+            ctx=ctx, extra=kwargs.get("extra_projects")
+        ),
     )
     result = CliRunner().invoke(
         app, ["serve", "mcp", "--project", str(project), "--quiet", *flags]
     )
     assert result.exit_code == 0, result.output
-    return _get_tool(build_server(captured["ctx"]), name)
+    return _get_tool(
+        build_server(captured["ctx"], extra_projects=captured["extra"]), name
+    )
 
 
 _FILE_READS = [
@@ -664,3 +672,219 @@ def test_serve_mcp_strict_refuses_tables_outside_the_mdl(tmp_path, monkeypatch):
     with pytest.raises(Exception, match="Qualified table name"):
         run_sql("SELECT * FROM t.other.orders")
     assert run_sql("SELECT * FROM orders")["rows"] == [{"o_orderkey": 1}]
+
+
+def test_project_routing_schema_and_dispatch(tmp_path):
+    import asyncio  # noqa: PLC0415
+
+    default = _make_ctx(tmp_path)
+    other = _make_ctx(tmp_path / "other")
+    single = build_server(default)
+    multi = build_server(default, extra_projects={"sales": other})
+    tools = {tool.name: tool for tool in asyncio.run(multi.list_tools())}
+    assert not {"store_query", "recall_queries", "list_stored_queries"} & tools.keys()
+    assert _get_tool(multi, "list_projects")() == {
+        "projects": ["default", "sales"],
+        "default": "default",
+    }
+    for tool in asyncio.run(single.list_tools()):
+        assert "project" not in tool.inputSchema["properties"]
+        if tool.name in tools:
+            assert (
+                tools[tool.name].inputSchema["properties"]["project"]["default"]
+                == "default"
+            )
+    asyncio.run(multi.call_tool("dry_run", {"project": "sales", "sql": "SELECT 1"}))
+    other.engine.dry_run.assert_called_once_with("SELECT 1")
+    with pytest.raises(ValueError, match="Unknown project"):
+        _get_tool(multi, "dry_run")("SELECT 2", project="../other")
+    default.engine.dry_run.assert_not_called()
+    asyncio.run(multi.call_tool("dry_run", {"sql": "SELECT 3"}))
+    default.engine.dry_run.assert_called_once_with("SELECT 3")
+
+
+def test_concurrent_cube_projects(tmp_path, monkeypatch):
+    import base64  # noqa: PLC0415
+    from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+    from threading import Barrier  # noqa: PLC0415
+
+    import wren_core  # noqa: PLC0415
+
+    barrier = Barrier(2)
+
+    def compile_cube(query, mdl):
+        barrier.wait(timeout=5)
+        return mdl
+
+    monkeypatch.setattr(wren_core, "cube_query_to_sql", compile_cube)
+    contexts = {name: _make_ctx(tmp_path / name) for name in ("sales", "finance")}
+    for name, ctx in contexts.items():
+        manifest = '{"name": "' + name + '"}'
+        ctx.engine.manifest_str = base64.b64encode(manifest.encode()).decode()
+        ctx.engine.query.return_value = pa.table({"amount": [1]})
+    mcp = build_server(
+        contexts["sales"], extra_projects={"finance": contexts["finance"]}
+    )
+    query = _get_tool(mcp, "query_cube")
+    with ThreadPoolExecutor(2) as pool:
+        calls = [
+            pool.submit(query, cube="orders", measures=["amount"], **kwargs)
+            for kwargs in ({}, {"project": "finance"})
+        ]
+        for call in calls:
+            call.result()
+    for name, ctx in contexts.items():
+        ctx.engine.query.assert_called_once_with('{"name": "' + name + '"}', None)
+
+
+def test_extra_project_cli(monkeypatch):
+    from typer.testing import CliRunner  # noqa: PLC0415
+
+    from wren import mcp_server, serve_cli  # noqa: PLC0415
+
+    load = Mock(side_effect=["main", "other"])
+    run = Mock()
+    monkeypatch.setattr(serve_cli, "_load_mcp_context", load)
+    monkeypatch.setattr(mcp_server, "run_server", run)
+    monkeypatch.setattr(serve_cli, "_required_project_profile", lambda path: "pinned")
+    args = ["mcp", "--project", "main", "--extra-project", "sales=other"]
+    runner = CliRunner()
+    for flags in (
+        ["--allow-write"],
+        ["--no-connect"],
+        ["--transport", "http"],
+        ["--extra-project", "sales=again"],
+        ["--extra-project", "default=bad"],
+    ):
+        assert runner.invoke(serve_cli.serve_app, args + flags).exit_code == 2
+    load.assert_not_called()
+    result = runner.invoke(serve_cli.serve_app, args)
+    assert result.exit_code == 0, result.output
+    load.assert_called_with(Path("other"), "pinned", False, False, False)
+    run.assert_called_once_with("main", extra_projects={"sales": "other"})
+
+
+def test_extra_project_uses_pinned_duckdb(tmp_path, monkeypatch):
+    import duckdb  # noqa: PLC0415
+
+    other = tmp_path / "finance"
+    (other / "target").mkdir(parents=True)
+    (other / "wren_project.yml").write_text("schema_version: 5\nprofile: finance\n")
+    db = tmp_path / "finance_db"
+    db.mkdir()
+    with duckdb.connect(str(db / "t.duckdb")) as con:
+        con.execute("CREATE TABLE orders AS SELECT 42 AS o_orderkey")
+
+    def prepare():
+        mdl = tmp_path / "project" / "target" / "mdl.json"
+        (other / "target" / "mdl.json").write_bytes(mdl.read_bytes())
+        with (tmp_path / "home" / "profiles.yml").open("a") as profiles:
+            profiles.write(
+                f"  finance:\n    datasource: duckdb\n    url: {db}\n    format: duckdb\n"
+            )
+
+    run = _serve_tool(
+        tmp_path,
+        monkeypatch,
+        "run_sql",
+        "--profile",
+        "local",
+        "--extra-project",
+        f"finance={other}",
+        prepare=prepare,
+    )
+    sql = "SELECT o_orderkey FROM orders"
+    assert run(sql, project="finance")["rows"] == [{"o_orderkey": 42}]
+    assert run(sql)["rows"] == [{"o_orderkey": 1}]
+
+
+def test_multi_project_rejects_http_before_build(tmp_path, monkeypatch):
+    from wren import mcp_server  # noqa: PLC0415
+
+    build = Mock()
+    monkeypatch.setattr(mcp_server, "build_server", build)
+    with pytest.raises(ValueError, match="stdio"):
+        mcp_server.run_server(
+            _make_ctx(tmp_path),
+            extra_projects={"other": _make_ctx(tmp_path / "other")},
+            transport="http",
+        )
+    build.assert_not_called()
+
+
+@pytest.mark.parametrize("missing", ["main", "other"])
+def test_multi_project_requires_explicit_profiles(tmp_path, monkeypatch, missing):
+    from typer.testing import CliRunner  # noqa: PLC0415
+
+    from wren import cli, mcp_server, profile, serve_cli  # noqa: PLC0415
+
+    for name in ("main", "other"):
+        root = tmp_path / name
+        (root / "target").mkdir(parents=True)
+        (root / "wren_project.yml").write_text("schema_version: 5\n")
+        (root / "target" / "mdl.json").write_text("{}")
+    build = Mock(side_effect=AssertionError("Unexpected fallback to active profile"))
+    monkeypatch.setattr(cli, "_build_engine", build)
+    monkeypatch.setattr(profile, "get_active_profile", build)
+    run = Mock()
+    monkeypatch.setattr(mcp_server, "run_server", run)
+    args = [
+        "mcp",
+        "--project",
+        str(tmp_path / "main"),
+        "--extra-project",
+        f"other={tmp_path / 'other'}",
+    ]
+    if missing == "other":
+        (tmp_path / "main" / "wren_project.yml").write_text("profile: sales\n")
+    result = CliRunner().invoke(serve_cli.serve_app, args)
+    assert result.exit_code == 2, result.output
+    assert "profile" in result.output
+    build.assert_not_called()
+    run.assert_not_called()
+
+
+def test_single_project_rejects_selector_before_fastmcp_filters_it(tmp_path):
+    import asyncio  # noqa: PLC0415
+
+    ctx = _make_ctx(tmp_path)
+    server = build_server(ctx)
+    with pytest.raises(ValueError, match="single-project"):
+        asyncio.run(
+            server.call_tool("dry_run", {"sql": "SELECT 1", "project": "finance"})
+        )
+    ctx.engine.dry_run.assert_not_called()
+
+
+def test_multiple_spark_projects_rejected(tmp_path):
+    from wren.model.data_source import DataSource  # noqa: PLC0415
+
+    first, second = _make_ctx(tmp_path), _make_ctx(tmp_path / "other")
+    first.engine.data_source = DataSource.spark
+    second.engine.data_source = DataSource.duckdb
+    build_server(first, extra_projects={"other": second})
+    second.engine.data_source = DataSource.spark
+    with pytest.raises(ValueError, match="Spark"):
+        build_server(first, extra_projects={"other": second})
+
+
+def test_multi_project_cube_uses_startup_manifest(tmp_path):
+    import base64  # noqa: PLC0415
+    import json  # noqa: PLC0415
+
+    from wren.context import build_json  # noqa: PLC0415
+
+    manifest = build_json(V5_GOLDEN)
+    other = _make_ctx(tmp_path / "other")
+    other.engine.manifest_str = base64.b64encode(json.dumps(manifest).encode()).decode()
+    server = build_server(_make_ctx(tmp_path), extra_projects={"other": other})
+    # The live project directory is unavailable after startup.
+    assert _get_tool(server, "get_mdl")(project="other") == manifest
+    result = _get_tool(server, "query_cube")(
+        project="other",
+        cube="order_metrics",
+        measures=["total_revenue"],
+        sql_only=True,
+        limit=5,
+    )
+    assert "LIMIT 5" in result["sql"].upper()
