@@ -8,6 +8,7 @@ has already verified the ``mcp`` extra is installed (see ``serve_cli.py``).
 
 from __future__ import annotations
 
+import base64
 import inspect
 import json
 from dataclasses import dataclass
@@ -20,6 +21,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
 from wren._json_values import normalize_value, unique_column_names
+from wren.model.data_source import DataSource
 
 DEFAULT_ROW_LIMIT = 1000
 MAX_ROW_LIMIT = 10000
@@ -111,6 +113,17 @@ class ProjectRegistry:
             raise ValueError(
                 "Multi-project mode requires connected, read-only contexts"
             )
+
+        # Spark Connect getOrCreate can reuse a session across endpoints.
+        if (
+            self.multi
+            and sum(
+                ctx.engine.data_source == DataSource.spark
+                for ctx in self.projects.values()
+            )
+            > 1
+        ):
+            raise ValueError("Only one Spark project per MCP server is supported")
 
     @property
     def multi(self) -> bool:
@@ -216,7 +229,12 @@ def _register_query_tools(mcp: FastMCP, registry: ProjectRegistry) -> None:
             if limit is not None and limit < 0:
                 raise ValueError(f"query_cube limit must be non-negative, got {limit}.")
 
-            mdl_json = json.dumps(context.build_json(ctx.project))
+            # Compile against the same startup manifest used by the selected engine.
+            mdl_json = (
+                base64.b64decode(ctx.engine.manifest_str).decode("utf-8")
+                if registry.multi
+                else json.dumps(context.build_json(ctx.project))
+            )
 
             def build_sql(row_limit: int | None) -> str:
                 """Build cube SQL with the caller-supplied row limit.
@@ -262,6 +280,8 @@ def _register_context_tools(mcp: FastMCP, registry: ProjectRegistry) -> None:
         """Return the full compiled MDL (models, relationships, cubes) as JSON."""
         from wren.context import build_json  # noqa: PLC0415
 
+        if registry.multi:
+            return json.loads(base64.b64decode(ctx.engine.manifest_str))
         return build_json(ctx.project)
 
     @registry.tool(
@@ -734,13 +754,20 @@ def _register_prompts(mcp: FastMCP, ctx: ServeContext) -> None:
         return _workflow_text(ctx, question)
 
 
+class _SingleProjectServer(FastMCP):
+    async def call_tool(self, name: str, arguments: dict[str, Any]):
+        # FastMCP drops undeclared arguments before the tool handler runs.
+        if arguments and "project" in arguments:
+            raise ValueError("A single-project server cannot honor a project selector")
+        return await super().call_tool(name, arguments)
+
+
 def build_server(
     ctx: ServeContext, *, extra_projects: dict[str, ServeContext] | None = None
 ) -> FastMCP:
     """Build and register all tools on a FastMCP server instance."""
-    mcp = FastMCP("wren")
-
     registry = ProjectRegistry(ctx, extra_projects)
+    mcp = FastMCP("wren") if registry.multi else _SingleProjectServer("wren")
     _register_query_tools(mcp, registry)
     _register_context_tools(mcp, registry)
     if registry.multi:

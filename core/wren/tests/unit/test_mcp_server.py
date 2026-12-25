@@ -704,23 +704,23 @@ def test_project_routing_schema_and_dispatch(tmp_path):
 
 
 def test_concurrent_cube_projects(tmp_path, monkeypatch):
+    import base64  # noqa: PLC0415
     from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
     from threading import Barrier  # noqa: PLC0415
 
     import wren_core  # noqa: PLC0415
 
-    from wren import context  # noqa: PLC0415
-
     barrier = Barrier(2)
 
-    def build_json(path):
+    def compile_cube(query, mdl):
         barrier.wait(timeout=5)
-        return {"name": path.name}
+        return mdl
 
-    monkeypatch.setattr(context, "build_json", build_json)
-    monkeypatch.setattr(wren_core, "cube_query_to_sql", lambda query, mdl: mdl)
+    monkeypatch.setattr(wren_core, "cube_query_to_sql", compile_cube)
     contexts = {name: _make_ctx(tmp_path / name) for name in ("sales", "finance")}
-    for ctx in contexts.values():
+    for name, ctx in contexts.items():
+        manifest = '{"name": "' + name + '"}'
+        ctx.engine.manifest_str = base64.b64encode(manifest.encode()).decode()
         ctx.engine.query.return_value = pa.table({"amount": [1]})
     mcp = build_server(
         contexts["sales"], extra_projects={"finance": contexts["finance"]}
@@ -842,3 +842,49 @@ def test_multi_project_requires_explicit_profiles(tmp_path, monkeypatch, missing
     assert "profile" in result.output
     build.assert_not_called()
     run.assert_not_called()
+
+
+def test_single_project_rejects_selector_before_fastmcp_filters_it(tmp_path):
+    import asyncio  # noqa: PLC0415
+
+    ctx = _make_ctx(tmp_path)
+    server = build_server(ctx)
+    with pytest.raises(ValueError, match="single-project"):
+        asyncio.run(
+            server.call_tool("dry_run", {"sql": "SELECT 1", "project": "finance"})
+        )
+    ctx.engine.dry_run.assert_not_called()
+
+
+def test_multiple_spark_projects_rejected(tmp_path):
+    from wren.model.data_source import DataSource  # noqa: PLC0415
+
+    first, second = _make_ctx(tmp_path), _make_ctx(tmp_path / "other")
+    first.engine.data_source = DataSource.spark
+    second.engine.data_source = DataSource.duckdb
+    build_server(first, extra_projects={"other": second})
+    second.engine.data_source = DataSource.spark
+    with pytest.raises(ValueError, match="Spark"):
+        build_server(first, extra_projects={"other": second})
+
+
+def test_multi_project_cube_uses_startup_manifest(tmp_path):
+    import base64  # noqa: PLC0415
+    import json  # noqa: PLC0415
+
+    from wren.context import build_json  # noqa: PLC0415
+
+    manifest = build_json(V5_GOLDEN)
+    other = _make_ctx(tmp_path / "other")
+    other.engine.manifest_str = base64.b64encode(json.dumps(manifest).encode()).decode()
+    server = build_server(_make_ctx(tmp_path), extra_projects={"other": other})
+    # The live project directory is unavailable after startup.
+    assert _get_tool(server, "get_mdl")(project="other") == manifest
+    result = _get_tool(server, "query_cube")(
+        project="other",
+        cube="order_metrics",
+        measures=["total_revenue"],
+        sql_only=True,
+        limit=5,
+    )
+    assert "LIMIT 5" in result["sql"].upper()
