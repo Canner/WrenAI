@@ -475,7 +475,9 @@ def convert_dbt_target_to_wren_profile(target: DbtTarget) -> dict[str, Any]:
                 "port": str(output.get("port", "5432")),
                 "database": str(_require_output_field(output, "dbname", "database")),
                 "user": str(_require_output_field(output, "user")),
-                "password": str(output["password"]) if output.get("password") else None,
+                # dbt-postgres accepts ``pass`` for the password, and the profile
+                # ``dbt init`` writes for it uses that name.
+                "password": _output_password(output, "pass"),
             },
         )
 
@@ -504,18 +506,27 @@ def convert_dbt_target_to_wren_profile(target: DbtTarget) -> dict[str, Any]:
         )
 
     if datasource in {"mysql", "redshift", "mssql", "clickhouse"}:
-        return _build_wren_profile(
-            datasource,
-            {
-                "host": str(_require_output_field(output, "host")),
-                "port": str(_require_output_field(output, "port")),
-                "database": str(
-                    _require_output_field(output, "dbname", "database", "catalog")
-                ),
-                "user": str(_require_output_field(output, "user")),
-                "password": str(output["password"]) if output.get("password") else None,
-            },
-        )
+        # dbt-mysql names the host ``server`` and the login ``username``;
+        # dbt-sqlserver accepts both spellings and dbt-doris (imported as
+        # mysql) uses ``username``. dbt-mysql, dbt-doris and dbt-clickhouse
+        # keep the database in ``schema`` and leave ``database`` out or equal
+        # to it.
+        database_fields = ["dbname", "database", "catalog"]
+        if datasource in {"mysql", "clickhouse"}:
+            database_fields.append("schema")
+        # dbt-redshift and dbt-sqlserver also accept ``pass`` for the password.
+        password_aliases = ("pass",) if datasource in {"redshift", "mssql"} else ()
+        payload = {
+            "host": str(_require_output_field(output, "host", "server")),
+            "port": str(_require_output_field(output, "port")),
+            "database": str(_require_output_field(output, *database_fields)),
+            "user": str(_require_output_field(output, "user", "username")),
+            "password": _output_password(output, *password_aliases),
+        }
+        if datasource == "clickhouse" and output.get("secure") is not None:
+            # dbt-clickhouse connects over TLS when ``secure`` is set
+            payload["secure"] = output["secure"]
+        return _build_wren_profile(datasource, payload)
 
     if datasource == "snowflake":
         return _build_wren_profile(
@@ -684,6 +695,15 @@ def _require_output_field(output: dict[str, Any], *keys: str) -> Any:
             return value
     names = ", ".join(keys)
     raise DbtLoadError(f"dbt target is missing required field(s): {names}")
+
+
+def _output_password(output: dict[str, Any], *aliases: str) -> str | None:
+    """Return ``password``, else the first set alias, as a string or None."""
+    for key in ("password", *aliases):
+        value = output.get(key)
+        if value:
+            return str(value)
+    return None
 
 
 def _filter_none(values: dict[str, Any]) -> dict[str, Any]:
