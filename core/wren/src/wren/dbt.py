@@ -475,7 +475,9 @@ def convert_dbt_target_to_wren_profile(target: DbtTarget) -> dict[str, Any]:
                 "port": str(output.get("port", "5432")),
                 "database": str(_require_output_field(output, "dbname", "database")),
                 "user": str(_require_output_field(output, "user")),
-                "password": str(output["password"]) if output.get("password") else None,
+                # dbt-postgres accepts ``pass`` for the password, and the profile
+                # ``dbt init`` writes for it uses that name.
+                "password": _output_password(output, "pass"),
             },
         )
 
@@ -512,6 +514,8 @@ def convert_dbt_target_to_wren_profile(target: DbtTarget) -> dict[str, Any]:
         database_fields = ["dbname", "database", "catalog"]
         if datasource in {"mysql", "clickhouse"}:
             database_fields.append("schema")
+        # dbt-redshift and dbt-sqlserver also accept ``pass`` for the password.
+        password_aliases = ("pass",) if datasource in {"redshift", "mssql"} else ()
         return _build_wren_profile(
             datasource,
             {
@@ -519,7 +523,7 @@ def convert_dbt_target_to_wren_profile(target: DbtTarget) -> dict[str, Any]:
                 "port": str(_require_output_field(output, "port")),
                 "database": str(_require_output_field(output, *database_fields)),
                 "user": str(_require_output_field(output, "user", "username")),
-                "password": str(output["password"]) if output.get("password") else None,
+                "password": _output_password(output, *password_aliases),
             },
         )
 
@@ -690,6 +694,15 @@ def _require_output_field(output: dict[str, Any], *keys: str) -> Any:
             return value
     names = ", ".join(keys)
     raise DbtLoadError(f"dbt target is missing required field(s): {names}")
+
+
+def _output_password(output: dict[str, Any], *aliases: str) -> str | None:
+    """Return ``password``, else the first set alias, as a string or None."""
+    for key in ("password", *aliases):
+        value = output.get(key)
+        if value:
+            return str(value)
+    return None
 
 
 def _filter_none(values: dict[str, Any]) -> dict[str, Any]:

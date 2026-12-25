@@ -435,6 +435,60 @@ class TestConvertDbtTargetToWrenProfile:
         with pytest.raises(DbtLoadError, match="dbname, database, catalog$"):
             convert_dbt_target_to_wren_profile(target)
 
+    @pytest.mark.parametrize(
+        ("adapter", "port", "database_line", "datasource"),
+        [
+            # dbt-postgres writes ``pass`` in the profile ``dbt init`` creates
+            ("postgres", 5432, "dbname: analytics", "postgres"),
+            ("redshift", 5439, "dbname: analytics", "redshift"),
+            ("sqlserver", 1433, "database: analytics", "mssql"),
+        ],
+    )
+    def test_convert_profile_reads_pass_alias(
+        self, tmp_path, adapter, port, database_line, datasource
+    ):
+        project_dir, profiles_path = _write_basic_dbt_project(tmp_path)
+        profiles_path.write_text(
+            "jaffle_shop:\n"
+            "  target: dev\n"
+            "  outputs:\n"
+            "    dev:\n"
+            f"      type: {adapter}\n"
+            "      host: db.example.com\n"
+            f"      port: {port}\n"
+            f"      {database_line}\n"
+            "      user: etl\n"
+            "      pass: secret\n"
+        )
+        target = resolve_dbt_target(project_dir, profiles_path=profiles_path)
+
+        profile = convert_dbt_target_to_wren_profile(target)
+
+        assert profile["datasource"] == datasource
+        assert profile["user"] == "etl"
+        assert profile["password"] == "secret"
+
+    def test_convert_profile_prefers_password_over_pass_alias(self, tmp_path):
+        project_dir, profiles_path = _write_basic_dbt_project(tmp_path)
+        profiles_path.write_text(
+            "jaffle_shop:\n"
+            "  target: dev\n"
+            "  outputs:\n"
+            "    dev:\n"
+            "      type: postgres\n"
+            "      host: localhost\n"
+            "      port: 5432\n"
+            "      dbname: analytics\n"
+            "      user: postgres\n"
+            "      password: from-password\n"
+            "      pass: from-pass\n"
+        )
+        target = resolve_dbt_target(project_dir, profiles_path=profiles_path)
+
+        profile = convert_dbt_target_to_wren_profile(target)
+
+        assert profile["password"] == "from-password"
+
     def test_convert_databricks_profile_preserves_catalog(self, tmp_path):
         project_dir, profiles_path = _write_basic_dbt_project(tmp_path)
         profiles_path.write_text(
