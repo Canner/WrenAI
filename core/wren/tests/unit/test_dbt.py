@@ -415,6 +415,36 @@ class TestConvertDbtTargetToWrenProfile:
             "password": "secret",
         }
 
+    def test_convert_clickhouse_profile_keeps_secure(self, tmp_path):
+        # A ClickHouse Cloud target: TLS on port 8443
+        project_dir, profiles_path = _write_basic_dbt_project(tmp_path)
+        profiles_path.write_text(
+            "jaffle_shop:\n"
+            "  target: dev\n"
+            "  outputs:\n"
+            "    dev:\n"
+            "      type: clickhouse\n"
+            "      schema: analytics\n"
+            "      host: abc.clickhouse.cloud\n"
+            "      port: 8443\n"
+            "      user: default\n"
+            "      password: secret\n"
+            "      secure: true\n"
+        )
+        target = resolve_dbt_target(project_dir, profiles_path=profiles_path)
+
+        profile = convert_dbt_target_to_wren_profile(target)
+
+        assert profile == {
+            "datasource": "clickhouse",
+            "host": "abc.clickhouse.cloud",
+            "port": "8443",
+            "database": "analytics",
+            "user": "default",
+            "password": "secret",
+            "secure": True,
+        }
+
     def test_convert_mssql_profile_does_not_read_database_from_schema(self, tmp_path):
         # On SQL Server ``schema`` is a schema inside ``database``, not the
         # database itself.

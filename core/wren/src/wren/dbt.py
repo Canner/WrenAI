@@ -516,16 +516,17 @@ def convert_dbt_target_to_wren_profile(target: DbtTarget) -> dict[str, Any]:
             database_fields.append("schema")
         # dbt-redshift and dbt-sqlserver also accept ``pass`` for the password.
         password_aliases = ("pass",) if datasource in {"redshift", "mssql"} else ()
-        return _build_wren_profile(
-            datasource,
-            {
-                "host": str(_require_output_field(output, "host", "server")),
-                "port": str(_require_output_field(output, "port")),
-                "database": str(_require_output_field(output, *database_fields)),
-                "user": str(_require_output_field(output, "user", "username")),
-                "password": _output_password(output, *password_aliases),
-            },
-        )
+        payload = {
+            "host": str(_require_output_field(output, "host", "server")),
+            "port": str(_require_output_field(output, "port")),
+            "database": str(_require_output_field(output, *database_fields)),
+            "user": str(_require_output_field(output, "user", "username")),
+            "password": _output_password(output, *password_aliases),
+        }
+        if datasource == "clickhouse" and output.get("secure") is not None:
+            # dbt-clickhouse connects over TLS when ``secure`` is set
+            payload["secure"] = output["secure"]
+        return _build_wren_profile(datasource, payload)
 
     if datasource == "snowflake":
         return _build_wren_profile(
