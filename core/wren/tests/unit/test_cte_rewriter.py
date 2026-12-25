@@ -1861,3 +1861,71 @@ class TestMixedSpellingBinding:
 
 def parse_one_from(sql: str) -> exp.Table:
     return sqlglot.parse_one(sql, dialect="postgres").find(exp.From).this
+
+
+# Mixed-case names that are not plain identifiers. sqlglot's schema leaves them
+# unfolded while the (unquoted) reference folds, so they used to never bind.
+_SYMBOL_COL_MANIFEST = {
+    "catalog": "wren",
+    "schema": "public",
+    "models": [
+        {
+            "name": "pallets",
+            "tableReference": {"schema": "main", "table": "pallets"},
+            "columns": [
+                {"name": "id", "type": "integer"},
+                {"name": "Pallet.No", "type": "varchar"},
+                {"name": "a|B", "type": "varchar"},
+                {"name": "a-B", "type": "varchar"},
+                {"name": "a B", "type": "varchar"},
+                {"name": "値|位置X1", "type": "varchar"},
+            ],
+        },
+        {
+            "name": "lots",
+            "tableReference": {"schema": "main", "table": "lots"},
+            "columns": [
+                {"name": "id", "type": "integer"},
+                {"name": "Pallet.No", "type": "varchar"},
+            ],
+        },
+    ],
+}
+
+
+class TestSymbolMixedCaseColumns:
+    @pytest.mark.parametrize(
+        "data_source", [DataSource.postgres, DataSource.snowflake, DataSource.oracle]
+    )
+    def test_unqualified_columns_bind_on_folding_dialects(self, data_source):
+        rw = _make_rewriter(_SYMBOL_COL_MANIFEST, data_source)
+        rw.session_context = _RecordingSessionContext(rw.session_context)
+        rw.rewrite(
+            'SELECT "Pallet.No", "a|B", "値|位置X1" FROM pallets '
+            'WHERE "a-B" = \'x\' ORDER BY "a B"'
+        )
+        assert rw.session_context.calls == [
+            'SELECT "pallets"."Pallet.No", "pallets"."a|B", "pallets"."値|位置X1", '
+            '"pallets"."a-B", "pallets"."a B" FROM "pallets"'
+        ]
+
+    @pytest.mark.parametrize(
+        "data_source", [DataSource.postgres, DataSource.snowflake, DataSource.oracle]
+    )
+    def test_ambiguous_hint_quotes_the_column(self, data_source):
+        """Each suggested qualification is one valid column that plans."""
+        dialect = get_sqlglot_dialect(data_source)
+        rw = _make_rewriter(_SYMBOL_COL_MANIFEST, data_source)
+        sql = 'SELECT "Pallet.No" FROM pallets p JOIN lots l ON p.id = l.id'
+        with pytest.raises(WrenError) as exc:
+            rw.rewrite(sql)
+        assert exc.value.error_code == ErrorCode.INVALID_SQL
+        hints = exc.value.message.split("Qualify it as one of: ")[1]
+        hints = hints.removesuffix(".").split(", ")
+        assert len(hints) == 2
+        for hint in hints:
+            column = sqlglot.parse_one(hint, dialect=dialect)
+            assert isinstance(column, sqlglot.exp.Column)
+            assert column.name == "Pallet.No"
+            out = rw.rewrite(sql.replace('"Pallet.No"', hint, 1))
+            assert _has_cte(out, "pallets", dialect=dialect)
