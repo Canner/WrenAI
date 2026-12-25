@@ -95,18 +95,20 @@ def load_query_pairs(project_path: Path) -> list[dict]:
 
 def _resolve_slug(base: str, nl: str, sql_dir: Path) -> str:
     """Deterministic slug; reuse the file for the same NL, suffix on collision."""
+    # Look at every file of this slug family before taking a free name: deleting
+    # a pair leaves a gap in the numbering, and the same NL may sit after it.
+    # If several files hold it, the last one is the one load_queries keeps.
+    family = re.compile(rf"{re.escape(base)}(-\d+)?")
+    for md in sorted(sql_dir.glob(f"{base}*.md"), reverse=True):
+        # Same NL → same logical pair → reuse (update in place).
+        if family.fullmatch(md.stem) and parse_query_markdown(md).get("nl") == nl:
+            return md.stem
     candidate = base
     n = 1
-    while True:
-        dest = sql_dir / f"{candidate}.md"
-        if not dest.exists():
-            return candidate
-        # Same NL → same logical pair → reuse (update in place).
-        existing = parse_query_markdown(dest).get("nl")
-        if existing == nl:
-            return candidate
+    while (sql_dir / f"{candidate}.md").exists():
         n += 1
         candidate = f"{base}-{n}"
+    return candidate
 
 
 def render_query_markdown(

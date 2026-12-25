@@ -98,6 +98,35 @@ def test_slug_collision_gets_suffix(tmp_path):
     assert len(list((tmp_path / "knowledge" / "sql").glob("*.md"))) == 2
 
 
+def test_same_nl_reuses_its_file_after_an_earlier_one_is_deleted(tmp_path):
+    """A gap in the numbering must not split one question over two files."""
+    write_query_markdown(tmp_path, "总收入是多少", "SELECT 1")
+    gap = write_query_markdown(tmp_path, "有多少客户", "SELECT 2")
+    stored = write_query_markdown(tmp_path, "有多少订单", "SELECT 3")
+    assert stored.name == "query-3.md"
+    gap.unlink()
+
+    assert write_query_markdown(tmp_path, "有多少订单", "SELECT 4") == stored
+    pairs = load_query_pairs(tmp_path)
+    assert [p["sql"] for p in pairs if p["nl"] == "有多少订单"] == ["SELECT 4"]
+    # A new question still takes the free name.
+    assert write_query_markdown(tmp_path, "退款是多少", "SELECT 5") == gap
+
+
+def test_update_reaches_the_pair_the_index_keeps_when_files_repeat_an_nl(tmp_path):
+    """Projects already split by the gap: the last file loaded is the one that counts."""
+    sql_dir = tmp_path / "knowledge" / "sql"
+    sql_dir.mkdir(parents=True)
+    for name in ("revenue-2.md", "revenue-3.md"):
+        (sql_dir / name).write_text("---\nnl: Revenue?\nsql: SELECT 1\n---\n")
+
+    write_query_markdown(tmp_path, "Revenue?", "SELECT 2")
+    assert {p["nl"]: p["sql"] for p in load_query_pairs(tmp_path)} == {
+        "Revenue?": "SELECT 2"
+    }
+    assert len(list(sql_dir.glob("*.md"))) == 2
+
+
 def test_parse_source_handles_null_tags():
     """A null/empty tags value must not crash export's source parsing."""
     from wren.memory.cli import _parse_source  # noqa: PLC0415
