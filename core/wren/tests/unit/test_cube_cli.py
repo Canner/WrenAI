@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from wren.cli import app
@@ -349,6 +350,23 @@ def test_cube_query_invalid_from_json(tmp_path):
     )
     assert result.exit_code == 1
     assert "invalid JSON" in result.output
+
+
+@pytest.mark.parametrize("contents", [None, b"\xff"], ids=["directory", "invalid-utf8"])
+def test_cube_query_unreadable_from_json(tmp_path, contents):
+    query_path = tmp_path / "query.json"
+    if contents is None:
+        query_path.mkdir()
+    else:
+        query_path.write_bytes(contents)
+
+    result = runner.invoke(
+        app, ["cube", "query", "--from", str(query_path), "--sql-only"]
+    )
+
+    assert result.exit_code == 1
+    assert f"cannot read CubeQuery file {query_path}" in result.stderr
+    assert isinstance(result.exception, SystemExit)
 
 
 def test_cube_query_from_json_not_object(tmp_path):
