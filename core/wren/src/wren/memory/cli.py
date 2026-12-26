@@ -193,12 +193,20 @@ def index(
         bool,
         typer.Option("--no-queries", help="Skip auto-loading project queries.yml."),
     ] = False,
+    full: Annotated[
+        bool,
+        typer.Option(
+            "--full",
+            help="Re-embed all schema items, seed queries, and knowledge/sql pairs instead of reusing unchanged entries.",
+        ),
+    ] = False,
 ) -> None:
     """Index the project for recall.
 
-    With the ``memory`` extra: builds the LanceDB semantic index (schema + seed
-    + knowledge/sql pairs). Without it: the grep backend reads knowledge/sql/*.md
-    directly, so there is nothing to build.
+    With the ``memory`` extra: builds or incrementally updates the LanceDB
+    semantic index (schema + seed + knowledge/sql pairs), reusing vectors for
+    unchanged entries unless ``--full`` is passed. Without it: the grep
+    backend reads knowledge/sql/*.md directly, so there is nothing to build.
     """
     from wren.memory.index_backend import resolve_backend  # noqa: PLC0415
 
@@ -251,13 +259,28 @@ def index(
     # Backend errors are RuntimeErrors, so they pass this branch untouched and
     # reach _MemoryGroup -- none of them is a manifest problem.
     try:
-        result = mem_store.index_schema(manifest, seed_queries=not no_seed)
+        result = mem_store.index_schema(manifest, seed_queries=not no_seed, full=full)
     except ValueError as e:
         typer.echo(f"Malformed manifest: {e}", err=True)
         raise typer.Exit(1) from e
+    stats = getattr(mem_store, "last_index_stats", None) or {}
+    schema_detail = (
+        f" ({stats['schema_embedded']} embedded, {stats['schema_reused']} unchanged)"
+        if stats.get("schema_reused")
+        else ""
+    )
+    seed_detail = (
+        f" ({stats['seed_embedded']} embedded, {stats['seed_reused']} unchanged)"
+        if result["seed_queries"] and stats.get("seed_reused")
+        else ""
+    )
     typer.echo(
-        f"Indexed {result['schema_items']} schema items"
-        + (f", {result['seed_queries']} seed queries" if result["seed_queries"] else "")
+        f"Indexed {result['schema_items']} schema items{schema_detail}"
+        + (
+            f", {result['seed_queries']} seed queries{seed_detail}"
+            if result["seed_queries"]
+            else ""
+        )
         + "."
     )
 
@@ -271,18 +294,18 @@ def index(
             project_path = discover_project_path(explicit=None)
 
             md_pairs = load_query_pairs(project_path)
-            res = mem_store.sync_markdown_queries(md_pairs)
-            if res["loaded"] or res["updated"] or res["forgotten"]:
-                typer.echo(
-                    f"Indexed {res['loaded'] + res['updated']} pair(s) from "
-                    f"knowledge/sql/."
-                    + (
-                        f" Forgot {res['forgotten']} stale pair(s)."
-                        if res["forgotten"]
-                        else ""
-                    ),
-                    err=True,
-                )
+            res = mem_store.sync_markdown_queries(md_pairs, full=full)
+            changed = res["loaded"] + res["updated"]
+            if changed or res["forgotten"]:
+                if changed:
+                    msg = f"Indexed {changed} pair(s) from knowledge/sql/."
+                    if res["forgotten"]:
+                        msg += f" Forgot {res['forgotten']} stale pair(s)."
+                else:
+                    msg = (
+                        f"Forgot {res['forgotten']} stale pair(s) from knowledge/sql/."
+                    )
+                typer.echo(msg, err=True)
 
             queries_file = project_path / "queries.yml"
             if queries_file.exists():

@@ -219,14 +219,19 @@ The default threshold (30,000 chars) can be overridden with `--threshold`.
 
 ### `wren memory index`
 
-Build the semantic index: schema items (models, columns, relationships, views) plus the
-NL→SQL pairs from `knowledge/sql/*.md` (re-running converges on the markdown). Requires the
-`memory` extra. Without it, the grep backend reads `knowledge/sql/` directly, so there is
-nothing to build and this command is a no-op.
+Build or incrementally update the semantic index: schema items (models, columns,
+relationships, views, cubes), seed queries, and NL→SQL pairs from `knowledge/sql/*.md`
+(re-running converges on the markdown). Unchanged entries reuse their stored vectors
+automatically; pass `--full` to force re-embedding everything. Replacement snapshots are
+published atomically so concurrent `fetch` and `recall` readers continue against the
+previous snapshot until the new one commits. Requires the `memory` extra. Without it, the
+grep backend reads `knowledge/sql/` directly, so there is nothing to build and this
+command is a no-op.
 
 ```bash
-wren memory index                          # uses ~/.wren/mdl.json
+wren memory index                          # incremental update (uses ~/.wren/mdl.json)
 wren memory index --mdl /path/to/mdl.json  # explicit MDL file
+wren memory index --full                   # force full re-embedding
 ```
 
 ### `wren memory watch`

@@ -804,6 +804,35 @@ class _FailingEmbedFn:
         raise RuntimeError("encode boom")
 
 
+class _RecordingEmbedFn:
+    """Deterministic stub embedder that records every embedded text."""
+
+    def __init__(self, dim: int = 8, tag: str = "v1"):
+        self.dim = dim
+        self.tag = tag
+        self.embedded_batches: list[list[str]] = []
+
+    @property
+    def embedded_texts(self) -> list[str]:
+        return [t for batch in self.embedded_batches for t in batch]
+
+    def _vec(self, text: str) -> list[float]:
+        import hashlib  # noqa: PLC0415
+
+        digest = hashlib.sha256(f"{self.tag}:{text}".encode("utf-8")).digest()
+        return [((digest[i] % 200) + 1) / 200.0 for i in range(self.dim)]
+
+    def compute_source_embeddings(self, texts):
+        batch = list(texts)
+        self.embedded_batches.append(batch)
+        return [self._vec(t) for t in batch]
+
+    def compute_query_embeddings(self, query):
+        if isinstance(query, str):
+            return [self._vec(query)]
+        return [self._vec(q) for q in query]
+
+
 @pytest.mark.unit
 class TestSchemaReplacement:
     @pytest.fixture
@@ -936,6 +965,770 @@ class TestSchemaReplacement:
 
         assert result == {"schema_items": 0, "seed_queries": 0}
         assert store.get_context(_MANIFEST, "orders", threshold=0)["results"] == []
+
+
+def _make_recording_store(tmp_path, monkeypatch, model_name: str = "model-a"):
+    pytest.importorskip("lancedb", reason="wren[memory] extras not installed")
+    from wren.memory.store import MemoryStore  # noqa: PLC0415
+
+    embed = _RecordingEmbedFn(dim=8, tag=model_name)
+    monkeypatch.setattr("wren.memory.store.get_embedding_function", lambda _name: embed)
+    store = MemoryStore(path=tmp_path, model_name=model_name)
+    return store, embed, tmp_path
+
+
+@pytest.mark.unit
+class TestIncrementalSchemaIndex:
+    @pytest.fixture
+    def env(self, tmp_path, monkeypatch):
+        return _make_recording_store(tmp_path, monkeypatch)
+
+    def test_unchanged_manifest_skips_embedding_and_rewrite(self, env, monkeypatch):
+        from wren.memory.store import MemoryStore  # noqa: PLC0415
+
+        store, embed, tmp_path = env
+        store.index_schema(_MANIFEST, seed_queries=False)
+        assert len(embed.embedded_texts) == 11
+        assert store.last_index_stats["schema_embedded"] == 11
+        assert store.last_index_stats["schema_reused"] == 0
+
+        embed.embedded_batches.clear()
+        writes = []
+        orig_create = store._db.create_table
+
+        def spy_create(*args, **kwargs):
+            writes.append(args)
+            return orig_create(*args, **kwargs)
+
+        monkeypatch.setattr(store._db, "create_table", spy_create)
+        result = store.index_schema(_MANIFEST, seed_queries=False)
+
+        assert result == {"schema_items": 11, "seed_queries": 0}
+        assert embed.embedded_texts == []
+        assert writes == []
+        assert store.last_index_stats["schema_embedded"] == 0
+        assert store.last_index_stats["schema_reused"] == 11
+        assert store.schema_is_current(_MANIFEST)
+
+        # A fresh store instance must not even construct the embedding function
+        # when the manifest is already up to date.
+        monkeypatch.setattr(
+            "wren.memory.store.get_embedding_function", _raise_assertion
+        )
+        fresh = MemoryStore(path=tmp_path, model_name="model-a")
+        assert fresh.index_schema(_MANIFEST, seed_queries=False) == {
+            "schema_items": 11,
+            "seed_queries": 0,
+        }
+
+    def test_single_column_description_edit_embeds_only_that_column(self, env):
+        import copy  # noqa: PLC0415
+
+        store, embed, _ = env
+        store.index_schema(_MANIFEST, seed_queries=False)
+        before_df = store._db.open_table("schema_items").to_pandas()
+        before_by_key = {
+            (r["item_type"], r["model_name"], r["item_name"]): (
+                list(r["vector"]),
+                r["indexed_at"],
+            )
+            for _, r in before_df.iterrows()
+        }
+
+        embed.embedded_batches.clear()
+        edited = copy.deepcopy(_MANIFEST)
+        edited["models"][0]["columns"][1]["properties"] = {
+            "description": "Foreign key linking an order to its customer"
+        }
+
+        result = store.index_schema(edited, seed_queries=False)
+        assert result == {"schema_items": 11, "seed_queries": 0}
+        assert len(embed.embedded_texts) == 1
+        assert "o_custkey" in embed.embedded_texts[0]
+        assert "Foreign key linking an order to its customer" in embed.embedded_texts[0]
+        assert store.last_index_stats["schema_embedded"] == 1
+        assert store.last_index_stats["schema_reused"] == 10
+
+        assert store.schema_is_current(edited)
+        assert store.get_context(_MANIFEST, "orders", threshold=0)["results"] == []
+        assert store.get_context(edited, "orders", threshold=0)["results"]
+
+        after_df = store._db.open_table("schema_items").to_pandas()
+        for _, r in after_df.iterrows():
+            key = (r["item_type"], r["model_name"], r["item_name"])
+            old_vec, old_ts = before_by_key[key]
+            if key == ("column", "orders", "o_custkey"):
+                assert list(r["vector"]) == pytest.approx(embed._vec(r["text"]))
+                assert list(r["vector"]) != pytest.approx(old_vec)
+            else:
+                assert list(r["vector"]) == pytest.approx(old_vec)
+                assert r["indexed_at"] == old_ts
+
+    def test_removed_model_skips_embedding_and_drops_stale_rows(self, env, monkeypatch):
+        import copy  # noqa: PLC0415
+
+        from wren.memory.store import MemoryStore  # noqa: PLC0415
+
+        store, _, tmp_path = env
+        store.index_schema(_MANIFEST, seed_queries=False)
+
+        smaller = copy.deepcopy(_MANIFEST)
+        smaller["models"] = [m for m in smaller["models"] if m["name"] != "customer"]
+        smaller["relationships"] = []
+
+        monkeypatch.setattr(
+            "wren.memory.store.get_embedding_function", _raise_assertion
+        )
+        fresh = MemoryStore(path=tmp_path, model_name="model-a")
+        result = fresh.index_schema(smaller, seed_queries=False)
+
+        assert result == {"schema_items": 7, "seed_queries": 0}
+        assert fresh.last_index_stats["schema_embedded"] == 0
+        assert fresh.last_index_stats["schema_reused"] == 7
+        assert fresh.schema_is_current(smaller)
+        df = fresh._db.open_table("schema_items").to_pandas()
+        assert len(df) == 7
+        assert "customer" not in set(df["model_name"])
+
+    def test_metadata_only_change_without_text_change_updates_without_reembedding(
+        self, env
+    ):
+        import copy  # noqa: PLC0415
+
+        store, embed, _ = env
+        long_prefix = "SELECT " + ("x, " * 90)
+        manifest_v1 = copy.deepcopy(_MANIFEST)
+        manifest_v1["views"][0]["statement"] = long_prefix + "FROM orders_v1"
+        store.index_schema(manifest_v1, seed_queries=False)
+
+        embed.embedded_batches.clear()
+        manifest_v2 = copy.deepcopy(manifest_v1)
+        # Difference past char 200: truncated `text` stays identical, `expression` changes.
+        manifest_v2["views"][0]["statement"] = long_prefix + "FROM orders_v2"
+
+        result = store.index_schema(manifest_v2, seed_queries=False)
+        assert result == {"schema_items": 11, "seed_queries": 0}
+        assert embed.embedded_texts == []
+        assert store.schema_is_current(manifest_v2)
+
+        df = store._db.open_table("schema_items").to_pandas()
+        view_row = df[df["item_type"] == "view"].iloc[0]
+        assert view_row["expression"].endswith("FROM orders_v2")
+
+    def test_full_flag_forces_reembedding_all_items(self, env):
+        store, embed, _ = env
+        store.index_schema(_MANIFEST, seed_queries=False)
+        embed.embedded_batches.clear()
+
+        result = store.index_schema(_MANIFEST, seed_queries=False, full=True)
+        assert result == {"schema_items": 11, "seed_queries": 0}
+        assert len(embed.embedded_texts) == 11
+        assert store.last_index_stats["schema_embedded"] == 11
+        assert store.last_index_stats["schema_reused"] == 0
+        assert store.schema_is_current(_MANIFEST)
+
+    def test_model_change_forces_full_reembedding(self, env, monkeypatch):
+        from wren.memory.store import MemoryStore  # noqa: PLC0415
+
+        store_a, embed_a, tmp_path = env
+        store_a.index_schema(_MANIFEST, seed_queries=False)
+        assert len(embed_a.embedded_texts) == 11
+
+        embed_b = _RecordingEmbedFn(dim=8, tag="model-b")
+        monkeypatch.setattr(
+            "wren.memory.store.get_embedding_function", lambda _name: embed_b
+        )
+        store_b = MemoryStore(path=tmp_path, model_name="model-b")
+        store_b.index_schema(_MANIFEST, seed_queries=False)
+
+        assert len(embed_b.embedded_texts) == 11
+        df = store_b._db.open_table("schema_items").to_pandas()
+        for _, r in df.iterrows():
+            assert list(r["vector"]) == pytest.approx(embed_b._vec(r["text"]))
+
+        # Subsequent run with model-b is incremental again.
+        embed_b.embedded_batches.clear()
+        store_b.index_schema(_MANIFEST, seed_queries=False)
+        assert embed_b.embedded_texts == []
+
+    def test_legacy_table_without_model_metadata_rebuilds_once_then_reuses(
+        self, tmp_path, monkeypatch
+    ):
+        pytest.importorskip("lancedb", reason="wren[memory] extras not installed")
+        from wren.memory.schema_indexer import extract_schema_items  # noqa: PLC0415
+        from wren.memory.store import (  # noqa: PLC0415
+            MemoryStore,
+            _schema_items_arrow_schema,
+        )
+
+        embed = _RecordingEmbedFn(dim=8, tag="new-model")
+        monkeypatch.setattr(
+            "wren.memory.store.get_embedding_function", lambda _name: embed
+        )
+        store = MemoryStore(path=tmp_path, model_name="new-model")
+        # Create a legacy table with no wren_embedding_model schema metadata.
+        legacy_items = extract_schema_items(_MANIFEST)
+        for item in legacy_items:
+            item["vector"] = [0.99] * 8
+        store._db.create_table(
+            "schema_items",
+            legacy_items,
+            schema=_schema_items_arrow_schema(dim=8),
+        )
+
+        store.index_schema(_MANIFEST, seed_queries=False)
+        assert len(embed.embedded_texts) == 11
+
+        embed.embedded_batches.clear()
+        store.index_schema(_MANIFEST, seed_queries=False)
+        assert embed.embedded_texts == []
+
+    def test_externally_deleted_row_is_repaired_incrementally(self, env):
+        store, embed, _ = env
+        store.index_schema(_MANIFEST, seed_queries=False)
+        store._db.open_table("schema_items").delete("item_name = 'c_name'")
+        assert store.status()["tables"]["schema_items"] == 10
+
+        embed.embedded_batches.clear()
+        result = store.index_schema(_MANIFEST, seed_queries=False)
+        assert result == {"schema_items": 11, "seed_queries": 0}
+        assert len(embed.embedded_texts) == 1
+        assert "c_name" in embed.embedded_texts[0]
+        assert store.status()["tables"]["schema_items"] == 11
+
+    def test_embed_failure_during_incremental_update_preserves_live_index(
+        self, env, monkeypatch
+    ):
+        import copy  # noqa: PLC0415
+
+        store, _, _ = env
+        store.index_schema(_MANIFEST, seed_queries=False)
+
+        edited = copy.deepcopy(_MANIFEST)
+        edited["models"][0]["columns"][1]["properties"] = {"description": "changed"}
+        monkeypatch.setattr(store, "_embed_fn_cached", _FailingEmbedFn())
+
+        with pytest.raises(RuntimeError, match="encode boom"):
+            store.index_schema(edited, seed_queries=False)
+
+        monkeypatch.setattr(store, "_embed_fn_cached", None)
+        assert store.schema_is_current(_MANIFEST)
+        assert store.get_context(_MANIFEST, "orders", threshold=0)["results"]
+
+    def test_reader_sees_complete_previous_schema_until_incremental_commit(
+        self, env, monkeypatch
+    ):
+        import copy  # noqa: PLC0415
+
+        from wren.memory.store import MemoryStore  # noqa: PLC0415
+
+        store, _, tmp_path = env
+        store.index_schema(_MANIFEST, seed_queries=False)
+        reader = MemoryStore(path=tmp_path, model_name="model-a")
+
+        edited = copy.deepcopy(_MANIFEST)
+        edited["models"][0]["columns"][1]["properties"] = {"description": "updated"}
+
+        orig_create = store._db.create_table
+        observed_counts: list[int] = []
+
+        def spy_create(*args, **kwargs):
+            tbl = reader._db.open_table("schema_items")
+            observed_counts.append(tbl.count_rows())
+            assert reader.schema_is_current(_MANIFEST)
+            return orig_create(*args, **kwargs)
+
+        monkeypatch.setattr(store._db, "create_table", spy_create)
+        store.index_schema(edited, seed_queries=False)
+
+        assert observed_counts == [11]
+        assert reader.schema_is_current(edited)
+        assert reader._db.open_table("schema_items").count_rows() == 11
+
+    def test_append_with_different_model_invalidates_incremental_reuse(
+        self, env, monkeypatch
+    ):
+        from wren.memory.store import MemoryStore  # noqa: PLC0415
+
+        store_a, embed_a, tmp_path = env
+        store_a.index_schema(_MANIFEST, seed_queries=False)
+
+        embed_b = _RecordingEmbedFn(dim=8, tag="model-b")
+        monkeypatch.setattr(
+            "wren.memory.store.get_embedding_function", lambda _name: embed_b
+        )
+        store_b = MemoryStore(path=tmp_path, model_name="model-b")
+        store_b.index_schema(
+            {**_MANIFEST, "catalog": "other"}, replace=False, seed_queries=False
+        )
+
+        # Model-A must now rebuild rather than silently reusing mixed-model rows.
+        embed_a.embedded_batches.clear()
+        monkeypatch.setattr(
+            "wren.memory.store.get_embedding_function", lambda _name: embed_a
+        )
+        store_a.index_schema(_MANIFEST, seed_queries=False)
+        assert len(embed_a.embedded_texts) == 11
+
+
+@pytest.mark.unit
+class TestIncrementalQueryHistory:
+    @pytest.fixture
+    def env(self, tmp_path, monkeypatch):
+        return _make_recording_store(tmp_path, monkeypatch)
+
+    def test_unchanged_seed_queries_skip_embedding_and_rewrite(self, env, monkeypatch):
+        store, embed, _ = env
+        first = store.index_schema(_MANIFEST, seed_queries=True)
+        seed_count = first["seed_queries"]
+        assert seed_count > 0
+        assert store.last_index_stats["seed_embedded"] == seed_count
+        assert store.last_index_stats["seed_reused"] == 0
+
+        embed.embedded_batches.clear()
+        writes = []
+        orig_create = store._db.create_table
+
+        def spy_create(*args, **kwargs):
+            writes.append(args)
+            return orig_create(*args, **kwargs)
+
+        monkeypatch.setattr(store._db, "create_table", spy_create)
+        second = store.index_schema(_MANIFEST, seed_queries=True)
+
+        assert second == first
+        assert embed.embedded_texts == []
+        assert writes == []
+        assert store.last_index_stats["seed_embedded"] == 0
+        assert store.last_index_stats["seed_reused"] == seed_count
+
+    def test_added_model_embeds_only_new_seeds_and_preserves_live_recall(
+        self, env, monkeypatch
+    ):
+        import copy  # noqa: PLC0415
+
+        from wren.memory.seed_queries import SEED_TAG  # noqa: PLC0415
+        from wren.memory.store import MemoryStore  # noqa: PLC0415
+
+        store, embed, tmp_path = env
+        first = store.index_schema(_MANIFEST, seed_queries=True)
+        store.store_query(nl_query="custom user query", sql_query="SELECT 42")
+
+        reader = MemoryStore(path=tmp_path, model_name="model-a")
+        embed.embedded_batches.clear()
+
+        expanded = copy.deepcopy(_MANIFEST)
+        expanded["models"].append(
+            {
+                "name": "payments",
+                "columns": [
+                    {"name": "p_id", "type": "integer", "isPrimaryKey": True},
+                    {"name": "p_amount", "type": "double"},
+                ],
+            }
+        )
+
+        orig_create = store._db.create_table
+        recalled_during_publish = []
+
+        def spy_create(name, *args, **kwargs):
+            if name == "query_history":
+                recalled = reader.recall_queries("orders", limit=20)
+                recalled_during_publish.append(
+                    [r["nl_query"] for r in recalled if r.get("tags") == SEED_TAG]
+                )
+            return orig_create(name, *args, **kwargs)
+
+        monkeypatch.setattr(store._db, "create_table", spy_create)
+        second = store.index_schema(expanded, seed_queries=True)
+
+        # Only the new payments model's seeds (2) should be embedded.
+        assert store.last_index_stats["seed_reused"] == first["seed_queries"]
+        assert (
+            store.last_index_stats["seed_embedded"]
+            == second["seed_queries"] - first["seed_queries"]
+        )
+        assert store.last_index_stats["seed_embedded"] > 0
+        # Readers never saw seeds vanish mid-update.
+        assert recalled_during_publish
+        assert len(recalled_during_publish[0]) == first["seed_queries"]
+        # User query survived intact.
+        rows, _ = reader.list_queries(limit=100)
+        assert any(r["nl_query"] == "custom user query" for r in rows)
+
+    def test_removed_model_drops_seeds_without_embedding(self, env, monkeypatch):
+        import copy  # noqa: PLC0415
+
+        from wren.memory.store import MemoryStore  # noqa: PLC0415
+
+        store, _, tmp_path = env
+        first = store.index_schema(_MANIFEST, seed_queries=True)
+        store.store_query(nl_query="keep me", sql_query="SELECT 1")
+
+        smaller = copy.deepcopy(_MANIFEST)
+        smaller["models"] = [m for m in smaller["models"] if m["name"] != "customer"]
+        smaller["relationships"] = []
+
+        monkeypatch.setattr(
+            "wren.memory.store.get_embedding_function", _raise_assertion
+        )
+        fresh = MemoryStore(path=tmp_path, model_name="model-a")
+        second = fresh.index_schema(smaller, seed_queries=True)
+
+        assert second["seed_queries"] < first["seed_queries"]
+        assert fresh.last_index_stats["seed_embedded"] == 0
+        assert fresh.last_index_stats["seed_reused"] == second["seed_queries"]
+        rows, _ = fresh.list_queries(limit=100)
+        nls = {r["nl_query"] for r in rows}
+        assert "keep me" in nls
+        assert all("customer" not in nl for nl in nls)
+
+    def test_full_flag_forces_reembedding_seeds(self, env):
+        store, embed, _ = env
+        first = store.index_schema(_MANIFEST, seed_queries=True)
+        embed.embedded_batches.clear()
+
+        second = store.index_schema(_MANIFEST, seed_queries=True, full=True)
+        assert second == first
+        assert store.last_index_stats["seed_embedded"] == first["seed_queries"]
+        assert store.last_index_stats["seed_reused"] == 0
+
+    def test_unchanged_markdown_sync_skips_embedding_and_rewrite(
+        self, env, monkeypatch
+    ):
+        store, embed, _ = env
+        pairs = [
+            {"nl": "Total revenue", "sql": "SELECT SUM(amount) FROM o"},
+            {"nl": "Count orders", "sql": "SELECT COUNT(*) FROM o"},
+        ]
+        first = store.sync_markdown_queries(pairs)
+        assert first == {"loaded": 2, "skipped": 0, "updated": 0, "forgotten": 0}
+        assert len(embed.embedded_texts) == 2
+
+        embed.embedded_batches.clear()
+        writes = []
+        orig_create = store._db.create_table
+
+        def spy_create(*args, **kwargs):
+            writes.append(args)
+            return orig_create(*args, **kwargs)
+
+        monkeypatch.setattr(store._db, "create_table", spy_create)
+        second = store.sync_markdown_queries(pairs)
+
+        assert second == {"loaded": 0, "skipped": 2, "updated": 0, "forgotten": 0}
+        assert embed.embedded_texts == []
+        assert writes == []
+
+    def test_edited_markdown_pair_embeds_only_changed_and_keeps_recall_live(
+        self, env, monkeypatch
+    ):
+        from wren.memory.store import MemoryStore  # noqa: PLC0415
+
+        store, embed, tmp_path = env
+        pairs_v1 = [
+            {"nl": "Total revenue", "sql": "SELECT SUM(amount) FROM o"},
+            {"nl": "Count orders", "sql": "SELECT COUNT(*) FROM o"},
+        ]
+        store.sync_markdown_queries(pairs_v1)
+        reader = MemoryStore(path=tmp_path, model_name="model-a")
+        embed.embedded_batches.clear()
+
+        pairs_v2 = [
+            {"nl": "Total revenue", "sql": "SELECT SUM(net_amount) FROM o"},
+            {"nl": "Count orders", "sql": "SELECT COUNT(*) FROM o"},
+        ]
+        orig_create = store._db.create_table
+        seen_during_publish = []
+
+        def spy_create(name, *args, **kwargs):
+            if name == "query_history":
+                seen_during_publish.append(
+                    {
+                        r["nl_query"]: r["sql_query"]
+                        for r in reader.recall_queries("revenue", limit=10)
+                    }
+                )
+            return orig_create(name, *args, **kwargs)
+
+        monkeypatch.setattr(store._db, "create_table", spy_create)
+        result = store.sync_markdown_queries(pairs_v2)
+
+        assert result == {"loaded": 0, "skipped": 1, "updated": 1, "forgotten": 0}
+        assert embed.embedded_texts == ["Total revenue"]
+        assert seen_during_publish == [
+            {
+                "Total revenue": "SELECT SUM(amount) FROM o",
+                "Count orders": "SELECT COUNT(*) FROM o",
+            }
+        ]
+        after = {
+            r["nl_query"]: r["sql_query"]
+            for r in reader.recall_queries("revenue", limit=10)
+        }
+        assert after == {
+            "Total revenue": "SELECT SUM(net_amount) FROM o",
+            "Count orders": "SELECT COUNT(*) FROM o",
+        }
+
+    def test_deleted_markdown_pair_forgets_without_embedding_and_keeps_recall_live(
+        self, env, monkeypatch
+    ):
+        from wren.memory.store import MemoryStore  # noqa: PLC0415
+
+        store, _, tmp_path = env
+        pairs = [
+            {"nl": "Total revenue", "sql": "SELECT SUM(amount) FROM o"},
+            {"nl": "Count orders", "sql": "SELECT COUNT(*) FROM o"},
+        ]
+        store.sync_markdown_queries(pairs)
+
+        reader = MemoryStore(path=tmp_path, model_name="model-a")
+        monkeypatch.setattr(
+            "wren.memory.store.get_embedding_function", _raise_assertion
+        )
+        fresh = MemoryStore(path=tmp_path, model_name="model-a")
+        orig_create = fresh._db.create_table
+        seen_during_publish = []
+
+        def spy_create(name, *args, **kwargs):
+            if name == "query_history":
+                seen_during_publish.append(reader.list_queries(limit=10)[1])
+            return orig_create(name, *args, **kwargs)
+
+        monkeypatch.setattr(fresh._db, "create_table", spy_create)
+        result = fresh.sync_markdown_queries([pairs[0]])
+
+        assert result == {"loaded": 0, "skipped": 1, "updated": 0, "forgotten": 1}
+        assert seen_during_publish == [2]
+        rows, total = reader.list_queries(limit=10)
+        assert total == 1
+        assert rows[0]["nl_query"] == "Total revenue"
+
+    def test_model_swap_reembeds_both_seeds_and_markdown_independently(
+        self, env, monkeypatch
+    ):
+        from wren.memory.store import MemoryStore  # noqa: PLC0415
+
+        store_a, _, tmp_path = env
+        md_pairs = [{"nl": "Total revenue", "sql": "SELECT SUM(amount) FROM o"}]
+        store_a.index_schema(_MANIFEST, seed_queries=True)
+        store_a.sync_markdown_queries(md_pairs)
+
+        # Swap to a different model of the same dimension and run the exact
+        # sequence that `wren memory index` runs: index_schema -> sync_markdown_queries.
+        embed_b = _RecordingEmbedFn(dim=8, tag="model-b")
+        monkeypatch.setattr(
+            "wren.memory.store.get_embedding_function", lambda _name: embed_b
+        )
+        store_b = MemoryStore(path=tmp_path, model_name="model-b")
+        seeds_res = store_b.index_schema(_MANIFEST, seed_queries=True)
+        assert store_b.last_index_stats["seed_embedded"] == seeds_res["seed_queries"]
+
+        embed_b.embedded_batches.clear()
+        md_res = store_b.sync_markdown_queries(md_pairs)
+        assert md_res == {"loaded": 0, "skipped": 0, "updated": 1, "forgotten": 0}
+        assert embed_b.embedded_texts == ["Total revenue"]
+
+        df = store_b._db.open_table("query_history").to_pandas()
+        for _, r in df.iterrows():
+            assert list(r["vector"]) == pytest.approx(embed_b._vec(r["text"]))
+
+        # Subsequent run with model-b skips everything.
+        embed_b.embedded_batches.clear()
+        store_b.index_schema(_MANIFEST, seed_queries=True)
+        store_b.sync_markdown_queries(md_pairs)
+        assert embed_b.embedded_texts == []
+
+    def test_markdown_sync_full_flag_reembeds_all_pairs(self, env):
+        store, embed, _ = env
+        pairs = [{"nl": "Total revenue", "sql": "SELECT SUM(amount) FROM o"}]
+        store.sync_markdown_queries(pairs)
+        embed.embedded_batches.clear()
+
+        res = store.sync_markdown_queries(pairs, full=True)
+        assert res == {"loaded": 0, "skipped": 0, "updated": 1, "forgotten": 0}
+        assert embed.embedded_texts == ["Total revenue"]
+
+    def test_markdown_sync_embed_failure_preserves_existing_rows(
+        self, env, monkeypatch
+    ):
+        store, _, _ = env
+        pairs = [{"nl": "Total revenue", "sql": "SELECT SUM(amount) FROM o"}]
+        store.sync_markdown_queries(pairs)
+
+        monkeypatch.setattr(store, "_embed_fn_cached", _FailingEmbedFn())
+        with pytest.raises(RuntimeError, match="encode boom"):
+            store.sync_markdown_queries(
+                [{"nl": "Total revenue", "sql": "SELECT SUM(new_col) FROM o"}]
+            )
+
+        monkeypatch.setattr(store, "_embed_fn_cached", None)
+        rows, total = store.list_queries(limit=10)
+        assert total == 1
+        assert rows[0]["sql_query"] == "SELECT SUM(amount) FROM o"
+
+    def test_repeated_query_history_sync_prunes_expired_versions(
+        self, env, monkeypatch
+    ):
+        import time  # noqa: PLC0415
+        from datetime import timedelta  # noqa: PLC0415
+
+        store, _, _ = env
+        retention = timedelta(milliseconds=20)
+        monkeypatch.setattr(
+            "wren.memory.store._SCHEMA_VERSION_RETENTION", retention, raising=False
+        )
+        store.sync_markdown_queries([{"nl": "q", "sql": "SELECT 0"}])
+        for generation in range(1, 4):
+            old_versions = {
+                v["version"]
+                for v in store._db.open_table("query_history").list_versions()
+            }
+            time.sleep(retention.total_seconds() * 2)
+            store.sync_markdown_queries([{"nl": "q", "sql": f"SELECT {generation}"}])
+            versions = {
+                v["version"]
+                for v in store._db.open_table("query_history").list_versions()
+            }
+            assert old_versions.isdisjoint(versions), "expired query versions retained"
+
+    def test_concurrent_store_query_during_sync_embedding_is_preserved(
+        self, env, monkeypatch
+    ):
+        from wren.memory.store import MemoryStore  # noqa: PLC0415
+
+        store, embed, tmp_path = env
+        store.sync_markdown_queries([{"nl": "q1", "sql": "SELECT 1"}])
+        writer = MemoryStore(path=tmp_path, model_name="model-a")
+
+        orig_embed = embed.compute_source_embeddings
+        injected = False
+
+        def embed_with_concurrent_write(texts):
+            nonlocal injected
+            vecs = orig_embed(texts)
+            if not injected:
+                injected = True
+                writer.store_query(
+                    nl_query="concurrent user query",
+                    sql_query="SELECT 999",
+                    tags="source:user",
+                )
+            return vecs
+
+        monkeypatch.setattr(
+            embed, "compute_source_embeddings", embed_with_concurrent_write
+        )
+        store.sync_markdown_queries([{"nl": "q1", "sql": "SELECT 2"}])
+
+        rows, total = writer.list_queries(limit=10)
+        assert total == 2
+        by_nl = {r["nl_query"]: r["sql_query"] for r in rows}
+        assert by_nl == {"q1": "SELECT 2", "concurrent user query": "SELECT 999"}
+
+
+@pytest.mark.unit
+class TestCLIIncrementalIndex:
+    def _setup_project(self, tmp_path, monkeypatch):
+        import json  # noqa: PLC0415
+
+        from wren.memory.markdown import write_query_markdown  # noqa: PLC0415
+
+        pytest.importorskip("lancedb", reason="wren[memory] extras not installed")
+        embed = _RecordingEmbedFn(dim=8, tag="cli-model")
+        monkeypatch.setattr(
+            "wren.memory.store.get_embedding_function", lambda _name: embed
+        )
+        monkeypatch.setenv("WREN_PROJECT_HOME", str(tmp_path))
+        monkeypatch.setenv("WREN_MEMORY_BACKEND", "lancedb")
+        (tmp_path / "wren_project.yml").write_text("name: demo\n", encoding="utf-8")
+        (tmp_path / "target").mkdir()
+        (tmp_path / "target" / "mdl.json").write_text(
+            json.dumps(_MANIFEST), encoding="utf-8"
+        )
+        write_query_markdown(tmp_path, "Total revenue", "SELECT SUM(amount) FROM o")
+        write_query_markdown(tmp_path, "Count orders", "SELECT COUNT(*) FROM o")
+        return embed
+
+    def test_cli_index_is_incremental_and_supports_full_flag(
+        self, tmp_path, monkeypatch
+    ):
+        from typer.testing import CliRunner  # noqa: PLC0415
+
+        from wren.cli import app  # noqa: PLC0415
+
+        embed = self._setup_project(tmp_path, monkeypatch)
+        cli = CliRunner()
+
+        first = cli.invoke(app, ["memory", "index"])
+        assert first.exit_code == 0, first.output
+        assert "Indexed 11 schema items, 4 seed queries." in first.output
+        assert "Indexed 2 pair(s) from knowledge/sql/." in first.output
+        assert len(embed.embedded_texts) == 11 + 4 + 2
+
+        embed.embedded_batches.clear()
+        second = cli.invoke(app, ["memory", "index"])
+        assert second.exit_code == 0, second.output
+        assert embed.embedded_texts == []
+        assert "(0 embedded, 11 unchanged)" in second.output
+        assert "(0 embedded, 4 unchanged)" in second.output
+        assert "Indexed 2 pair(s)" not in second.output
+
+        embed.embedded_batches.clear()
+        full = cli.invoke(app, ["memory", "index", "--full"])
+        assert full.exit_code == 0, full.output
+        assert len(embed.embedded_texts) == 11 + 4 + 2
+        assert "unchanged" not in full.output
+
+    def test_cli_index_single_column_edit_reembeds_only_changed_column(
+        self, tmp_path, monkeypatch
+    ):
+        import copy  # noqa: PLC0415
+        import json  # noqa: PLC0415
+
+        from typer.testing import CliRunner  # noqa: PLC0415
+
+        from wren.cli import app  # noqa: PLC0415
+
+        embed = self._setup_project(tmp_path, monkeypatch)
+        cli = CliRunner()
+        assert cli.invoke(app, ["memory", "index"]).exit_code == 0
+
+        embed.embedded_batches.clear()
+        edited = copy.deepcopy(_MANIFEST)
+        edited["models"][0]["columns"][1]["properties"] = {
+            "description": "Customer foreign key"
+        }
+        (tmp_path / "target" / "mdl.json").write_text(
+            json.dumps(edited), encoding="utf-8"
+        )
+
+        res = cli.invoke(app, ["memory", "index"])
+        assert res.exit_code == 0, res.output
+        assert len(embed.embedded_texts) == 1
+        assert "o_custkey" in embed.embedded_texts[0]
+        assert "(1 embedded, 10 unchanged)" in res.output
+
+    def test_cli_watch_markdown_edit_skips_schema_and_seed_reembedding(
+        self, tmp_path, monkeypatch
+    ):
+        from typer.testing import CliRunner  # noqa: PLC0415
+
+        from wren.cli import app  # noqa: PLC0415
+        from wren.memory.markdown import write_query_markdown  # noqa: PLC0415
+
+        embed = self._setup_project(tmp_path, monkeypatch)
+        cli = CliRunner()
+        assert cli.invoke(app, ["memory", "index"]).exit_code == 0
+
+        embed.embedded_batches.clear()
+        write_query_markdown(tmp_path, "Total revenue", "SELECT SUM(net_amount) FROM o")
+        res = cli.invoke(
+            app, ["memory", "watch", "--reindex-on-start", "--max-polls", "1"]
+        )
+        assert res.exit_code == 0, res.output
+        assert embed.embedded_texts == ["Total revenue"]
 
 
 @pytest.mark.unit
@@ -1285,7 +2078,18 @@ class TestMemoryStoreSeedLifecycle:
         monkeypatch.setattr(memory_store, "_embed_fn_cached", _FailingEmbedFn())
 
         with pytest.raises(RuntimeError, match="encode boom"):
-            memory_store._upsert_seed_queries(_MANIFEST)
+            memory_store._upsert_seed_queries(_MANIFEST, full=True)
+
+        # Also verify an incremental seed addition leaves existing seeds intact.
+        expanded = {
+            **_MANIFEST,
+            "models": [
+                *_MANIFEST["models"],
+                {"name": "payments", "columns": [{"name": "amount", "type": "double"}]},
+            ],
+        }
+        with pytest.raises(RuntimeError, match="encode boom"):
+            memory_store._upsert_seed_queries(expanded)
 
         monkeypatch.setattr(memory_store, "_embed_fn_cached", None)
         assert _seed_snapshot() == before
