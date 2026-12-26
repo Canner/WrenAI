@@ -159,10 +159,14 @@ def _load_cube_query_from(source: str) -> dict:
         label = "stdin"
     else:
         p = Path(source).expanduser()
-        if not p.exists():
+        try:
+            raw = p.read_text(encoding="utf-8")
+        except FileNotFoundError as e:
             typer.echo(f"Error: CubeQuery file not found: {p}", err=True)
-            raise typer.Exit(1)
-        raw = p.read_text(encoding="utf-8")
+            raise typer.Exit(1) from e
+        except (OSError, UnicodeDecodeError) as e:
+            typer.echo(f"Error: cannot read CubeQuery file {p}: {e}", err=True)
+            raise typer.Exit(1) from e
         label = str(p)
     try:
         data = json.loads(raw)
