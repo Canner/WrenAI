@@ -457,6 +457,30 @@ class TestIdentifierExclusion:
         assert "SELECT SUM(amount) FROM orders" in sqls
         assert "SELECT status, SUM(amount) FROM orders GROUP BY 1" in sqls
 
+    @pytest.mark.parametrize(
+        "column",
+        [
+            {**_col("customer", "customers"), "relationship": "orders_customers"},
+            {**_col("note", "varchar"), "isHidden": True},
+            {**_col("cost", "double"), "isHidden": True},
+        ],
+    )
+    def test_unselectable_column_not_used_in_seed_sql(self, column):
+        manifest = {
+            "models": [
+                _model(
+                    "orders",
+                    "id",
+                    [_col("id", "int"), column, _col("amount", "double")],
+                )
+            ]
+        }
+        sqls = [p["sql"] for p in generate_seed_queries(manifest)]
+        assert sqls == [
+            "SELECT * FROM orders LIMIT 100",
+            "SELECT SUM(amount) FROM orders",
+        ]
+
     def test_composite_primary_key_columns_not_aggregated(self):
         # Composite PKs are list-shaped in schema v4 MDL. Every PK member must
         # be treated as an identifier even when it is numeric and not *_id-like.

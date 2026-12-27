@@ -58,8 +58,14 @@ def _model_seeds(
     model: dict, relationship_keys: frozenset[str] = frozenset()
 ) -> list[dict]:
     name = model["name"]
+    # Relationship and hidden columns cannot be selected.
     columns = [
-        c for c in (model.get("columns") or []) if isinstance(c, dict) and c.get("name")
+        c
+        for c in (model.get("columns") or [])
+        if isinstance(c, dict)
+        and c.get("name")
+        and not c.get("relationship")
+        and not c.get("isHidden")
     ]
     primary_keys = _primary_key_columns(model)
     pairs = []
