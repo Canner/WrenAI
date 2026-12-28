@@ -71,11 +71,16 @@ class DataFusionConnector(ConnectorABC):
         registered = []
         for file_path in sorted(self.source.glob(glob_pattern)):
             table_name = file_path.stem
+            # DataFusion parses dotted names as schema.table. Quote the
+            # entire stem as one identifier, preserving ordinary name folding.
+            identifier = table_name
+            if "." in table_name:
+                identifier = '"' + table_name.replace('"', '""') + '"'
             try:
                 if self.format == "parquet":
-                    self.ctx.register_parquet(table_name, str(file_path))
+                    self.ctx.register_parquet(identifier, str(file_path))
                 else:
-                    self.ctx.register_csv(table_name, str(file_path))
+                    self.ctx.register_csv(identifier, str(file_path))
                 registered.append(table_name)
             except Exception as e:
                 raise WrenError(
