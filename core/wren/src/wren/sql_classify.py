@@ -18,7 +18,7 @@ def is_exploratory(sql: object) -> bool:
         return False
     try:
         parsed = sqlglot.parse(sql)
-    except sqlglot.errors.ParseError:
+    except (sqlglot.errors.ParseError, sqlglot.errors.TokenError):
         return False  # can't parse → don't suppress tip
 
     if len(parsed) != 1 or not isinstance(parsed[0], exp.Select):

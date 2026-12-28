@@ -128,3 +128,13 @@ def test_tip_escapes_single_quotes_in_sql():
     assert expected in result.stderr
     # Unescaped form would break shell — must not appear
     assert "--sql 'SELECT * FROM orders WHERE status = 'open''" not in result.stderr
+
+
+def test_store_tip_token_error_keeps_successful_query_output():
+    # DuckDB accepts dollar-quoted strings containing apostrophes.
+    sql = "SELECT $$Sam's$$ AS title"
+    with _mock_engine(pa.table({"title": ["Sam's"]})):
+        result = runner.invoke(app, ["--sql", sql] + _MDL_ARGS + _CONN_FILE_ARGS)
+    assert result.exit_code == 0, result.exception
+    assert "Sam's" in result.stdout
+    assert "wren memory store" in result.stderr
