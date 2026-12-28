@@ -34,5 +34,5 @@ The skill walks the agent through environment checks, profile creation, project 
 
 ## Next step
 
-- [Quickstart with sample data](../quickstart) — walk through `jaffle_shop` end-to-end
+- [Quickstart with sample data](../quickstart) — walk through `jaffle_shop` end-to-end. The guide uses Claude Code; with AtomCode, install the skill with the command above and run `atomcode` instead of `claude`.
 - [Connect your data](/oss/guides/connect) — point Wren AI at a real database
