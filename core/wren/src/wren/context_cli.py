@@ -977,16 +977,11 @@ def show(
     from wren.context import (  # noqa: PLC0415
         build_json,
         build_manifest,
-        discover_project_path,
         load_project_config,
         load_rules,
     )
 
-    try:
-        project_path = discover_project_path(path)
-    except SystemExit as e:
-        typer.echo(str(e), err=True)
-        raise typer.Exit(1)
+    project_path = _require_project(path)
 
     if output == "json":
         # JSON output uses camelCase
@@ -1052,13 +1047,9 @@ def instructions(
     path: ProjectPathOpt = None,
 ) -> None:
     """Print business rules (knowledge/rules/ + legacy instructions.md) for LLM consumption."""
-    from wren.context import discover_project_path, load_rules  # noqa: PLC0415
+    from wren.context import load_rules  # noqa: PLC0415
 
-    try:
-        project_path = discover_project_path(path)
-    except SystemExit as e:
-        typer.echo(str(e), err=True)
-        raise typer.Exit(1)
+    project_path = _require_project(path)
 
     content, used_legacy = load_rules(project_path)
     if used_legacy:
@@ -1083,29 +1074,13 @@ def set_profile(
     profile regardless of which profile is globally active.
     """
     from wren.context import (  # noqa: PLC0415
-        discover_project_path,
+        PROJECT_FILE,
         load_project_config,
         save_project_config,
     )
     from wren.profile import list_profiles  # noqa: PLC0415
 
-    try:
-        project_path = discover_project_path(path)
-    except SystemExit as e:
-        typer.echo(str(e), err=True)
-        raise typer.Exit(1)
-
-    # discover_project_path() with explicit --path returns it un-checked, so
-    # confirm the project actually exists before binding a profile to nothing.
-    from wren.context import PROJECT_FILE  # noqa: PLC0415
-
-    if not (project_path / PROJECT_FILE).exists():
-        typer.echo(
-            f"Error: no {PROJECT_FILE} found at {project_path}.\n"
-            "  Run `wren context init` to scaffold a project first.",
-            err=True,
-        )
-        raise typer.Exit(1)
+    project_path = _require_project(path)
 
     try:
         profiles = list_profiles()
@@ -1182,16 +1157,11 @@ def upgrade(
     from wren.context import (  # noqa: PLC0415
         UpgradeError,
         apply_upgrade,
-        discover_project_path,
         get_schema_version,
         plan_upgrade,
     )
 
-    try:
-        project_path = discover_project_path(path)
-    except SystemExit as e:
-        typer.echo(str(e), err=True)
-        raise typer.Exit(1)
+    project_path = _require_project(path)
 
     current = get_schema_version(project_path)
 
@@ -1526,6 +1496,31 @@ def _require_data_source(data_source: Optional[str]) -> str:
         )
         raise typer.Exit(1)
     return data_source
+
+
+def _require_project(path: Optional[str]) -> Path:
+    """Resolve the project directory and confirm it holds a wren_project.yml.
+
+    discover_project_path() returns an explicit --path (or WREN_PROJECT_HOME)
+    un-checked, so a typo or a project subdirectory would otherwise be treated
+    as an empty schema_version 1 project.
+    """
+    from wren.context import PROJECT_FILE, discover_project_path  # noqa: PLC0415
+
+    try:
+        project_path = discover_project_path(path)
+    except SystemExit as e:
+        typer.echo(str(e), err=True)
+        raise typer.Exit(1)
+
+    if not (project_path / PROJECT_FILE).exists():
+        typer.echo(
+            f"Error: no {PROJECT_FILE} found at {project_path}.\n"
+            "  Run `wren context init` to scaffold a project first.",
+            err=True,
+        )
+        raise typer.Exit(1)
+    return project_path
 
 
 def _ossie_project_files(

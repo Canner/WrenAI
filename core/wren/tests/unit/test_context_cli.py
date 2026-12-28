@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 import yaml
 from typer.testing import CliRunner
 
@@ -839,6 +840,45 @@ def test_upgrade_cli_v4_to_v5_dry_run_no_write(tmp_path):
     assert not (tmp_path / "knowledge").exists()
     config = yaml.safe_load((tmp_path / "wren_project.yml").read_text())
     assert config["schema_version"] == 4
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_upgrade_cli_errors_when_no_project(tmp_path, dry_run):
+    """A mistyped --path must not be scaffolded into a fresh v5 project."""
+    missing = tmp_path / "typo-proj"
+    args = ["context", "upgrade", "--path", str(missing)]
+    if dry_run:
+        args.append("--dry-run")
+    result = runner.invoke(app, args)
+    assert result.exit_code != 0
+    assert "wren_project.yml" in result.output
+    assert not missing.exists()
+
+
+def test_upgrade_cli_errors_in_directory_without_project_file(tmp_path):
+    """Pointing --path at a project's subdirectory must not nest a new project."""
+    _make_v1_project(tmp_path)
+    models_dir = tmp_path / "models"
+    result = runner.invoke(app, ["context", "upgrade", "--path", str(models_dir)])
+    assert result.exit_code != 0
+    assert "wren_project.yml" in result.output
+    assert not (models_dir / "wren_project.yml").exists()
+    assert not (models_dir / "knowledge").exists()
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["context", "show"],
+        ["context", "show", "-o", "json"],
+        ["context", "instructions"],
+    ],
+)
+def test_read_commands_error_when_no_project(tmp_path, args):
+    """show / instructions must not report an empty project for a bad --path."""
+    result = runner.invoke(app, [*args, "--path", str(tmp_path / "nope")])
+    assert result.exit_code != 0
+    assert "wren_project.yml" in result.output
 
 
 # ── wren context import dbt ───────────────────────────────────────────────
