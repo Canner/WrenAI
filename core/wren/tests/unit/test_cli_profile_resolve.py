@@ -218,7 +218,14 @@ def test_resolve_engine_profile_raises_when_pinned_profile_missing(
         _resolve_engine_profile(str(mdl))
 
 
-def test_resolve_engine_profile_uses_cwd_pin_when_mdl_is_base64(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "mdl",
+    ["base64stringthatisnotapath==", "eyJh" * 300],
+    ids=["short", "longer_than_a_file_name"],
+)
+def test_resolve_engine_profile_uses_cwd_pin_when_mdl_is_base64(
+    tmp_path, monkeypatch, mdl
+):
     """--mdl as a base64 string must NOT silently bypass cwd's project pin —
     that would re-introduce the silent-mismatch problem this PR is closing."""
     profile_mod.add_profile("active_one", {"datasource": "postgres"})
@@ -229,7 +236,7 @@ def test_resolve_engine_profile_uses_cwd_pin_when_mdl_is_base64(tmp_path, monkey
     _write_project(proj, profile="cwd_pin")
     monkeypatch.chdir(proj)
 
-    name, prof = _resolve_engine_profile("base64stringthatisnotapath==")
+    name, prof = _resolve_engine_profile(mdl)
     assert name == "cwd_pin"
     assert prof["datasource"] == "duckdb"
 
