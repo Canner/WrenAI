@@ -539,3 +539,17 @@ def test_cli_init_from_mdl_force(tmp_path: Path, sample_mdl_file: Path):
     assert "Imported MDL" in result.output
     project = yaml.safe_load((tmp_path / "wren_project.yml").read_text())
     assert project["schema_version"] == 2
+
+
+def test_roundtrip_preserves_custom_property_keys(tmp_path):
+    mdl = json.loads(json.dumps(SAMPLE_MDL))
+    properties = {
+        "source_id": "warehouse",
+        "sourceId": "erp",
+        "tags": [{"ISOCode": "US"}],
+    }
+    mdl["models"][0]["columns"][0]["properties"] = properties
+    write_project_files(convert_mdl_to_project(mdl), tmp_path)
+    rebuilt = build_json(tmp_path)
+    model = next(m for m in rebuilt["models"] if m["name"] == "orders")
+    assert model["columns"][0]["properties"] == properties

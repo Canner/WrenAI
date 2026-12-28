@@ -96,7 +96,11 @@ def _snake_to_camel(name: str) -> str:
 def _convert_keys(obj: Any) -> Any:
     """Recursively convert all dict keys from snake_case to camelCase."""
     if isinstance(obj, dict):
-        return {_snake_to_camel(k): _convert_keys(v) for k, v in obj.items()}
+        # MDL properties are arbitrary user metadata, including nested keys.
+        return {
+            _snake_to_camel(k): v if k == "properties" else _convert_keys(v)
+            for k, v in obj.items()
+        }
     if isinstance(obj, list):
         return [_convert_keys(item) for item in obj]
     return obj
@@ -136,7 +140,11 @@ def _camel_to_snake(name: str) -> str:
 def _convert_keys_to_snake(obj: Any) -> Any:
     """Recursively convert all dict keys from camelCase to snake_case."""
     if isinstance(obj, dict):
-        return {_camel_to_snake(k): _convert_keys_to_snake(v) for k, v in obj.items()}
+        # MDL properties are arbitrary user metadata, including nested keys.
+        return {
+            _camel_to_snake(k): v if k == "properties" else _convert_keys_to_snake(v)
+            for k, v in obj.items()
+        }
     if isinstance(obj, list):
         return [_convert_keys_to_snake(item) for item in obj]
     return obj
