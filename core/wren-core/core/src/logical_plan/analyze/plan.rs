@@ -564,7 +564,7 @@ impl ModelPlanNodeBuilder {
             .filter_map(|pk| model.get_column(pk))
         {
             let expr = create_wren_expr_for_model(
-                &primary_key_column.name,
+                quoted(&primary_key_column.name).as_str(),
                 Arc::clone(&model),
                 Arc::clone(&self.session_state),
             )?;
@@ -696,7 +696,7 @@ fn collect_partial_model_plan_for_calculation(
 
         if column.is_calculated {
             let expr = create_wren_expr_for_model(
-                &c.name,
+                quoted(&c.name).as_str(),
                 dataset.try_as_model().unwrap(),
                 Arc::clone(&session_state_ref),
             )?;
@@ -738,7 +738,7 @@ fn collect_partial_model_required_fields(
         };
         if !column.is_calculated {
             let expr = create_wren_expr_for_model(
-                &c.name,
+                quoted(&c.name).as_str(),
                 dataset.try_as_model().ok_or_else(|| {
                     internal_datafusion_err!("Only support model as source dataset")
                 })?,
@@ -1285,7 +1285,7 @@ impl CalculationPlanNode {
             .iter()
             .map(|pk_column| {
                 Ok(create_wren_expr_for_model(
-                    &pk_column.name,
+                    quoted(&pk_column.name).as_str(),
                     Arc::clone(&model),
                     Arc::clone(&session_state_ref),
                 )?
