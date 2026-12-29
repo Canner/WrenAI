@@ -548,6 +548,7 @@ class CTERewriter:
                 ident.set("quoted", False)
 
         copy = normalize_identifiers(copy, dialect=self.dialect)
+        self._fold_using_columns(copy)
         qualified = qualify_columns(
             copy,
             schema=self.schema,
@@ -584,6 +585,41 @@ class CTERewriter:
             user_table_refs,
             col_quoting,
         )
+
+    def _fold_using_columns(self, copy: exp.Expression) -> None:
+        """Fold quoted ``USING (...)`` names that only match in folded form.
+
+        ``USING`` names its columns with bare identifiers, not Column nodes, so
+        the unquoting above misses them. Model columns are keyed folded in the
+        schema, and a derived table over a model exposes them folded too. A
+        user CTE's own quoted alias (``SELECT 1 AS "Name"``) keeps its case. So
+        per join: keep the name when a joined source has it as written,
+        otherwise fold it when a joined source has the folded form.
+        """
+        fold = self._qualification_dialect.normalize_identifier
+        for scope in traverse_scope(copy):
+            joins = scope.expression.args.get("joins") or []
+            idents = [
+                ident
+                for join in joins
+                for ident in join.args.get("using") or []
+                if isinstance(ident, exp.Identifier) and ident.quoted
+            ]
+            if not idents:
+                continue
+            names: set[str] = set()
+            for source in scope.sources.values():
+                if isinstance(source, exp.Table):
+                    names.update(self.schema.column_names(source))
+                elif isinstance(source.expression, exp.Query):
+                    names.update(source.expression.named_selects)
+            for ident in idents:
+                if ident.name in names:
+                    continue
+                folded = fold(exp.to_identifier(ident.name, quoted=False))
+                if folded.name in names:
+                    ident.set("this", folded.name)
+                    ident.set("quoted", False)
 
     def _collect_columns_case_sensitive(
         self,
