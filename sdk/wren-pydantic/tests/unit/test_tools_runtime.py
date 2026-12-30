@@ -86,6 +86,21 @@ def test_wren_query_returns_typed_result():
     assert result.truncated is False
 
 
+def test_wren_query_keeps_columns_that_share_a_name():
+    """`SELECT o.id, c.id` must reach the model with both ids, not just the last."""
+    table = pa.Table.from_arrays(
+        [pa.array([1]), pa.array([10]), pa.array(["Acme"])],
+        names=["id", "id", "name"],
+    )
+    ts = build_runtime_toolset(_mock_toolkit(query_table=table), takes_ctx=False)
+    fn = _get_tool(ts, "wren_query")
+
+    result = fn(sql="SELECT o.id, c.id, c.name FROM o JOIN c", limit=100)
+
+    assert result.columns == ["id", "id_1", "name"]
+    assert result.rows == [{"id": 1, "id_1": 10, "name": "Acme"}]
+
+
 def test_wren_query_rejects_limit_below_one():
     toolkit = _mock_toolkit()
     ts = build_runtime_toolset(toolkit, takes_ctx=False)

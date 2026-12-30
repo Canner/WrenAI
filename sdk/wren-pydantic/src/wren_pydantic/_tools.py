@@ -18,6 +18,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from pydantic_ai import FunctionToolset, ModelRetry, RunContext
+from wren._json_values import unique_column_names
 from wren.model.error import WrenError
 
 from wren_pydantic._errors import should_propagate, to_model_retry
@@ -138,6 +139,9 @@ def _run_query(toolkit: WrenToolkit, sql: str, limit: int) -> WrenQueryResult:
             raise
         raise to_model_retry(exc) from exc
 
+    # Rows become dicts, which keep only the last of two columns that share a
+    # name (e.g. `SELECT o.id, c.id`), so give repeats a suffix first.
+    table = table.rename_columns(unique_column_names(table.column_names))
     row_count = table.num_rows
     # If the engine returned exactly `limit` rows, we can't tell whether more
     # rows existed upstream — surface as truncated so the LLM knows the

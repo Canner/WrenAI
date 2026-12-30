@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from langchain_core.tools import tool
+from wren._json_values import unique_column_names
 
 from wren_langchain._envelope import make_error, make_success
 from wren_langchain._format import (
@@ -66,6 +67,9 @@ def _build_wren_query(toolkit: WrenToolkit, *, raise_on_error: bool):
                 raise
             return make_error(exc)
 
+        # Rows become dicts, which keep only the last of two columns that share a
+        # name (e.g. `SELECT o.id, c.id`), so give repeats a suffix first.
+        table = table.rename_columns(unique_column_names(table.column_names))
         content, warnings = format_query_content(table, total_rows=table.num_rows)
         data = {
             "columns": table.column_names,

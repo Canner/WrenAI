@@ -48,6 +48,26 @@ def test_wren_query_success_envelope(tmp_project, fake_active_profile):
     ]
 
 
+def test_wren_query_keeps_columns_that_share_a_name(tmp_project, fake_active_profile):
+    """`SELECT o.id, c.id` must reach the model with both ids, not just the last."""
+    fake_engine = MagicMock(name="engine")
+    fake_engine.query.return_value = pa.Table.from_arrays(
+        [pa.array([1]), pa.array([10]), pa.array(["Acme"])],
+        names=["id", "id", "name"],
+    )
+
+    toolkit = WrenToolkit.from_project(tmp_project)
+    tool = _get_tool(toolkit, "wren_query")
+
+    with patch("wren_langchain._toolkit.WrenEngine", return_value=fake_engine):
+        envelope = tool.invoke({"sql": "SELECT o.id, c.id, c.name FROM o JOIN c"})
+
+    expected = [{"id": 1, "id_1": 10, "name": "Acme"}]
+    assert envelope["data"]["columns"] == ["id", "id_1", "name"]
+    assert envelope["data"]["rows"] == expected
+    assert json.loads(envelope["content"]) == expected
+
+
 def test_wren_query_rejects_limit_above_hard_cap(tmp_project, fake_active_profile):
     """The LLM tool must guard against runaway `limit` values before
     materializing rows (typo / hallucinated huge number → memory blow-up)."""
