@@ -333,6 +333,192 @@ class TestConvertDbtTargetToWrenProfile:
         with pytest.raises(DbtLoadError, match="catalog"):
             convert_dbt_target_to_wren_profile(target)
 
+    def test_convert_mysql_profile_with_dbt_mysql_field_names(self, tmp_path):
+        # dbt-mysql's sample profile: ``server``, ``username`` and ``schema``.
+        project_dir, profiles_path = _write_basic_dbt_project(tmp_path)
+        profiles_path.write_text(
+            "jaffle_shop:\n"
+            "  target: dev\n"
+            "  outputs:\n"
+            "    dev:\n"
+            "      type: mysql\n"
+            "      server: mysql.example.com\n"
+            "      port: 3306\n"
+            "      schema: analytics\n"
+            "      username: etl\n"
+            "      password: secret\n"
+        )
+        target = resolve_dbt_target(project_dir, profiles_path=profiles_path)
+
+        profile = convert_dbt_target_to_wren_profile(target)
+
+        assert profile == {
+            "datasource": "mysql",
+            "host": "mysql.example.com",
+            "port": "3306",
+            "database": "analytics",
+            "user": "etl",
+            "password": "secret",
+        }
+
+    def test_convert_doris_profile_with_dbt_doris_field_names(self, tmp_path):
+        project_dir, profiles_path = _write_basic_dbt_project(tmp_path)
+        profiles_path.write_text(
+            "jaffle_shop:\n"
+            "  target: dev\n"
+            "  outputs:\n"
+            "    dev:\n"
+            "      type: doris\n"
+            "      host: doris.example.com\n"
+            "      port: 9030\n"
+            "      username: etl\n"
+            "      password: secret\n"
+            "      schema: analytics\n"
+        )
+        target = resolve_dbt_target(project_dir, profiles_path=profiles_path)
+
+        profile = convert_dbt_target_to_wren_profile(target)
+
+        assert profile == {
+            "datasource": "mysql",
+            "host": "doris.example.com",
+            "port": "9030",
+            "database": "analytics",
+            "user": "etl",
+            "password": "secret",
+        }
+
+    def test_convert_clickhouse_profile_reads_database_from_schema(self, tmp_path):
+        project_dir, profiles_path = _write_basic_dbt_project(tmp_path)
+        profiles_path.write_text(
+            "jaffle_shop:\n"
+            "  target: dev\n"
+            "  outputs:\n"
+            "    dev:\n"
+            "      type: clickhouse\n"
+            "      schema: analytics\n"
+            "      host: ch.example.com\n"
+            "      port: 8123\n"
+            "      user: etl\n"
+            "      password: secret\n"
+        )
+        target = resolve_dbt_target(project_dir, profiles_path=profiles_path)
+
+        profile = convert_dbt_target_to_wren_profile(target)
+
+        assert profile == {
+            "datasource": "clickhouse",
+            "host": "ch.example.com",
+            "port": "8123",
+            "database": "analytics",
+            "user": "etl",
+            "password": "secret",
+        }
+
+    def test_convert_clickhouse_profile_keeps_secure(self, tmp_path):
+        # A ClickHouse Cloud target: TLS on port 8443
+        project_dir, profiles_path = _write_basic_dbt_project(tmp_path)
+        profiles_path.write_text(
+            "jaffle_shop:\n"
+            "  target: dev\n"
+            "  outputs:\n"
+            "    dev:\n"
+            "      type: clickhouse\n"
+            "      schema: analytics\n"
+            "      host: abc.clickhouse.cloud\n"
+            "      port: 8443\n"
+            "      user: default\n"
+            "      password: secret\n"
+            "      secure: true\n"
+        )
+        target = resolve_dbt_target(project_dir, profiles_path=profiles_path)
+
+        profile = convert_dbt_target_to_wren_profile(target)
+
+        assert profile == {
+            "datasource": "clickhouse",
+            "host": "abc.clickhouse.cloud",
+            "port": "8443",
+            "database": "analytics",
+            "user": "default",
+            "password": "secret",
+            "secure": True,
+        }
+
+    def test_convert_mssql_profile_does_not_read_database_from_schema(self, tmp_path):
+        # On SQL Server ``schema`` is a schema inside ``database``, not the
+        # database itself.
+        project_dir, profiles_path = _write_basic_dbt_project(tmp_path)
+        profiles_path.write_text(
+            "jaffle_shop:\n"
+            "  target: dev\n"
+            "  outputs:\n"
+            "    dev:\n"
+            "      type: sqlserver\n"
+            "      server: mssql.example.com\n"
+            "      port: 1433\n"
+            "      schema: dbo\n"
+            "      user: etl\n"
+        )
+        target = resolve_dbt_target(project_dir, profiles_path=profiles_path)
+
+        with pytest.raises(DbtLoadError, match="dbname, database, catalog$"):
+            convert_dbt_target_to_wren_profile(target)
+
+    @pytest.mark.parametrize(
+        ("adapter", "port", "database_line", "datasource"),
+        [
+            # dbt-postgres writes ``pass`` in the profile ``dbt init`` creates
+            ("postgres", 5432, "dbname: analytics", "postgres"),
+            ("redshift", 5439, "dbname: analytics", "redshift"),
+            ("sqlserver", 1433, "database: analytics", "mssql"),
+        ],
+    )
+    def test_convert_profile_reads_pass_alias(
+        self, tmp_path, adapter, port, database_line, datasource
+    ):
+        project_dir, profiles_path = _write_basic_dbt_project(tmp_path)
+        profiles_path.write_text(
+            "jaffle_shop:\n"
+            "  target: dev\n"
+            "  outputs:\n"
+            "    dev:\n"
+            f"      type: {adapter}\n"
+            "      host: db.example.com\n"
+            f"      port: {port}\n"
+            f"      {database_line}\n"
+            "      user: etl\n"
+            "      pass: secret\n"
+        )
+        target = resolve_dbt_target(project_dir, profiles_path=profiles_path)
+
+        profile = convert_dbt_target_to_wren_profile(target)
+
+        assert profile["datasource"] == datasource
+        assert profile["user"] == "etl"
+        assert profile["password"] == "secret"
+
+    def test_convert_profile_prefers_password_over_pass_alias(self, tmp_path):
+        project_dir, profiles_path = _write_basic_dbt_project(tmp_path)
+        profiles_path.write_text(
+            "jaffle_shop:\n"
+            "  target: dev\n"
+            "  outputs:\n"
+            "    dev:\n"
+            "      type: postgres\n"
+            "      host: localhost\n"
+            "      port: 5432\n"
+            "      dbname: analytics\n"
+            "      user: postgres\n"
+            "      password: from-password\n"
+            "      pass: from-pass\n"
+        )
+        target = resolve_dbt_target(project_dir, profiles_path=profiles_path)
+
+        profile = convert_dbt_target_to_wren_profile(target)
+
+        assert profile["password"] == "from-password"
+
     def test_convert_databricks_profile_preserves_catalog(self, tmp_path):
         project_dir, profiles_path = _write_basic_dbt_project(tmp_path)
         profiles_path.write_text(
