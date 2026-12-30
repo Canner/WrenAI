@@ -777,12 +777,17 @@ mod test {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use crate::mdl::builder::{ColumnBuilder, ManifestBuilder, ModelBuilder};
+    use crate::mdl::builder::{
+        ColumnBuilder, CubeBuilder, ManifestBuilder, MeasureBuilder, ModelBuilder,
+    };
     use crate::mdl::context::{apply_wren_on_ctx, Mode, SessionPropertiesRef};
     use crate::mdl::function::RemoteFunction;
     use crate::mdl::manifest::DataSource::MySQL;
     use crate::mdl::manifest::Manifest;
-    use crate::mdl::{self, create_wren_ctx, transform_sql_with_ctx, AnalyzedWrenMDL};
+    use crate::mdl::{
+        self, create_wren_ctx, cube_query_to_sql, transform_sql_with_ctx,
+        AnalyzedWrenMDL, CubeQuery,
+    };
     use datafusion::arrow::array::{
         ArrayRef, Int64Array, RecordBatch, StringArray, TimestampNanosecondArray,
     };
@@ -1932,6 +1937,49 @@ mod test {
                 "#
                 )
             });
+        Ok(())
+    }
+
+    /// Issue #2916: a cube measure named like a base-model column must not fail
+    /// MDL analysis, so a cube query on that measure plans and reads the column.
+    #[tokio::test]
+    async fn test_cube_query_on_measure_named_like_base_column() -> Result<()> {
+        let manifest = ManifestBuilder::new()
+            .model(
+                ModelBuilder::new("orders")
+                    .table_reference("orders")
+                    .column(ColumnBuilder::new("order_id", "integer").build())
+                    .column(ColumnBuilder::new("amount", "double").build())
+                    .build(),
+            )
+            .cube(
+                CubeBuilder::new("order_metrics", "orders")
+                    .measure(
+                        MeasureBuilder::new("amount", "SUM(amount)", "DOUBLE").build(),
+                    )
+                    .build(),
+            )
+            .build();
+        let query = CubeQuery {
+            cube: "order_metrics".to_string(),
+            measures: vec!["amount".to_string()],
+            ..Default::default()
+        };
+        let sql = cube_query_to_sql(&query, &manifest)?;
+        let analyzed_mdl = Arc::new(AnalyzedWrenMDL::analyze(
+            manifest,
+            Arc::new(HashMap::default()),
+            Mode::Unparse,
+        )?);
+        let actual = transform_sql_with_ctx(
+            &create_wren_ctx(None, None),
+            analyzed_mdl,
+            &[],
+            Arc::new(HashMap::new()),
+            &sql,
+        )
+        .await?;
+        assert_snapshot!(actual, @"SELECT sum(orders.amount) AS amount FROM (SELECT orders.amount FROM (SELECT __source.amount AS amount FROM orders AS __source) AS orders) AS orders");
         Ok(())
     }
 
@@ -5898,6 +5946,44 @@ mod test {
             @"SELECT to_char(customer.c_int, '999'), to_char(customer.c_bigint, '999'), to_char(customer.c_float, '999.99'), to_char(customer.c_double, '999.99'), to_char(customer.c_decimal, '999.99') FROM (SELECT customer.c_bigint, customer.c_decimal, customer.c_double, customer.c_float, customer.c_int FROM (SELECT __source.c_bigint AS c_bigint, __source.c_decimal AS c_decimal, __source.c_double AS c_double, __source.c_float AS c_float, __source.c_int AS c_int FROM customer AS __source) AS customer) AS customer"
         );
 
+        Ok(())
+    }
+
+    /// A column declared `decimal(p, s)` is a decimal, so a calculated column can do
+    /// arithmetic over it. It used to fall back to `Utf8` and fail to plan.
+    #[tokio::test]
+    async fn test_calculated_column_over_parameterized_decimals() -> Result<()> {
+        let ctx = create_wren_ctx(None, None);
+        let manifest = ManifestBuilder::new()
+            .catalog("wren")
+            .schema("test")
+            .model(
+                ModelBuilder::new("item")
+                    .table_reference("item")
+                    .column(ColumnBuilder::new("id", "int").build())
+                    .column(ColumnBuilder::new("price", "decimal(12, 2)").build())
+                    .column(ColumnBuilder::new("freight", "numeric(12,2)").build())
+                    .column(
+                        ColumnBuilder::new_calculated("total", "decimal(13, 2)")
+                            .expression("price + freight")
+                            .build(),
+                    )
+                    .primary_key("id")
+                    .build(),
+            )
+            .data_source(DataSource::DuckDB)
+            .build();
+        let analyzed_mdl = Arc::new(AnalyzedWrenMDL::analyze(
+            manifest,
+            Arc::new(HashMap::default()),
+            Mode::Unparse,
+        )?);
+        let headers = Arc::new(HashMap::default());
+        let sql = "SELECT SUM(total) FROM item";
+        assert_snapshot!(
+            transform_sql_with_ctx(&ctx, Arc::clone(&analyzed_mdl), &[], Arc::clone(&headers), sql).await?,
+            @"SELECT sum(item.total) FROM (SELECT item.price + item.freight AS total FROM (SELECT __source.freight AS freight, __source.price AS price FROM item AS __source) AS item) AS item"
+        );
         Ok(())
     }
 
