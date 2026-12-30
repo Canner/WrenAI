@@ -93,8 +93,10 @@ class GrepIndex(MemoryIndex):
     ) -> list[dict]:
         q_tokens = _tokens(query)
         q_lower = query.strip().lower()
+        # If several files hold the same NL, the last one counts, as in LanceDB.
+        latest = {pair["nl"]: pair for pair in load_query_pairs(self._project)}
         scored: list[tuple[int, dict]] = []
-        for pair in load_query_pairs(self._project):
+        for pair in latest.values():
             if datasource and pair.get("datasource") != datasource:
                 continue
             score = len(q_tokens & (_tokens(pair["nl"]) | _tokens(pair["sql"])))
