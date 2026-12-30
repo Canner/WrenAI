@@ -454,7 +454,7 @@ Requires the `mcp` extra: `pip install 'wrenai[mcp]'`.
 | `--transport` | `stdio` | `stdio` or `http` |
 | `--host` | `127.0.0.1` | Bind host, `--transport http` only |
 | `--port` | `8080` | Bind port, `--transport http` only |
-| `--project` | discovered | Override project root |
+| `--project` | discovered | One path, or repeat `NAME=PATH` for two or more named stdio projects |
 | `--profile` | active profile | Connection profile name |
 | `--allow-write` | off | Enable the `store_query` write tool |
 | `--no-connect` | off | Transpile-only mode: disable `run_sql`, `dry_run`, `query_cube` |
@@ -490,10 +490,18 @@ default; there is no bearer-token auth in this version — treat it as local-onl
 
 | Group | Tools |
 |---|---|
+| Multi-project only | `list_projects` |
 | Query | `run_sql`, `dry_run`, `dry_plan`, `query_cube` |
 | Schema | `get_mdl`, `list_models`, `describe_model`, `get_data_source`, `list_cubes`, `describe_cube`, `list_functions` |
 | Knowledge | `get_instructions`, `recall_queries`, `get_context`, `describe_schema`, `list_stored_queries`, `list_knowledge` |
 | Write (`--allow-write`) | `store_query` |
+
+For multiple projects, use `wren serve mcp --project sales=./sales --project finance=./finance`.
+Use unique Python identifiers and pin each profile in its project's `wren_project.yml`.
+Only the query and schema tools, `get_instructions`, and `list_projects` are available.
+All except `list_projects` require a `project` name. No default is selected.
+This mode requires local stdio, allows at most one Spark project, and rejects
+`--profile`, `--allow-write`, `--no-connect` and `--service-config`.
 
 `run_sql`, `dry_run`, and `query_cube` are disabled under `--no-connect`.
 `store_query` is only registered when `--allow-write` is passed.

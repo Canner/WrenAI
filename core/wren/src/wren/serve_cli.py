@@ -44,14 +44,19 @@ def _mdl_is_stale(project: Path, mdl_path: Path) -> bool:
 
 
 def _serve_args(
-    project: Path,
+    project: Path | dict[str, Path],
     profile: str | None,
     allow_write: bool,
     no_connect: bool,
     strict: bool = False,
 ) -> list[str]:
     """Reconstruct the stdio `serve mcp` args for a client config."""
-    args = ["serve", "mcp", "--project", str(project)]
+    args = ["serve", "mcp"]
+    if isinstance(project, dict):
+        for name, path in project.items():
+            args.extend(["--project", f"{name}={path}"])
+    else:
+        args.extend(["--project", str(project)])
     if profile:
         args += ["--profile", profile]
     if allow_write:
@@ -68,7 +73,7 @@ def _print_connection_help(
     transport: str,
     host: str,
     port: int,
-    project: Path,
+    project: Path | dict[str, Path],
     profile: str | None,
     allow_write: bool,
     no_connect: bool,
@@ -138,9 +143,12 @@ def serve_mcp(
     port: Annotated[
         int, typer.Option("--port", help="Bind port for --transport http.")
     ] = 8080,
-    project: Annotated[
-        Optional[Path],
-        typer.Option("--project", help="Override project root."),
+    projects: Annotated[
+        Optional[list[str]],
+        typer.Option(
+            "--project",
+            help="Project path, or repeat NAME=PATH for multiple stdio projects.",
+        ),
     ] = None,
     profile: Annotated[
         Optional[str],
@@ -182,13 +190,6 @@ def serve_mcp(
     warble: Annotated[
         str, typer.Option("--warble", help="Warble compiler executable.")
     ] = "warble",
-    extra_project: Annotated[
-        Optional[list[str]],
-        typer.Option(
-            "--extra-project",
-            help="Add NAME=PATH for read-only stdio routing. Repeat for more projects.",
-        ),
-    ] = None,
     quiet: Annotated[
         bool,
         typer.Option(
@@ -202,12 +203,28 @@ def serve_mcp(
 
     Backed by an in-process WrenEngine — no ibis-server, no HTTP engine.
     """
-    if extra_project and (
-        service_config is not None or transport != "stdio" or allow_write or no_connect
-    ):
-        raise typer.BadParameter(
-            "--extra-project requires local stdio without --allow-write, --no-connect or --service-config"
-        )
+    paths = {}
+    project = None
+    if projects and len(projects) == 1:
+        project = Path(projects[0])
+    elif projects:
+        if (
+            service_config is not None
+            or transport != "stdio"
+            or allow_write
+            or no_connect
+            or profile is not None
+        ):
+            raise typer.BadParameter(
+                "Multiple projects require local stdio without --profile, --allow-write, --no-connect or --service-config"
+            )
+        for entry in projects:
+            alias, _, path = entry.partition("=")
+            if not alias.isidentifier() or alias in paths or not path:
+                raise typer.BadParameter(
+                    "Repeat --project NAME=PATH with unique project names"
+                )
+            paths[alias] = Path(path).expanduser()
     if service_config is not None:
         if (
             transport != "stdio"
@@ -259,42 +276,31 @@ def serve_mcp(
 
     from wren.mcp_server import run_server  # noqa: PLC0415
 
-    paths = {}
-    for entry in extra_project or []:
-        alias, _, path = entry.partition("=")
-        if not alias.isidentifier() or alias == "default" or alias in paths or not path:
-            raise typer.BadParameter(
-                "Expected a unique --extra-project NAME=PATH (default is reserved)"
-            )
-        paths[alias] = Path(path)
-
     if paths:
-        from wren.context import discover_project_path  # noqa: PLC0415
+        from wren.mcp_server import ProjectRegistry  # noqa: PLC0415
 
-        project = discover_project_path(str(project) if project else None)
-        if profile is None:
-            profile = _required_project_profile(project)
-        # Validate every binding before opening any engines.
         profiles = {
-            name: _required_project_profile(path.expanduser())
-            for name, path in paths.items()
+            name: _required_project_profile(path) for name, path in paths.items()
         }
-
-    ctx = _load_mcp_context(project, profile, allow_write, no_connect, strict)
-    if paths:
-        extra = {
+        contexts = {
             name: _load_mcp_context(path, profiles[name], False, False, strict)
             for name, path in paths.items()
         }
-        run_server(ctx, extra_projects=extra)
-        return
+        try:
+            ctx = ProjectRegistry(contexts)
+            banner_project = paths
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+    else:
+        ctx = _load_mcp_context(project, profile, allow_write, no_connect, strict)
+        banner_project = ctx.project
 
     if not quiet:
         _print_connection_help(
             transport=transport,
             host=host,
             port=port,
-            project=ctx.project,
+            project=banner_project,
             profile=profile,
             allow_write=allow_write,
             no_connect=no_connect,
@@ -309,6 +315,8 @@ def _required_project_profile(path: Path) -> str:
 
     from wren.context import load_project_config  # noqa: PLC0415
 
+    if not (path / "wren_project.yml").is_file():
+        raise typer.BadParameter(f"Project file not found: {path / 'wren_project.yml'}")
     try:
         config = load_project_config(path)
     except (OSError, yaml.YAMLError, UnicodeError) as exc:

@@ -187,35 +187,18 @@ the full tool/resource list and client wiring.
 
 ### Select a project per MCP call
 
-For a local stdio client trusted to access **all** configured projects, build
-each project and pin its connection profile before starting the server.
-Use read-only database credentials. Aliases select projects, they do not
-enforce access control.
+For a local stdio client trusted to access all configured projects, repeat
+`--project NAME=PATH` with unique names. Build each project and pin a read-only
+connection profile in its `wren_project.yml` before starting the server.
 
 ```bash
-wren serve mcp --project ./sales --extra-project finance=./finance
+wren serve mcp --project sales=./sales --project finance=./finance
 ```
 
-Repeat `--extra-project NAME=PATH` to add projects. Use Python identifiers
-as names. The reserved alias `default` selects the main project (sales here).
-`--profile` applies only to the main project. Each project requires a non-empty
-`profile` in `wren_project.yml` unless the main project uses `--profile`.
-Multi-project mode never falls back to the global active profile.
-
-Call `list_projects` to discover aliases. For example, call `list_cubes`
-with `{"project":"finance"}` and pass the same alias to `query_cube`.
-Omitting `project` selects the default on every call. Unknown aliases fail.
-
-Check for `list_projects` before sending a selector, especially after reconnecting.
-Older single-project servers may ignore it. Updated single-project servers reject it.
-Use at most one Spark project per server because Spark Connect may reuse a session.
-After editing project files, rebuild and restart the server. Schema discovery can
-read live files while multi-project `get_mdl` and `query_cube` use the engine's
-startup manifest.
-
-This mode exposes query and schema tools only. It omits knowledge, memory,
-resources and prompts, and cannot be combined with HTTP, governed mode,
-`--allow-write` or `--no-connect`.
+Use `list_projects` to discover project names. Pass an explicit `project` to
+every other tool, including `get_instructions`. There is no default. See the
+[MCP guide](../../docs/core/guides/mcp.md#multiple-projects-over-stdio)
+for the supported tools and connection restrictions.
 
 ---
 

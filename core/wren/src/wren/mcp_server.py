@@ -14,11 +14,12 @@ import json
 from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
-from typing import Any, Callable
+from typing import Annotated, Any, Callable
 
 from loguru import logger
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
+from pydantic import Field
 
 from wren._json_values import normalize_value, unique_column_names
 from wren.model.data_source import DataSource
@@ -98,15 +99,14 @@ def _query_cube_with_limit_probe(
 class ProjectRegistry:
     """Bind one project context per call without changing shared server state."""
 
-    def __init__(
-        self, default: ServeContext, extra: dict[str, ServeContext] | None = None
-    ):
-        self.default = default
-        self.projects = {"default": default}
-        for name, ctx in (extra or {}).items():
-            if not name.isidentifier() or name in self.projects:
-                raise ValueError("Invalid or reserved project alias")
-            self.projects[name] = ctx
+    def __init__(self, contexts: ServeContext | dict[str, ServeContext]):
+        self.single = contexts if isinstance(contexts, ServeContext) else None
+        self.projects = dict(contexts) if isinstance(contexts, dict) else {}
+        if self.single is None and (
+            len(self.projects) < 2
+            or any(not name.isidentifier() for name in self.projects)
+        ):
+            raise ValueError("Expected at least two named projects")
         if self.multi and any(
             ctx.allow_write or ctx.no_connect for ctx in self.projects.values()
         ):
@@ -127,7 +127,24 @@ class ProjectRegistry:
 
     @property
     def multi(self) -> bool:
-        return len(self.projects) > 1
+        return self.single is None
+
+    def resolve(self, project: str | None) -> ServeContext:
+        if self.single is not None:
+            return self.single
+        if not isinstance(project, str) or project not in self.projects:
+            raise ValueError(
+                f"Missing or unknown project. Available projects: {', '.join(self.projects)}"
+            )
+        return self.projects[project]
+
+    def entries(self, ctx: ServeContext, key: str, loader: Callable) -> list:
+        if not self.multi:
+            return loader(ctx.project)
+        from wren.context import _convert_keys_to_snake  # noqa: PLC0415
+
+        manifest = json.loads(base64.b64decode(ctx.engine.manifest_str))
+        return _convert_keys_to_snake(manifest.get(key) or [])
 
     def tool(self, mcp: FastMCP, *, annotations: ToolAnnotations):
         """Expose the handler signature to FastMCP with the internal ctx removed."""
@@ -143,19 +160,18 @@ class ProjectRegistry:
                     inspect.Parameter(
                         "project",
                         inspect.Parameter.KEYWORD_ONLY,
-                        default="default",
-                        annotation=str,
+                        annotation=Annotated[
+                            str,
+                            Field(
+                                description="Project name returned by list_projects."
+                            ),
+                        ],
                     )
                 )
 
             @wraps(handler)
-            def routed(*args, project="default", **kwargs):
-                alias = project
-                if alias not in self.projects:
-                    raise ValueError(
-                        "Unknown project alias. Use list_projects to see available projects."
-                    )
-                return handler(self.projects[alias], *args, **kwargs)
+            def routed(*args, project=None, **kwargs):
+                return handler(self.resolve(project), *args, **kwargs)
 
             routed.__signature__ = signature.replace(parameters=params)
             return mcp.tool(annotations=annotations)(routed)
@@ -164,7 +180,7 @@ class ProjectRegistry:
 
 
 def _register_query_tools(mcp: FastMCP, registry: ProjectRegistry) -> None:
-    if not registry.default.no_connect:
+    if registry.single is None or not registry.single.no_connect:
 
         @registry.tool(
             mcp,
@@ -295,7 +311,7 @@ def _register_context_tools(mcp: FastMCP, registry: ProjectRegistry) -> None:
         """
         from wren.context import load_models  # noqa: PLC0415
 
-        models = load_models(ctx.project)
+        models = registry.entries(ctx, "models", load_models)
         result = []
         for model in models:
             description = model.get("description")
@@ -318,7 +334,7 @@ def _register_context_tools(mcp: FastMCP, registry: ProjectRegistry) -> None:
         """Describe a model's columns, primary key, ref SQL, and relationships."""
         from wren.context import load_models, load_relationships  # noqa: PLC0415
 
-        models = load_models(ctx.project)
+        models = registry.entries(ctx, "models", load_models)
         model = next((m for m in models if m.get("name") == name), None)
         if model is None:
             raise ValueError(f"Model '{name}' not found.")
@@ -335,7 +351,7 @@ def _register_context_tools(mcp: FastMCP, registry: ProjectRegistry) -> None:
 
         relationships = [
             rel
-            for rel in load_relationships(ctx.project)
+            for rel in registry.entries(ctx, "relationships", load_relationships)
             if name in (rel.get("models") or [])
         ]
 
@@ -355,6 +371,12 @@ def _register_context_tools(mcp: FastMCP, registry: ProjectRegistry) -> None:
         """Return the project's configured data source (SQL dialect)."""
         from wren.context import load_project_config  # noqa: PLC0415
 
+        if registry.multi:
+            return {
+                "data_source": json.loads(
+                    base64.b64decode(ctx.engine.manifest_str)
+                ).get("dataSource")
+            }
         return {"data_source": load_project_config(ctx.project).get("data_source")}
 
     @registry.tool(
@@ -368,7 +390,7 @@ def _register_context_tools(mcp: FastMCP, registry: ProjectRegistry) -> None:
         """
         from wren.context import load_cubes  # noqa: PLC0415
 
-        cubes = load_cubes(ctx.project)
+        cubes = registry.entries(ctx, "cubes", load_cubes)
         result = []
         for cube in cubes:
             result.append(
@@ -402,7 +424,7 @@ def _register_context_tools(mcp: FastMCP, registry: ProjectRegistry) -> None:
         """Return the full definition of a cube (measures, dimensions, etc)."""
         from wren.context import load_cubes  # noqa: PLC0415
 
-        cubes = load_cubes(ctx.project)
+        cubes = registry.entries(ctx, "cubes", load_cubes)
         cube = next((c for c in cubes if c.get("name") == name), None)
         if cube is None:
             raise ValueError(f"Cube '{name}' not found.")
@@ -429,18 +451,19 @@ def _register_context_tools(mcp: FastMCP, registry: ProjectRegistry) -> None:
         )
         return {"functions": [f.to_dict() for f in session.get_available_functions()]}
 
-
-def _register_knowledge_tools(mcp: FastMCP, ctx: ServeContext) -> None:
-    @mcp.tool(
+    @registry.tool(
+        mcp,
         annotations=ToolAnnotations(title="Get Instructions", readOnlyHint=True),
     )
-    def get_instructions() -> dict:
+    def get_instructions(ctx: ServeContext) -> dict:
         """Return business rules and instructions from knowledge/rules/*.md."""
         from wren.context import load_rules  # noqa: PLC0415
 
         content, used_legacy = load_rules(ctx.project)
         return {"instructions": content or "", "used_legacy": used_legacy}
 
+
+def _register_knowledge_tools(mcp: FastMCP, ctx: ServeContext) -> None:
     @mcp.tool(
         annotations=ToolAnnotations(title="Recall Queries", readOnlyHint=True),
     )
@@ -754,31 +777,38 @@ def _register_prompts(mcp: FastMCP, ctx: ServeContext) -> None:
         return _workflow_text(ctx, question)
 
 
-class _SingleProjectServer(FastMCP):
+class _ProjectServer(FastMCP):
+    def __init__(self, registry: ProjectRegistry):
+        self.registry = registry
+        super().__init__("wren")
+
     async def call_tool(self, name: str, arguments: dict[str, Any]):
-        # FastMCP drops undeclared arguments before the tool handler runs.
-        if arguments and "project" in arguments:
+        # Validate before FastMCP drops undeclared fields or rejects missing ones.
+        if self.registry.multi:
+            if name != "list_projects":
+                self.registry.resolve((arguments or {}).get("project"))
+        elif arguments and "project" in arguments:
             raise ValueError("A single-project server cannot honor a project selector")
         return await super().call_tool(name, arguments)
 
 
-def build_server(
-    ctx: ServeContext, *, extra_projects: dict[str, ServeContext] | None = None
-) -> FastMCP:
+def build_server(ctx: ServeContext | ProjectRegistry) -> FastMCP:
     """Build and register all tools on a FastMCP server instance."""
-    registry = ProjectRegistry(ctx, extra_projects)
-    mcp = FastMCP("wren") if registry.multi else _SingleProjectServer("wren")
+    registry = ctx if isinstance(ctx, ProjectRegistry) else ProjectRegistry(ctx)
+    mcp = _ProjectServer(registry)
     _register_query_tools(mcp, registry)
     _register_context_tools(mcp, registry)
     if registry.multi:
 
         @mcp.tool(annotations=ToolAnnotations(title="List Projects", readOnlyHint=True))
         def list_projects() -> dict:
-            """List aliases accepted by the project argument. Omission selects default."""
-            return {"projects": list(registry.projects), "default": "default"}
+            """List names for the required project argument on all other tools."""
+            return {"projects": list(registry.projects)}
 
         return mcp
 
+    ctx = registry.single
+    assert ctx is not None
     _register_knowledge_tools(mcp, ctx)
     if ctx.allow_write:
         _register_write_tools(mcp, ctx)
@@ -789,22 +819,16 @@ def build_server(
 
 
 def run_server(
-    ctx: ServeContext,
+    ctx: ServeContext | ProjectRegistry,
     *,
-    extra_projects: dict[str, ServeContext] | None = None,
     transport: str = "stdio",
     host: str = "127.0.0.1",
     port: int = 8080,
 ) -> None:
     """Build the FastMCP server and run it on the given transport."""
-    if extra_projects and transport != "stdio":
+    if isinstance(ctx, ProjectRegistry) and ctx.multi and transport != "stdio":
         raise ValueError("Multi-project mode requires stdio transport")
-    mcp = (
-        build_server(ctx, extra_projects=extra_projects)
-        if extra_projects
-        else build_server(ctx)
-    )
-
+    mcp = build_server(ctx)
     if transport == "stdio":
         mcp.run(transport="stdio")
     elif transport == "http":
