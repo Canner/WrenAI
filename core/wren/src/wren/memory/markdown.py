@@ -93,20 +93,33 @@ def load_query_pairs(project_path: Path) -> list[dict]:
     return pairs
 
 
-def _resolve_slug(base: str, nl: str, sql_dir: Path) -> str:
+def _resolve_slug(base: str, nl: str, datasource: str | None, sql_dir: Path) -> str:
     """Deterministic slug; reuse the file for the same NL, suffix on collision."""
+    # Look at every file before taking a free name: a deleted pair leaves a gap in
+    # the numbering, and a file can be renamed by hand. The datasource has to match
+    # too, so a file for another datasource is not overwritten. If several files
+    # match, the last one is the one recall keeps.
+    nls: dict[str, str | None] = {}
+    match = None
+    for md in sorted(sql_dir.glob("*.md")):
+        try:
+            fm = parse_query_markdown(md)
+        except UnicodeDecodeError:
+            continue  # not UTF-8: leave it alone, it can't hold this pair
+        nls[md.stem] = fm.get("nl")
+        if fm.get("nl") == nl and (fm.get("datasource") or None) == (
+            datasource or None
+        ):
+            match = md.stem
+    if match is not None:
+        return match
     candidate = base
     n = 1
-    while True:
-        dest = sql_dir / f"{candidate}.md"
-        if not dest.exists():
-            return candidate
-        # Same NL → same logical pair → reuse (update in place).
-        existing = parse_query_markdown(dest).get("nl")
-        if existing == nl:
-            return candidate
+    # Same NL under its own slug → same logical pair → reuse (update in place).
+    while (sql_dir / f"{candidate}.md").exists() and nls.get(candidate) != nl:
         n += 1
         candidate = f"{base}-{n}"
+    return candidate
 
 
 def render_query_markdown(
@@ -157,7 +170,7 @@ def write_query_markdown(
     nl = nl.strip()  # canonical form — stored, slugged, and matched consistently
     sql_dir = knowledge_sql_dir(project_path)
     sql_dir.mkdir(parents=True, exist_ok=True)
-    slug = _resolve_slug(slugify(nl), nl, sql_dir)
+    slug = _resolve_slug(slugify(nl), nl, datasource, sql_dir)
     dest = sql_dir / f"{slug}.md"
     # Preserve any user-authored notes below the frontmatter when updating in place.
     existing_body = parse_query_markdown(dest).get("_body") if dest.exists() else None

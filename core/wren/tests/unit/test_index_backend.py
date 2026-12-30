@@ -41,11 +41,38 @@ def test_grep_search_no_match(tmp_path):
     assert GrepIndex(tmp_path).search("xyzzy unrelated", limit=3) == []
 
 
+def test_grep_returns_the_updated_sql_when_files_repeat_an_nl(tmp_path):
+    """An update goes to the last file, so recall must not return an earlier one."""
+    sql_dir = tmp_path / "knowledge" / "sql"
+    sql_dir.mkdir(parents=True)
+    for name in ("revenue-2.md", "revenue-3.md"):
+        (sql_dir / name).write_text("---\nnl: Revenue?\nsql: SELECT 1\n---\n")
+    write_query_markdown(tmp_path, "Revenue?", "SELECT 2")
+
+    hits = GrepIndex(tmp_path).search("Revenue?", limit=3)
+    assert [h["sql_query"] for h in hits] == ["SELECT 2"]
+
+
 def test_grep_search_datasource_filter(tmp_path):
     write_query_markdown(tmp_path, "Revenue pg", "SELECT 1", datasource="postgres")
     write_query_markdown(tmp_path, "Revenue bq", "SELECT 2", datasource="bigquery")
     hits = GrepIndex(tmp_path).search("revenue", limit=5, datasource="postgres")
     assert [h["nl_query"] for h in hits] == ["Revenue pg"]
+
+
+def test_grep_keeps_the_same_question_for_each_datasource(tmp_path):
+    sql_dir = tmp_path / "knowledge" / "sql"
+    sql_dir.mkdir(parents=True)
+    for name, datasource in (("bq.md", "bigquery"), ("pg.md", "postgres")):
+        (sql_dir / name).write_text(
+            f"---\nnl: Revenue?\nsql: SELECT '{name}'\ndatasource: {datasource}\n---\n"
+        )
+
+    idx = GrepIndex(tmp_path)
+    for name, datasource in (("bq.md", "bigquery"), ("pg.md", "postgres")):
+        hits = idx.search("Revenue?", datasource=datasource)
+        assert [h["sql_query"] for h in hits] == [f"SELECT '{name}'"]
+    assert len(idx.search("Revenue?")) == 2
 
 
 def test_grep_rebuild_and_status_and_reset(tmp_path):

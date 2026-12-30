@@ -98,6 +98,78 @@ def test_slug_collision_gets_suffix(tmp_path):
     assert len(list((tmp_path / "knowledge" / "sql").glob("*.md"))) == 2
 
 
+def test_same_nl_reuses_its_file_after_an_earlier_one_is_deleted(tmp_path):
+    """A gap in the numbering must not split one question over two files."""
+    write_query_markdown(tmp_path, "总收入是多少", "SELECT 1")
+    gap = write_query_markdown(tmp_path, "有多少客户", "SELECT 2")
+    stored = write_query_markdown(tmp_path, "有多少订单", "SELECT 3")
+    assert stored.name == "query-3.md"
+    gap.unlink()
+
+    assert write_query_markdown(tmp_path, "有多少订单", "SELECT 4") == stored
+    pairs = load_query_pairs(tmp_path)
+    assert [p["sql"] for p in pairs if p["nl"] == "有多少订单"] == ["SELECT 4"]
+    # A new question still takes the free name.
+    assert write_query_markdown(tmp_path, "退款是多少", "SELECT 5") == gap
+
+
+def test_update_reaches_the_pair_the_index_keeps_when_files_repeat_an_nl(tmp_path):
+    """Projects already split by the gap: the last file loaded is the one that counts."""
+    sql_dir = tmp_path / "knowledge" / "sql"
+    sql_dir.mkdir(parents=True)
+    for name in ("revenue-2.md", "revenue-3.md"):
+        (sql_dir / name).write_text("---\nnl: Revenue?\nsql: SELECT 1\n---\n")
+
+    write_query_markdown(tmp_path, "Revenue?", "SELECT 2")
+    assert {p["nl"]: p["sql"] for p in load_query_pairs(tmp_path)} == {
+        "Revenue?": "SELECT 2"
+    }
+    assert len(list(sql_dir.glob("*.md"))) == 2
+
+
+def test_same_nl_reuses_a_file_renamed_by_hand(tmp_path):
+    """The question identifies the pair, not the file name; notes are kept."""
+    renamed = write_query_markdown(tmp_path, "Revenue?", "SELECT 1").rename(
+        tmp_path / "knowledge" / "sql" / "z.md"
+    )
+    renamed.write_text(renamed.read_text() + "\nChecked by finance.\n")
+
+    assert write_query_markdown(tmp_path, "Revenue?", "SELECT 2") == renamed
+    assert [p["sql"] for p in load_query_pairs(tmp_path)] == ["SELECT 2"]
+    assert "Checked by finance." in renamed.read_text()
+
+
+def test_update_goes_to_the_file_for_the_same_datasource(tmp_path):
+    """Files for other datasources that hold the same question are left alone."""
+    sql_dir = tmp_path / "knowledge" / "sql"
+    sql_dir.mkdir(parents=True)
+    for name, datasource in (("bq.md", "bigquery"), ("pg.md", "postgres")):
+        (sql_dir / name).write_text(
+            f"---\nnl: Revenue?\nsql: SELECT 1\ndatasource: {datasource}\n---\n"
+        )
+
+    write_query_markdown(tmp_path, "Revenue?", "SELECT 2", datasource="bigquery")
+    write_query_markdown(tmp_path, "Revenue?", "SELECT 3", datasource="mysql")
+    assert {p["path"]: p["sql"] for p in load_query_pairs(tmp_path)} == {
+        "knowledge/sql/bq.md": "SELECT 2",
+        "knowledge/sql/pg.md": "SELECT 1",
+        "knowledge/sql/revenue.md": "SELECT 3",
+    }
+
+
+def test_undecodable_sibling_does_not_block_a_write(tmp_path):
+    """A file that is not UTF-8 is skipped by the lookup and left unchanged."""
+    sql_dir = tmp_path / "knowledge" / "sql"
+    sql_dir.mkdir(parents=True)
+    sibling = sql_dir / "revenue-2.md"
+    sibling.write_text("---\nnl: Revenue?\nsql: SELECT 1\n---\n", encoding="utf-16")
+    before = sibling.read_bytes()
+
+    stored = write_query_markdown(tmp_path, "Revenue?", "SELECT 2")
+    assert stored.name == "revenue.md"
+    assert sibling.read_bytes() == before
+
+
 def test_parse_source_handles_null_tags():
     """A null/empty tags value must not crash export's source parsing."""
     from wren.memory.cli import _parse_source  # noqa: PLC0415
