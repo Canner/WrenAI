@@ -127,6 +127,18 @@ def test_update_reaches_the_pair_the_index_keeps_when_files_repeat_an_nl(tmp_pat
     assert len(list(sql_dir.glob("*.md"))) == 2
 
 
+def test_same_nl_reuses_a_file_renamed_by_hand(tmp_path):
+    """The question identifies the pair, not the file name; notes are kept."""
+    renamed = write_query_markdown(tmp_path, "Revenue?", "SELECT 1").rename(
+        tmp_path / "knowledge" / "sql" / "z.md"
+    )
+    renamed.write_text(renamed.read_text() + "\nChecked by finance.\n")
+
+    assert write_query_markdown(tmp_path, "Revenue?", "SELECT 2") == renamed
+    assert [p["sql"] for p in load_query_pairs(tmp_path)] == ["SELECT 2"]
+    assert "Checked by finance." in renamed.read_text()
+
+
 def test_undecodable_sibling_does_not_block_a_write(tmp_path):
     """A file that is not UTF-8 is skipped by the lookup and left unchanged."""
     sql_dir = tmp_path / "knowledge" / "sql"
