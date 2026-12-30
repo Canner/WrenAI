@@ -767,7 +767,8 @@ def test_peer_project_cli(tmp_path, monkeypatch):
     assert result.exit_code == 0, result.output
     load.assert_called_with(Path("other"), "pinned", False, False, False)
     assert list(run.call_args.args[0].projects) == ["finance", "sales"]
-    assert "--project finance=main --project sales=other" in result.output
+    for alias, path in (("finance", "main"), ("sales", "other")):
+        assert f"{alias}={Path(path).absolute()}" in result.output
 
 
 def test_multi_project_rejects_http_before_build(tmp_path, monkeypatch):
@@ -880,7 +881,7 @@ def test_multi_project_cube_uses_startup_manifest(tmp_path):
     assert "LIMIT 5" in result["sql"].upper()
 
 
-def test_peer_stdio_duckdb(tmp_path):
+def test_peer_stdio_duckdb(tmp_path, monkeypatch):
     import asyncio  # noqa: PLC0415
     import json  # noqa: PLC0415
     import sys  # noqa: PLC0415
@@ -889,7 +890,10 @@ def test_peer_stdio_duckdb(tmp_path):
     from mcp.client.stdio import stdio_client  # noqa: PLC0415
 
     duckdb = pytest.importorskip("duckdb")
-    args = ["-c", "from wren.cli import app; app()", "serve", "mcp", "--quiet"]
+    from wren.serve_cli import _serve_args  # noqa: PLC0415
+
+    monkeypatch.chdir(tmp_path)
+    projects = {}
     profiles = ["profiles:"]
     for name, value in (("sales", 1), ("finance", 42)):
         root = tmp_path / name
@@ -911,11 +915,16 @@ def test_peer_stdio_duckdb(tmp_path):
                 "    format: duckdb",
             ]
         )
-        args.extend(["--project", f"{name}={root}"])
+        projects[name] = Path(name)
+    # Register relative paths, then launch the generated command from another cwd.
+    args = _serve_args(projects, profile=None, allow_write=False, no_connect=False)
+    client_dir = tmp_path / "client"
+    client_dir.mkdir()
     (tmp_path / "profiles.yml").write_text("\n".join(profiles))
     params = StdioServerParameters(
         command=sys.executable,
-        args=args,
+        args=["-c", "from wren.cli import app; app()", *args, "--quiet"],
+        cwd=client_dir,
         env={"WREN_HOME": str(tmp_path), "PYTHONUTF8": "1"},
     )
 

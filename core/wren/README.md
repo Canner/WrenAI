@@ -188,7 +188,9 @@ the full tool/resource list and client wiring.
 ### Select a project per MCP call
 
 For a local stdio client trusted to access all configured projects, repeat
-`--project NAME=PATH` with unique names. Build each project and pin a read-only
+`--project NAME=PATH`. Each name must be a unique Python identifier.
+For example, `sales_eu` is valid and `sales-eu` is rejected.
+Build each project and pin a read-only
 connection profile in its `wren_project.yml` before starting the server.
 
 ```bash

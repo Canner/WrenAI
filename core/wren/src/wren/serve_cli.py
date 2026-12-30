@@ -53,8 +53,9 @@ def _serve_args(
     """Reconstruct the stdio `serve mcp` args for a client config."""
     args = ["serve", "mcp"]
     if isinstance(project, dict):
+        # Clients may launch the registered command from another working directory.
         for name, path in project.items():
-            args.extend(["--project", f"{name}={path}"])
+            args.extend(["--project", f"{name}={path.absolute()}"])
     else:
         args.extend(["--project", str(project)])
     if profile:
