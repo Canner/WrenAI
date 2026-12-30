@@ -139,6 +139,24 @@ def test_same_nl_reuses_a_file_renamed_by_hand(tmp_path):
     assert "Checked by finance." in renamed.read_text()
 
 
+def test_update_goes_to_the_file_for_the_same_datasource(tmp_path):
+    """Files for other datasources that hold the same question are left alone."""
+    sql_dir = tmp_path / "knowledge" / "sql"
+    sql_dir.mkdir(parents=True)
+    for name, datasource in (("bq.md", "bigquery"), ("pg.md", "postgres")):
+        (sql_dir / name).write_text(
+            f"---\nnl: Revenue?\nsql: SELECT 1\ndatasource: {datasource}\n---\n"
+        )
+
+    write_query_markdown(tmp_path, "Revenue?", "SELECT 2", datasource="bigquery")
+    write_query_markdown(tmp_path, "Revenue?", "SELECT 3", datasource="mysql")
+    assert {p["path"]: p["sql"] for p in load_query_pairs(tmp_path)} == {
+        "knowledge/sql/bq.md": "SELECT 2",
+        "knowledge/sql/pg.md": "SELECT 1",
+        "knowledge/sql/revenue.md": "SELECT 3",
+    }
+
+
 def test_undecodable_sibling_does_not_block_a_write(tmp_path):
     """A file that is not UTF-8 is skipped by the lookup and left unchanged."""
     sql_dir = tmp_path / "knowledge" / "sql"

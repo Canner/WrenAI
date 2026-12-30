@@ -60,6 +60,21 @@ def test_grep_search_datasource_filter(tmp_path):
     assert [h["nl_query"] for h in hits] == ["Revenue pg"]
 
 
+def test_grep_keeps_the_same_question_for_each_datasource(tmp_path):
+    sql_dir = tmp_path / "knowledge" / "sql"
+    sql_dir.mkdir(parents=True)
+    for name, datasource in (("bq.md", "bigquery"), ("pg.md", "postgres")):
+        (sql_dir / name).write_text(
+            f"---\nnl: Revenue?\nsql: SELECT '{name}'\ndatasource: {datasource}\n---\n"
+        )
+
+    idx = GrepIndex(tmp_path)
+    for name, datasource in (("bq.md", "bigquery"), ("pg.md", "postgres")):
+        hits = idx.search("Revenue?", datasource=datasource)
+        assert [h["sql_query"] for h in hits] == [f"SELECT '{name}'"]
+    assert len(idx.search("Revenue?")) == 2
+
+
 def test_grep_rebuild_and_status_and_reset(tmp_path):
     _seed(tmp_path)
     idx = GrepIndex(tmp_path)
