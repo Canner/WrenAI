@@ -127,6 +127,19 @@ def test_update_reaches_the_pair_the_index_keeps_when_files_repeat_an_nl(tmp_pat
     assert len(list(sql_dir.glob("*.md"))) == 2
 
 
+def test_undecodable_sibling_does_not_block_a_write(tmp_path):
+    """A file that is not UTF-8 is skipped by the lookup and left unchanged."""
+    sql_dir = tmp_path / "knowledge" / "sql"
+    sql_dir.mkdir(parents=True)
+    sibling = sql_dir / "revenue-2.md"
+    sibling.write_text("---\nnl: Revenue?\nsql: SELECT 1\n---\n", encoding="utf-16")
+    before = sibling.read_bytes()
+
+    stored = write_query_markdown(tmp_path, "Revenue?", "SELECT 2")
+    assert stored.name == "revenue.md"
+    assert sibling.read_bytes() == before
+
+
 def test_parse_source_handles_null_tags():
     """A null/empty tags value must not crash export's source parsing."""
     from wren.memory.cli import _parse_source  # noqa: PLC0415

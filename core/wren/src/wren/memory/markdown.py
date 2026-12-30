@@ -100,8 +100,14 @@ def _resolve_slug(base: str, nl: str, sql_dir: Path) -> str:
     # If several files hold it, the last one is the one load_queries keeps.
     family = re.compile(rf"{re.escape(base)}(-\d+)?")
     for md in sorted(sql_dir.glob(f"{base}*.md"), reverse=True):
+        if not family.fullmatch(md.stem):
+            continue
+        try:
+            existing = parse_query_markdown(md).get("nl")
+        except UnicodeDecodeError:
+            continue  # not UTF-8: leave it alone, it can't hold this pair
         # Same NL → same logical pair → reuse (update in place).
-        if family.fullmatch(md.stem) and parse_query_markdown(md).get("nl") == nl:
+        if existing == nl:
             return md.stem
     candidate = base
     n = 1
