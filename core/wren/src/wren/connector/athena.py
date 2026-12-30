@@ -231,10 +231,8 @@ def _build_athena_arrow_table(cursor) -> pa.Table:
             for i in range(len(fields))
         ]
 
-    return pa.table(
-        dict(zip([f.name for f in fields], arrays, strict=False)),
-        schema=schema,
-    )
+    # Build positionally: a dict keyed by column name drops duplicate names.
+    return pa.Table.from_arrays(arrays, schema=schema)
 
 
 def _build_connect_kwargs(connection_info) -> dict[str, Any]:
