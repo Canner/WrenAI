@@ -90,7 +90,34 @@ Streamable HTTP endpoint on that host/port instead of spawning a process.
 HTTP binds to `127.0.0.1` by default and ships no bearer-token auth in this
 version — keep it local.
 
-## What the client gets
+## Multiple projects over stdio
+
+For a local stdio client trusted to access all configured projects, repeat
+`--project NAME=PATH`. Each name must be a unique Python identifier.
+For example, `sales_eu` is valid and `sales-eu` is rejected.
+Build each project and pin a read-only
+connection profile in its `wren_project.yml` before starting the server.
+
+```bash
+wren serve mcp --project sales=./sales --project finance=./finance
+```
+
+Call `list_projects` to discover names. Every other tool requires an explicit
+`project` on every call. For example, call `get_instructions` and `list_cubes`
+with `{"project":"finance"}` before passing the same name to `query_cube`.
+There is no default. Missing or unknown names return the available names.
+Check for `list_projects` after reconnecting because older servers may ignore
+a selector. Never retry a scoped call without its selector.
+
+This mode exposes query tools, schema tools, `get_instructions` and
+`list_projects`. Other knowledge tools, writes, resources and prompts are
+unavailable. Project names route calls and grant no additional isolation.
+Use at most one Spark project. HTTP, governed mode, `--profile`, `--allow-write`
+and `--no-connect` are incompatible with this mode. Schema discovery and cube
+queries use the startup manifest. Rebuild and restart after schema edits.
+Business rules are read from the selected project on each call.
+
+## What the client gets in single-project mode
 
 - **Query tools** — `run_sql`, `dry_run`, `dry_plan`, `query_cube`
 - **Schema tools** — `get_mdl`, `list_models`, `describe_model`,

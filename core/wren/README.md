@@ -185,6 +185,23 @@ Requires `wren context build` to have already run and the `mcp` extra:
 [CLI reference](../../docs/core/reference/cli.md#wren-serve--mcp-server) for
 the full tool/resource list and client wiring.
 
+### Select a project per MCP call
+
+For a local stdio client trusted to access all configured projects, repeat
+`--project NAME=PATH`. Each name must be a unique Python identifier.
+For example, `sales_eu` is valid and `sales-eu` is rejected.
+Build each project and pin a read-only
+connection profile in its `wren_project.yml` before starting the server.
+
+```bash
+wren serve mcp --project sales=./sales --project finance=./finance
+```
+
+Use `list_projects` to discover project names. Pass an explicit `project` to
+every other tool, including `get_instructions`. There is no default. See the
+[MCP guide](../../docs/core/guides/mcp.md#multiple-projects-over-stdio)
+for the supported tools and connection restrictions.
+
 ---
 
 ## Connection profiles
