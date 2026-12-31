@@ -1,4 +1,4 @@
-"""Unit tests for ``wren query --output json``.
+"""Unit tests for ``wren query --output``.
 
 Uses typer's CliRunner with a mocked WrenEngine so no real database is needed.
 """
@@ -21,17 +21,22 @@ pytestmark = pytest.mark.unit
 runner = CliRunner()
 
 
-def _query_json(table: pa.Table) -> list[dict]:
+def _query_stdout(table: pa.Table, output: str) -> str:
     engine = MagicMock()
     engine.__enter__ = MagicMock(return_value=engine)
     engine.__exit__ = MagicMock(return_value=False)
     engine.query.return_value = table
     with patch("wren.cli._build_engine", return_value=engine):
         result = runner.invoke(
-            app, ["query", "--sql", "SELECT 1", "--output", "json", "--quiet"]
+            app, ["query", "--sql", "SELECT 1", "--output", output, "--quiet"]
         )
     assert result.exit_code == 0, result.output
-    return [json.loads(line) for line in result.stdout.splitlines() if line]
+    return result.stdout
+
+
+def _query_json(table: pa.Table) -> list[dict]:
+    lines = _query_stdout(table, "json").splitlines()
+    return [json.loads(line) for line in lines if line]
 
 
 def test_json_output_keeps_dates_and_timestamps_as_iso_strings():
@@ -118,3 +123,26 @@ def test_json_output_keeps_columns_that_share_a_name():
         {"id": 1, "id_1": 10, "name": "ann"},
         {"id": 2, "id_1": 20, "name": "bob"},
     ]
+
+
+def test_csv_output_keeps_integers_in_a_column_with_nulls():
+    # 2**53 + 1 is the first integer a float64 cannot hold.
+    table = pa.table(
+        {"id": [1, 2], "order_id": pa.array([9007199254740993, None], pa.int64())}
+    )
+
+    assert _query_stdout(table, "csv").split() == [
+        "id,order_id",
+        "1,9007199254740993",
+        "2,",
+    ]
+
+
+def test_table_output_keeps_integers_in_a_column_with_nulls():
+    table = pa.table(
+        {"id": [1, 2], "order_id": pa.array([9007199254740993, None], pa.int64())}
+    )
+
+    rows = [line.split() for line in _query_stdout(table, "table").splitlines()]
+
+    assert rows == [["id", "order_id"], ["1", "9007199254740993"], ["2", "None"]]
