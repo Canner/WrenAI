@@ -88,7 +88,8 @@ The goal is not to memorize every answer. The goal is to make the agent better a
 ## When to re-index
 
 `wren memory store` writes the confirmed NL→SQL pair to `knowledge/sql/` and indexes it. The
-schema/rules side of the index is rebuilt with:
+schema and query index is incrementally updated (reusing vectors for unchanged items; pass
+`--full` to re-embed everything) with:
 
 ```bash
 wren memory index
