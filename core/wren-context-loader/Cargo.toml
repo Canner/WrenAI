@@ -15,7 +15,7 @@ categories = ["database"]
 # source branch was deleted on merge, and a deleted ref fails only on a cold cache, so the break
 # surfaces on someone else's machine rather than the author's.
 warble = "=0.13.0"
-wren-core-base = { path = "../wren-core-base", version = "0.9.0" }
+wren-core-base = { path = "../wren-core-base", version = "0.9.1" }
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
 serde_json = "1"

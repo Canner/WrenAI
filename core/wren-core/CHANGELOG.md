@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.9.1](https://github.com/Canner/WrenAI/compare/wren-semantic-core-v0.9.0...wren-semantic-core-v0.9.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* **core:** bound the names of columns joined under a relation alias ([#2924](https://github.com/Canner/WrenAI/issues/2924)) ([5ceef2d](https://github.com/Canner/WrenAI/commit/5ceef2df4d4b826755d231f0aed44341a04a9e06))
+* **core:** map parameterized decimal types such as DECIMAL(12, 2) to Arrow decimals ([#2956](https://github.com/Canner/WrenAI/issues/2956)) ([0e21317](https://github.com/Canner/WrenAI/commit/0e213178bfaf2f1b7f78abf8d0d274cd04d47324))
+* **core:** read a cube measure's own name as the base column in cycle validation ([#2942](https://github.com/Canner/WrenAI/issues/2942)) ([a5eb219](https://github.com/Canner/WrenAI/commit/a5eb219c3cf51055e1c02d22577b94f578db1b98))
+* **wren-core:** keep cube filter precedence for compound dimension expressions ([#2968](https://github.com/Canner/WrenAI/issues/2968)) ([4af6aee](https://github.com/Canner/WrenAI/commit/4af6aee511c1a746bcacefd290de65b91050898b))
+
 ## [0.9.0](https://github.com/Canner/WrenAI/compare/wren-semantic-core-v0.5.2...wren-semantic-core-v0.9.0) (2026-12-17)
 
 
