@@ -132,10 +132,12 @@ def _clickhouse_data_type_to_arrow(node: Any) -> pa.DataType:
         return pa.decimal128(38, 9)
 
     if kind in (T.DATETIME, T.DATETIME64):
+        # Not "ns": it ends in 2262, but DateTime64 goes up to 2299. The driver's
+        # datetime values carry microseconds at most.
         tz = _clickhouse_extract_datetime_tz(node)
         if tz:
-            return pa.timestamp("ns", tz=tz)
-        return pa.timestamp("ns")
+            return pa.timestamp("us", tz=tz)
+        return pa.timestamp("us")
 
     if kind == T.ARRAY:
         inner = node.expressions[0] if node.expressions else None

@@ -5,6 +5,7 @@ Pure-Python — no Docker, no real ClickHouse instance.
 
 from __future__ import annotations
 
+import datetime as dt
 from unittest.mock import MagicMock
 
 import pyarrow as pa
@@ -222,7 +223,7 @@ def test_clickhouse_arrow_table_preserves_duplicate_column_names() -> None:
         ("Nullable(UInt32)", pa.uint32()),
         ("Nullable(Float32)", pa.float32()),
         ("Nullable(Float64)", pa.float64()),
-        ("Nullable(DateTime)", pa.timestamp("ns")),
+        ("Nullable(DateTime)", pa.timestamp("us")),
         ("Nullable(Date)", pa.date32()),
         ("Nullable(Decimal(18, 4))", pa.decimal128(38, 9)),
         ("Nullable(UUID)", pa.string()),
@@ -285,6 +286,31 @@ def test_clickhouse_arrow_table_nullable_columns_preserve_none_values() -> None:
     assert table.column("id").to_pylist() == [1, None, 3]
     assert table.column("name").to_pylist() == ["Alice", "Bob", None]
     assert table.column("score").to_pylist() == [9.5, None, 7.0]
+
+
+@pytest.mark.parametrize(
+    "type_name, value",
+    [
+        # 2299-12-31 is the last day a DateTime64 can hold.
+        ("DateTime64(3)", dt.datetime(2299, 12, 31, 23, 59, 59, 999000)),
+        ("DateTime64(3, 'UTC')", dt.datetime(2299, 12, 31, tzinfo=dt.timezone.utc)),
+        ("Array(DateTime64(3))", [dt.datetime(2299, 12, 31)]),
+    ],
+)
+def test_clickhouse_arrow_table_keeps_datetimes_past_2262(type_name, value) -> None:
+    """Nanosecond timestamps end in April 2262; one later value used to fail
+    the whole query."""
+    column_type = MagicMock()
+    column_type.name = type_name
+    query_result = MagicMock(
+        column_names=["valid_to"],
+        column_types=[column_type],
+        result_rows=[(value,), (None,)],
+    )
+
+    table = _build_clickhouse_arrow_table(query_result)
+
+    assert table["valid_to"].to_pylist() == [value, None]
 
 
 # ---------------------------------------------------------------------------

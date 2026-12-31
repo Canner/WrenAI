@@ -15,6 +15,7 @@ installed; they cover behaviours called out in PR #2274 review:
 
 from __future__ import annotations
 
+import datetime as dt
 from unittest.mock import MagicMock, patch
 
 import pyarrow as pa
@@ -378,3 +379,35 @@ def test_mssql_query_preserves_duplicate_column_names() -> None:
     assert table.column_names == ["a", "a"]
     assert table.column(0).to_pylist() == [1, 3]
     assert table.column(1).to_pylist() == [2, 4]
+
+
+# ---------------------------------------------------------------------------
+# 7. Datetimes outside the nanosecond range survive ``query()``
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        # The end date of every current row in a temporal table.
+        dt.datetime(9999, 12, 31, 23, 59, 59, 999999),
+        # The smallest DATETIME2 value.
+        dt.datetime(1, 1, 1),
+        # DATETIMEOFFSET, decoded to a timezone-aware datetime.
+        dt.datetime(9999, 12, 31, 23, 59, 59, tzinfo=dt.timezone.utc),
+    ],
+)
+def test_mssql_query_keeps_datetimes_outside_nanosecond_range(value) -> None:
+    """Nanosecond timestamps only cover 1677 to 2262; one value outside that
+    range used to fail the whole query."""
+    cursor = MagicMock()
+    cursor.description = [("valid_to", dt.datetime, None, 27, 27, 7, True)]
+    cursor.fetchall.return_value = [(value,), (None,)]
+
+    connector = MSSqlConnector.__new__(MSSqlConnector)
+    connector.connection = MagicMock()
+    connector.connection.cursor.return_value = cursor
+
+    table = connector.query("SELECT valid_to FROM prices")
+
+    assert table["valid_to"].to_pylist() == [value, None]

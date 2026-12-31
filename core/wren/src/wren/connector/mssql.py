@@ -215,7 +215,9 @@ class MSSqlConnector(ConnectorABC):
             return pa.binary()
         if isinstance(sample, dtlib.datetime) or type_code is dtlib.datetime:
             tz = MSSqlConnector._mssql_timezone_name(sample)
-            return pa.timestamp("ns", tz=tz)
+            # Not "ns": it ends in 2262, so a 9999-12-31 end date would fail the
+            # query. pyodbc's datetime values carry microseconds at most.
+            return pa.timestamp("us", tz=tz)
         if isinstance(sample, dtlib.date) or type_code is dtlib.date:
             return pa.date32()
         if isinstance(sample, dtlib.time) or type_code is dtlib.time:

@@ -205,7 +205,7 @@ class TestClickHouseTypeParser:
             ("IPv6", "string"),
             ("Date", "date32[day]"),
             ("Date32", "date32[day]"),
-            ("DateTime", "timestamp[ns]"),
+            ("DateTime", "timestamp[us]"),
             ("Decimal(18, 4)", "decimal128(38, 9)"),
             ("Nullable(Int32)", "int32"),
             ("Nullable(String)", "string"),
@@ -224,11 +224,11 @@ class TestClickHouseTypeParser:
 
     def test_datetime64_with_tz(self) -> None:
         result = _parse_clickhouse_type("DateTime64(3, 'UTC')")
-        assert str(result) == "timestamp[ns, tz=UTC]"
+        assert str(result) == "timestamp[us, tz=UTC]"
 
     def test_datetime_with_tz(self) -> None:
         result = _parse_clickhouse_type("DateTime('Asia/Taipei')")
-        assert str(result) == "timestamp[ns, tz=Asia/Taipei]"
+        assert str(result) == "timestamp[us, tz=Asia/Taipei]"
 
     def test_unknown_type_defaults_to_string(self) -> None:
         result = _parse_clickhouse_type("SomethingExotic")
