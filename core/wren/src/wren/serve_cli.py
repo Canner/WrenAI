@@ -421,7 +421,7 @@ def serve_agent_presets(
 
     try:
         config = yaml.safe_load(
-            service_config.expanduser().resolve(strict=True).read_text()
+            service_config.expanduser().resolve(strict=True).read_text(encoding="utf-8")
         )
         if not isinstance(config, dict):
             raise ValueError("invalid_service_config")
@@ -431,6 +431,9 @@ def serve_agent_presets(
         raise typer.Exit(1) from None
     except OSError as exc:
         typer.echo(f"Cannot read service config: {exc}.", err=True)
+        raise typer.Exit(1) from None
+    except UnicodeDecodeError:
+        typer.echo("Cannot read service config: not UTF-8.", err=True)
         raise typer.Exit(1) from None
     except ValueError as exc:
         typer.echo(f"Invalid presets: {exc}.", err=True)
