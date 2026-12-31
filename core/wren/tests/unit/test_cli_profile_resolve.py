@@ -4,6 +4,7 @@ has no `profile:` field (falls back to global active)."""
 
 from __future__ import annotations
 
+import base64
 import json
 import sys
 from pathlib import Path
@@ -217,7 +218,14 @@ def test_resolve_engine_profile_raises_when_pinned_profile_missing(
         _resolve_engine_profile(str(mdl))
 
 
-def test_resolve_engine_profile_uses_cwd_pin_when_mdl_is_base64(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "mdl",
+    ["base64stringthatisnotapath==", "eyJh" * 300],
+    ids=["short", "longer_than_a_file_name"],
+)
+def test_resolve_engine_profile_uses_cwd_pin_when_mdl_is_base64(
+    tmp_path, monkeypatch, mdl
+):
     """--mdl as a base64 string must NOT silently bypass cwd's project pin —
     that would re-introduce the silent-mismatch problem this PR is closing."""
     profile_mod.add_profile("active_one", {"datasource": "postgres"})
@@ -228,7 +236,7 @@ def test_resolve_engine_profile_uses_cwd_pin_when_mdl_is_base64(tmp_path, monkey
     _write_project(proj, profile="cwd_pin")
     monkeypatch.chdir(proj)
 
-    name, prof = _resolve_engine_profile("base64stringthatisnotapath==")
+    name, prof = _resolve_engine_profile(mdl)
     assert name == "cwd_pin"
     assert prof["datasource"] == "duckdb"
 
@@ -336,3 +344,35 @@ def test_read_only_flag_keeps_supported_positions_and_ordinary_query(
         "limit": None,
         **({"read_only": True} if governed else {}),
     }
+
+
+def test_dry_plan_accepts_base64_mdl_longer_than_a_file_name(
+    isolated_profiles, tmp_path, monkeypatch
+):
+    manifest = {
+        "catalog": "wren",
+        "schema": "public",
+        "models": [
+            {
+                "name": "orders",
+                "tableReference": {"table": "orders"},
+                "columns": [
+                    {"name": f"column_{i}", "type": "integer"} for i in range(20)
+                ],
+            }
+        ],
+    }
+    # No "/" in this one, so it reads as a single over-long file name.
+    mdl = base64.b64encode(json.dumps(manifest).encode()).decode()
+    assert len(mdl) > 1024 and "/" not in mdl
+    monkeypatch.setattr(cli_mod, "_WREN_HOME", tmp_path)
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(
+        cli_mod.app,
+        ["dry-plan", "--sql", "SELECT column_1 FROM orders", "--mdl", mdl]
+        + ["--datasource", "duckdb"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "column_1" in result.output

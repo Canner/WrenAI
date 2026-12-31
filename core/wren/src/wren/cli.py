@@ -51,10 +51,13 @@ def _require_mdl(mdl: str | None) -> str:
 def _load_manifest(mdl: str) -> str:
     """Load MDL from a file path or treat as base64 string directly."""
     path = Path(mdl).expanduser()
-    if path.suffix.lower() == ".json" and not path.exists():
+    # os.path.exists, unlike Path.exists, returns False instead of raising when
+    # a base64 string is too long to be a file name.
+    exists = os.path.exists(path)
+    if path.suffix.lower() == ".json" and not exists:
         typer.echo(f"Error: MDL file not found: {path}", err=True)
         raise typer.Exit(1)
-    if path.exists():
+    if exists:
         import base64  # noqa: PLC0415
 
         content = path.read_bytes()
@@ -172,7 +175,8 @@ def _discover_project_for_engine(mdl: str | None) -> Path | None:
     """
     if mdl is not None:
         mdl_path = Path(mdl).expanduser()
-        if mdl_path.exists() and mdl_path.is_file():
+        # False, not OSError, for a base64 string too long to be a file name.
+        if os.path.isfile(mdl_path):
             for parent in mdl_path.resolve().parents:
                 if (parent / "wren_project.yml").exists():
                     return parent
