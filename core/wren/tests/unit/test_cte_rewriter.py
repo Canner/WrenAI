@@ -1861,3 +1861,135 @@ class TestMixedSpellingBinding:
 
 def parse_one_from(sql: str) -> exp.Table:
     return sqlglot.parse_one(sql, dialect="postgres").find(exp.From).this
+
+
+# Mixed-case names that are not plain identifiers. sqlglot's schema leaves them
+# unfolded while the (unquoted) reference folds, so they used to never bind.
+_SYMBOL_COL_MANIFEST = {
+    "catalog": "wren",
+    "schema": "public",
+    "models": [
+        {
+            "name": "pallets",
+            "tableReference": {"schema": "main", "table": "pallets"},
+            "columns": [
+                {"name": "id", "type": "integer"},
+                {"name": "Pallet.No", "type": "varchar"},
+                {"name": "a|B", "type": "varchar"},
+                {"name": "a-B", "type": "varchar"},
+                {"name": "a B", "type": "varchar"},
+                {"name": "値|位置X1", "type": "varchar"},
+                {"name": "pallet_no.", "type": "varchar"},
+                {"name": "PalletNo", "type": "varchar"},
+            ],
+        },
+        {
+            "name": "lots",
+            "tableReference": {"schema": "main", "table": "lots"},
+            "columns": [
+                {"name": "id", "type": "integer"},
+                {"name": "Pallet.No", "type": "varchar"},
+                {"name": "pallet_no.", "type": "varchar"},
+                {"name": "PalletNo", "type": "varchar"},
+                # Same name, other case, as the user CTEs' own "Foo" below.
+                {"name": "foo", "type": "varchar"},
+            ],
+        },
+    ],
+}
+
+
+class TestSymbolMixedCaseColumns:
+    @pytest.mark.parametrize(
+        "data_source", [DataSource.postgres, DataSource.snowflake, DataSource.oracle]
+    )
+    def test_unqualified_columns_bind_on_folding_dialects(self, data_source):
+        rw = _make_rewriter(_SYMBOL_COL_MANIFEST, data_source)
+        rw.session_context = _RecordingSessionContext(rw.session_context)
+        rw.rewrite(
+            'SELECT "Pallet.No", "a|B", "値|位置X1" FROM pallets '
+            'WHERE "a-B" = \'x\' ORDER BY "a B"'
+        )
+        assert rw.session_context.calls == [
+            'SELECT "pallets"."Pallet.No", "pallets"."a|B", "pallets"."値|位置X1", '
+            '"pallets"."a-B", "pallets"."a B" FROM "pallets"'
+        ]
+
+    @pytest.mark.parametrize(
+        "data_source", [DataSource.postgres, DataSource.snowflake, DataSource.oracle]
+    )
+    def test_ambiguous_hint_quotes_the_column(self, data_source):
+        """Each suggested qualification is one valid column that plans."""
+        dialect = get_sqlglot_dialect(data_source)
+        rw = _make_rewriter(_SYMBOL_COL_MANIFEST, data_source)
+        sql = 'SELECT "Pallet.No" FROM pallets p JOIN lots l ON p.id = l.id'
+        with pytest.raises(WrenError) as exc:
+            rw.rewrite(sql)
+        assert exc.value.error_code == ErrorCode.INVALID_SQL
+        hints = exc.value.message.split("Qualify it as one of: ")[1]
+        hints = hints.removesuffix(".").split(", ")
+        assert len(hints) == 2
+        for hint in hints:
+            column = sqlglot.parse_one(hint, dialect=dialect)
+            assert isinstance(column, sqlglot.exp.Column)
+            assert column.name == "Pallet.No"
+            out = rw.rewrite(sql.replace('"Pallet.No"', hint, 1))
+            assert _has_cte(out, "pallets", dialect=dialect)
+
+    @pytest.mark.parametrize(
+        "data_source", [DataSource.postgres, DataSource.snowflake, DataSource.oracle]
+    )
+    @pytest.mark.parametrize("column", ["Pallet.No", "pallet_no.", "PalletNo"])
+    @pytest.mark.parametrize("projection", ["p.id", "*"])
+    def test_join_using_binds(self, data_source, column, projection):
+        """``USING`` names are bare identifiers and must fold like column refs."""
+        rw = _make_rewriter(_SYMBOL_COL_MANIFEST, data_source)
+        rw.session_context = _RecordingSessionContext(rw.session_context)
+        dialect = get_sqlglot_dialect(data_source)
+        out = rw.rewrite(
+            f'SELECT {projection} FROM pallets p JOIN lots l USING ("{column}")'
+        )
+        assert _has_cte(out, "pallets", dialect=dialect)
+        assert _has_cte(out, "lots", dialect=dialect)
+        if projection != "*":
+            assert any(
+                f'"lots"."{column}"' in call for call in rw.session_context.calls
+            )
+
+    @pytest.mark.parametrize(
+        "data_source", [DataSource.postgres, DataSource.snowflake, DataSource.oracle]
+    )
+    def test_join_using_user_cte_column_keeps_quoting(self, data_source):
+        """A user CTE's own quoted ``USING`` name is not folded to a model column.
+
+        ``lots`` declares ``foo``; the CTEs join on their own ``"Foo"``.
+        """
+        rw = _make_rewriter(_SYMBOL_COL_MANIFEST, data_source)
+        out = rw.rewrite(
+            'WITH c AS (SELECT 1 AS "Foo"), d AS (SELECT 1 AS "Foo") '
+            'SELECT l.id FROM lots l, c JOIN d USING ("Foo")'
+        )
+        assert _has_cte(out, "lots", dialect=get_sqlglot_dialect(data_source))
+
+    @pytest.mark.parametrize(
+        "data_source", [DataSource.postgres, DataSource.snowflake, DataSource.oracle]
+    )
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            'WITH c AS (SELECT "Pallet.No" FROM pallets) '
+            'SELECT l.id FROM lots l JOIN c USING ("Pallet.No")',
+            'SELECT x.id FROM (SELECT id, "Pallet.No" FROM pallets) x '
+            'JOIN lots USING ("Pallet.No")',
+            'WITH c AS (SELECT "Pallet.No" FROM pallets), '
+            'd AS (SELECT "Pallet.No" FROM lots) '
+            'SELECT * FROM c JOIN d USING ("Pallet.No")',
+        ],
+    )
+    def test_join_using_derived_from_model_binds(self, data_source, sql):
+        """A CTE or derived table over a model exposes the column folded."""
+        rw = _make_rewriter(_SYMBOL_COL_MANIFEST, data_source)
+        rw.session_context = _RecordingSessionContext(rw.session_context)
+        rw.rewrite(sql)
+        assert any('"pallets"."Pallet.No"' in c for c in rw.session_context.calls)
+        assert any('"lots"' in c for c in rw.session_context.calls)
