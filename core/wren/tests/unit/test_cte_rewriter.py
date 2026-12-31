@@ -1861,3 +1861,96 @@ class TestMixedSpellingBinding:
 
 def parse_one_from(sql: str) -> exp.Table:
     return sqlglot.parse_one(sql, dialect="postgres").find(exp.From).this
+
+
+_SPECIAL_CHAR_COL_MANIFEST = {
+    "catalog": "wren",
+    "schema": "public",
+    "models": [
+        {
+            "name": "t1",
+            "tableReference": {"schema": "public", "table": "t1_src"},
+            "columns": [
+                {"name": "id", "type": "integer"},
+                {"name": "Pallet.No", "type": "varchar"},
+                {"name": "a|B", "type": "varchar"},
+                {"name": "a-B", "type": "varchar"},
+                {"name": "a B", "type": "varchar"},
+                {"name": "pallet_no.", "type": "varchar"},
+                {"name": "値|位置X1", "type": "varchar"},
+            ],
+            "primaryKey": "id",
+        }
+    ],
+}
+
+
+class TestSpecialCharColumnBinding:
+    @pytest.mark.parametrize(
+        "data_source",
+        [DataSource.postgres, DataSource.snowflake, DataSource.oracle, DataSource.athena],
+    )
+    @pytest.mark.parametrize(
+        "column",
+        ["Pallet.No", "a|B", "a-B", "a B", "pallet_no.", "値|位置X1"],
+    )
+    def test_unqualified_special_char_column_resolves(self, data_source, column):
+        """Unqualified quoted columns with special chars resolve on folding dialects."""
+        rw = _make_rewriter(_SPECIAL_CHAR_COL_MANIFEST, data_source)
+        rw.session_context = _RecordingSessionContext(rw.session_context)
+        out = rw.rewrite(f'SELECT "{column}" FROM t1')
+
+        dialect = get_sqlglot_dialect(data_source)
+        assert f'SELECT "t1"."{column}" FROM "t1"' in rw.session_context.calls
+        assert _has_cte(out, "t1", dialect=dialect)
+
+        ast = sqlglot.parse_one(out, dialect=dialect)
+        t1_cte = next(cte for cte in ast.args["with_"].expressions if cte.alias == "t1")
+        projected = [proj.alias for proj in t1_cte.this.expressions]
+        assert column in projected
+
+    def test_unqualified_special_char_columns_in_clauses_and_join(self):
+        """Special-char columns resolve unqualified across clauses and joins."""
+        manifest = deepcopy(_SPECIAL_CHAR_COL_MANIFEST)
+        manifest["models"].append(
+            {
+                "name": "t2",
+                "tableReference": {"schema": "public", "table": "t2_src"},
+                "columns": [{"name": "id", "type": "integer"}],
+                "primaryKey": "id",
+            }
+        )
+        rw = _make_rewriter(manifest, DataSource.postgres)
+        rw.session_context = _RecordingSessionContext(rw.session_context)
+        out = rw.rewrite(
+            'SELECT "Pallet.No" FROM t1 JOIN t2 ON t1.id = t2.id '
+            "WHERE \"a|B\" = 'x' "
+            'GROUP BY "Pallet.No", "a-B" '
+            'ORDER BY "a B"'
+        )
+        assert _has_cte(out, "t1", dialect="postgres")
+        assert _has_cte(out, "t2", dialect="postgres")
+        ast = sqlglot.parse_one(out, dialect="postgres")
+        t1_cte = next(cte for cte in ast.args["with_"].expressions if cte.alias == "t1")
+        projected = {proj.alias for proj in t1_cte.this.expressions}
+        assert {"id", "Pallet.No", "a|B", "a-B", "a B"} <= projected
+
+    def test_ambiguous_unqualified_special_char_column_raises(self):
+        """Ambiguous unqualified special-char column across two models raises."""
+        manifest = deepcopy(_SPECIAL_CHAR_COL_MANIFEST)
+        manifest["models"].append(
+            {
+                "name": "t2",
+                "tableReference": {"schema": "public", "table": "t2_src"},
+                "columns": [
+                    {"name": "id", "type": "integer"},
+                    {"name": "Pallet.No", "type": "varchar"},
+                ],
+                "primaryKey": "id",
+            }
+        )
+        rw = _make_rewriter(manifest, DataSource.postgres)
+        with pytest.raises(WrenError) as exc:
+            rw.rewrite('SELECT "Pallet.No" FROM t1 JOIN t2 ON t1.id = t2.id')
+        assert exc.value.error_code == ErrorCode.INVALID_SQL
+        assert "ambiguous" in str(exc.value).lower()
