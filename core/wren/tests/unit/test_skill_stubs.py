@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 
 import pytest
+import yaml
 
 pytestmark = pytest.mark.unit
 
@@ -37,6 +38,16 @@ def test_discovery_stub_exists():
     assert "wren skills list" in text
     assert "wren docs connection-info" in text
     assert "wren ask" in text
+
+
+def test_discovery_stub_description_within_limit():
+    """The Agent Skills spec caps frontmatter `description` at 1024 characters;
+    harnesses that enforce the cap (e.g. pi) skip loading longer descriptions."""
+    text = (_SKILLS / "wren" / "SKILL.md").read_text()
+    frontmatter = yaml.safe_load(text.split("---", 2)[1])
+    description = frontmatter["description"]
+    assert isinstance(description, str)
+    assert len(description) <= 1024
 
 
 def test_deprecated_dirs_removed():
