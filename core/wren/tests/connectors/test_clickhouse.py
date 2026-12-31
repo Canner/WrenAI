@@ -206,7 +206,7 @@ class TestClickHouseTypeParser:
             ("Date", "date32[day]"),
             ("Date32", "date32[day]"),
             ("DateTime", "timestamp[ns]"),
-            ("Decimal(18, 4)", "decimal128(38, 9)"),
+            ("Decimal(18, 4)", "decimal128(38, 4)"),
             ("Nullable(Int32)", "int32"),
             ("Nullable(String)", "string"),
             ("LowCardinality(String)", "string"),
