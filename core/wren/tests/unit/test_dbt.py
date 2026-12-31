@@ -420,6 +420,45 @@ class TestLoadDbtArtifacts:
                 f"SELECT count(*) FROM fct_orders JOIN dim_customers ON {condition}"
             ).fetchone() == (3,)
 
+    def test_import_matches_unquoted_columns_to_folded_catalog_names(self, tmp_path):
+        """Snowflake catalogs list CUSTOMER_ID for a schema.yml column customer_id."""
+        project_dir = tmp_path / "dbt"
+        fixture_dir = Path(__file__).parents[1] / "fixtures" / "dbt" / "folded_columns"
+        shutil.copytree(fixture_dir, project_dir / "target")
+        (project_dir / "dbt_project.yml").write_text(
+            "name: shop\nprofile: shop\n", encoding="utf-8"
+        )
+        profiles_path = project_dir / "profiles.yml"
+        profiles_path.write_text(
+            "shop:\n  target: dev\n  outputs:\n"
+            "    dev:\n      type: snowflake\n      account: acct\n"
+            "      user: u\n      password: p\n      database: analytics\n"
+            "      schema: public\n      warehouse: wh\n",
+            encoding="utf-8",
+        )
+
+        imported = convert_dbt_project_to_wren_project(
+            project_dir, output_dir=project_dir / "wren", profiles_path=profiles_path
+        )
+        files = {file.relative_path: file.content for file in imported.files}
+        customers = yaml.safe_load(files["models/dim_customers/metadata.yml"])
+        orders = yaml.safe_load(files["models/fct_orders/metadata.yml"])
+        customer_id = customers["columns"][0]
+        assert customers["primary_key"] == "CUSTOMER_ID"
+        assert customer_id["not_null"] is True
+        assert customer_id["properties"]["description"] == "Customer key"
+        assert customer_id["properties"]["dbt_tests"] == "not_null,unique"
+        assert customer_id["properties"]["dbt_test_status"] == "verified"
+        order_customer = next(
+            col for col in orders["columns"] if col["name"] == "CUSTOMER_ID"
+        )
+        assert order_customer["properties"]["description"] == "Who placed the order"
+        assert imported.relationship_count == 1
+        relationship = yaml.safe_load(files["relationships.yml"])["relationships"][0]
+        assert relationship["condition"] == (
+            "fct_orders.CUSTOMER_ID = dim_customers.CUSTOMER_ID"
+        )
+
     def test_import_skips_relationship_with_missing_target_column(
         self, tmp_path, monkeypatch
     ):
@@ -469,6 +508,35 @@ class TestLoadDbtArtifacts:
         column = {"name": name}
         assert (
             _find_column({"columns": [column]}, quoted_name, dialect=dialect) is column
+        )
+
+    @pytest.mark.parametrize(
+        "dialect, name, physical",
+        [
+            ("snowflake", "customer_id", "CUSTOMER_ID"),
+            ("oracle", "customer_id", "CUSTOMER_ID"),
+            ("postgres", "Customer_ID", "customer_id"),
+        ],
+    )
+    def test_find_unquoted_column_by_folded_name(self, dialect, name, physical):
+        """Fold an unquoted dbt name the way the adapter's warehouse stores it."""
+        column = {"name": physical}
+        assert _find_column({"columns": [column]}, name, dialect=dialect) is column
+
+    @pytest.mark.parametrize(
+        "dialect, name, physical",
+        [
+            ("snowflake", '"customer_id"', "CUSTOMER_ID"),
+            ("mysql", "Customer_ID", "customer_id"),
+        ],
+    )
+    def test_find_column_does_not_fold_quoted_or_case_sensitive(
+        self, dialect, name, physical
+    ):
+        """Quoted names and case-sensitive dialects still need the exact spelling."""
+        assert (
+            _find_column({"columns": [{"name": physical}]}, name, dialect=dialect)
+            is None
         )
 
     def test_find_column_prefers_exact_catalog_name(self):

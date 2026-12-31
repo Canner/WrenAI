@@ -926,9 +926,18 @@ def _extract_columns(
         catalog_index = catalog_columns.get(name, {}).get("index")
         return (0 if catalog_index is not None else 1, catalog_index or 0, name)
 
+    # Catalog names are physical; manifest names are as written in schema.yml,
+    # which the warehouse folds when unquoted.
+    folded_manifest_names = {
+        _fold_identifier(name, type_dialect): name for name in manifest_columns
+    }
+
     columns: list[dict] = []
     for name in sorted(merged_names, key=_sort_key):
-        manifest_col = manifest_columns.get(name, {}) or {}
+        manifest_name = name if name in manifest_columns else None
+        if manifest_name is None:
+            manifest_name = folded_manifest_names.get(name)
+        manifest_col = manifest_columns.get(manifest_name, {}) or {}
         catalog_col = catalog_columns.get(name, {}) or {}
         description = _clean_description(manifest_col.get("description"))
         data_type = (
@@ -1116,7 +1125,25 @@ def _find_column(
         for column in model.get("columns", []):
             if column.get("name") == tokens[0].text:
                 return column
+        return None
+
+    folded = _fold_identifier(column_name, dialect)
+    for column in model.get("columns", []):
+        if column.get("name") == folded:
+            return column
     return None
+
+
+def _fold_identifier(name: str, dialect: str) -> str:
+    """Return the physical name the warehouse stores for an unquoted dbt name.
+
+    Snowflake folds ``customer_id`` to ``CUSTOMER_ID``, so that is what its
+    catalog lists while schema.yml and dbt tests keep the spelling as written.
+    """
+    identifier = exp.to_identifier(name)
+    if identifier.quoted:
+        return name
+    return Dialect.get_or_raise(dialect).normalize_identifier(identifier).name
 
 
 def _record_column_test(column: dict[str, Any], test_name: str, status: str) -> None:

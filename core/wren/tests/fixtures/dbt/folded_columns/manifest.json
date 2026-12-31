@@ -1,0 +1,144 @@
+{
+  "metadata": {
+    "adapter_type": "snowflake"
+  },
+  "nodes": {
+    "model.shop.dim_customers": {
+      "database": "analytics",
+      "schema": "public",
+      "name": "dim_customers",
+      "resource_type": "model",
+      "alias": "dim_customers",
+      "config": {
+        "materialized": "table"
+      },
+      "columns": {
+        "customer_id": {
+          "name": "customer_id",
+          "description": "Customer key",
+          "data_type": null,
+          "quote": null
+        }
+      },
+      "depends_on": {
+        "macros": [],
+        "nodes": []
+      }
+    },
+    "model.shop.fct_orders": {
+      "database": "analytics",
+      "schema": "public",
+      "name": "fct_orders",
+      "resource_type": "model",
+      "alias": "fct_orders",
+      "config": {
+        "materialized": "table"
+      },
+      "columns": {
+        "customer_id": {
+          "name": "customer_id",
+          "description": "Who placed the order",
+          "data_type": null,
+          "quote": null
+        }
+      },
+      "depends_on": {
+        "macros": [],
+        "nodes": []
+      }
+    },
+    "test.shop.unique_dim_customers_customer_id.15c9f1e2fd": {
+      "database": "analytics",
+      "schema": "public_dbt_test__audit",
+      "name": "unique_dim_customers_customer_id",
+      "resource_type": "test",
+      "alias": "unique_dim_customers_customer_id",
+      "config": {
+        "materialized": "test"
+      },
+      "columns": {},
+      "depends_on": {
+        "macros": [
+          "macro.dbt.test_unique",
+          "macro.dbt.get_where_subquery"
+        ],
+        "nodes": [
+          "model.shop.dim_customers"
+        ]
+      },
+      "column_name": "customer_id",
+      "attached_node": "model.shop.dim_customers",
+      "test_metadata": {
+        "name": "unique",
+        "kwargs": {
+          "column_name": "customer_id",
+          "model": "{{ get_where_subquery(ref('dim_customers')) }}"
+        },
+        "namespace": null
+      }
+    },
+    "test.shop.not_null_dim_customers_customer_id.dd91cd1c8d": {
+      "database": "analytics",
+      "schema": "public_dbt_test__audit",
+      "name": "not_null_dim_customers_customer_id",
+      "resource_type": "test",
+      "alias": "not_null_dim_customers_customer_id",
+      "config": {
+        "materialized": "test"
+      },
+      "columns": {},
+      "depends_on": {
+        "macros": [
+          "macro.dbt.test_not_null",
+          "macro.dbt.get_where_subquery"
+        ],
+        "nodes": [
+          "model.shop.dim_customers"
+        ]
+      },
+      "column_name": "customer_id",
+      "attached_node": "model.shop.dim_customers",
+      "test_metadata": {
+        "name": "not_null",
+        "kwargs": {
+          "column_name": "customer_id",
+          "model": "{{ get_where_subquery(ref('dim_customers')) }}"
+        },
+        "namespace": null
+      }
+    },
+    "test.shop.relationships_fct_orders_customer_id__customer_id__ref_dim_customers_.d5636051d4": {
+      "database": "analytics",
+      "schema": "public_dbt_test__audit",
+      "name": "relationships_fct_orders_customer_id__customer_id__ref_dim_customers_",
+      "resource_type": "test",
+      "alias": "relationships_fct_orders_0c6c6d9e6f30dfb9b653557ebf38e47c",
+      "config": {
+        "materialized": "test"
+      },
+      "columns": {},
+      "depends_on": {
+        "macros": [
+          "macro.dbt.test_relationships",
+          "macro.dbt.get_where_subquery"
+        ],
+        "nodes": [
+          "model.shop.dim_customers",
+          "model.shop.fct_orders"
+        ]
+      },
+      "column_name": "customer_id",
+      "attached_node": "model.shop.fct_orders",
+      "test_metadata": {
+        "name": "relationships",
+        "kwargs": {
+          "column_name": "customer_id",
+          "to": "ref('dim_customers')",
+          "field": "customer_id",
+          "model": "{{ get_where_subquery(ref('fct_orders')) }}"
+        },
+        "namespace": null
+      }
+    }
+  }
+}

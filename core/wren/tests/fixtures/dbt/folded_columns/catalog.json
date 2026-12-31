@@ -1,0 +1,60 @@
+{
+  "nodes": {
+    "model.shop.dim_customers": {
+      "metadata": {
+        "type": "BASE TABLE",
+        "schema": "PUBLIC",
+        "name": "DIM_CUSTOMERS",
+        "database": "ANALYTICS",
+        "comment": null,
+        "owner": "SYSADMIN"
+      },
+      "columns": {
+        "CUSTOMER_ID": {
+          "type": "INTEGER",
+          "index": 1,
+          "name": "CUSTOMER_ID",
+          "comment": null
+        },
+        "NAME": {
+          "type": "TEXT",
+          "index": 2,
+          "name": "NAME",
+          "comment": null
+        }
+      },
+      "unique_id": "model.shop.dim_customers"
+    },
+    "model.shop.fct_orders": {
+      "metadata": {
+        "type": "BASE TABLE",
+        "schema": "PUBLIC",
+        "name": "FCT_ORDERS",
+        "database": "ANALYTICS",
+        "comment": null,
+        "owner": "SYSADMIN"
+      },
+      "columns": {
+        "ORDER_ID": {
+          "type": "INTEGER",
+          "index": 1,
+          "name": "ORDER_ID",
+          "comment": null
+        },
+        "CUSTOMER_ID": {
+          "type": "INTEGER",
+          "index": 2,
+          "name": "CUSTOMER_ID",
+          "comment": null
+        },
+        "AMOUNT": {
+          "type": "INTEGER",
+          "index": 3,
+          "name": "AMOUNT",
+          "comment": null
+        }
+      },
+      "unique_id": "model.shop.fct_orders"
+    }
+  }
+}
