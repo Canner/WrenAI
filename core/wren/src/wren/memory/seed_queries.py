@@ -17,6 +17,13 @@ _NUMERIC_TYPES = {
     "bigint",
     "smallint",
     "tinyint",
+    "mediumint",
+    # Unsigned forms, as canonicalized by parse_type() (MySQL, ClickHouse, DuckDB)
+    "utinyint",
+    "usmallint",
+    "umediumint",
+    "uint",
+    "ubigint",
     "float",
     "double",
     "decimal",

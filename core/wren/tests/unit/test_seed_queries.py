@@ -207,6 +207,30 @@ class TestGenerateSeedQueries:
         pairs = generate_seed_queries(manifest)
         assert any("Total amount" in p["nl"] for p in pairs)
 
+    @pytest.mark.parametrize(
+        "col_type",
+        ["UTINYINT", "USMALLINT", "MEDIUMINT", "UMEDIUMINT", "UINT", "UBIGINT"],
+    )
+    def test_unsigned_and_mediumint_types_are_numeric(self, col_type):
+        # parse_type() canonicalizes MySQL "INT UNSIGNED" / ClickHouse "UInt32"
+        # to these names; they must not be mistaken for groupable columns.
+        manifest = {
+            "models": [
+                _model(
+                    "order_items",
+                    "id",
+                    [
+                        _col("id", "varchar"),
+                        _col("quantity", col_type),
+                        _col("status", "varchar"),
+                    ],
+                )
+            ]
+        }
+        sqls = {p["sql"] for p in generate_seed_queries(manifest)}
+        assert "SELECT SUM(quantity) FROM order_items" in sqls
+        assert "SELECT status, SUM(quantity) FROM order_items GROUP BY 1" in sqls
+
     def test_two_models_with_relationship(self):
         manifest = {
             "models": [
