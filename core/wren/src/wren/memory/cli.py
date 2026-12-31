@@ -657,8 +657,8 @@ def watch(
 ) -> None:
     """Watch project sources and auto-reindex memory on change.
 
-    Polls ``target/mdl.json`` and ``knowledge/sql/*.md`` on an interval; when
-    their content fingerprint changes, runs the equivalent of
+    Polls the selected MDL (default ``target/mdl.json``) and ``knowledge/sql/*.md``.
+    When their content fingerprint changes, runs the equivalent of
     ``wren memory index`` so semantic recall never serves a stale schema while
     you are actively modelling. A reindex that fails leaves the change pending
     and is retried on the next poll — an update is never silently dropped.
@@ -684,18 +684,16 @@ def watch(
         typer.echo(str(e), err=True)
         raise typer.Exit(1)
 
-    # The watcher polls <project_path>/target/mdl.json + <project_path>/knowledge/sql,
-    # but the reindex reads --mdl and load_query_pairs(project_path). If an explicit
-    # --mdl points outside the watched project root we'd watch one tree and index a
-    # mixed one — fail fast instead of silently building a cross-project index.
-    if mdl:
-        mdl_path = Path(mdl).expanduser().resolve()
+    # Keep the selected manifest and knowledge/sql pairs in the same project.
+    mdl_path = Path(mdl).expanduser() if mdl else None
+    if mdl_path is not None:
+        resolved = mdl_path.resolve()
         root = project_path.resolve()
-        if root != mdl_path and root not in mdl_path.parents:
+        if root != resolved and root not in resolved.parents:
             typer.echo(
-                f"Error: --mdl ({mdl_path}) is outside the watched project "
+                f"Error: --mdl ({resolved}) is outside the watched project "
                 f"root ({root}).\n"
-                "  `watch` monitors target/mdl.json + knowledge/sql/ under the "
+                "  `watch` monitors the MDL file and knowledge/sql/ under the "
                 "project root and reindexes from that same tree, so an --mdl "
                 "from another project would watch and index mismatched files.\n"
                 "  Run from the project that owns this MDL, or point --mdl at a "
@@ -744,12 +742,13 @@ def watch(
 
     typer.echo(
         f"Watching {project_path} every {max(interval, 1.0):g}s "
-        "(target/mdl.json + knowledge/sql/). Ctrl+C to stop.",
+        f"({mdl or 'target/mdl.json'} + knowledge/sql/). Ctrl+C to stop.",
         err=True,
     )
     state = watch_loop(
         project_path,
         _reindex,
+        mdl_path=mdl_path,
         interval=interval,
         max_polls=max_polls,
         reindex_on_start=reindex_on_start,

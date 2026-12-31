@@ -3,7 +3,7 @@
 The semantic memory index (``wren memory index``) is a derived artifact built
 from a project's source of truth:
 
-* the compiled MDL manifest (``target/mdl.json``), and
+* the selected MDL manifest (``target/mdl.json`` by default), and
 * the NL→SQL pairs under ``knowledge/sql/*.md``.
 
 During active modelling these sources change often, and a stale index silently
@@ -34,15 +34,14 @@ _KNOWLEDGE_SQL_REL = ("knowledge", "sql")
 MIN_INTERVAL_SECONDS = 1.0
 
 
-def _iter_watched_files(project_path: Path) -> list[Path]:
+def _iter_watched_files(project_path: Path, mdl_path: Path | None) -> list[Path]:
     """Return the sorted list of files whose content is fingerprinted.
 
-    Covers the compiled MDL manifest plus every ``knowledge/sql/*.md`` pair.
-    Missing paths are simply absent from the list — a watcher started before
-    ``target/mdl.json`` exists will pick it up on the poll after it appears.
+    Covers the selected manifest plus every ``knowledge/sql/*.md`` pair.
+    A missing manifest is picked up on the poll after it appears.
     """
     files: list[Path] = []
-    mdl = project_path.joinpath(*_DEFAULT_MDL_REL)
+    mdl = mdl_path or project_path.joinpath(*_DEFAULT_MDL_REL)
     if mdl.is_file():
         files.append(mdl)
     sql_dir = project_path.joinpath(*_KNOWLEDGE_SQL_REL)
@@ -54,6 +53,8 @@ def _iter_watched_files(project_path: Path) -> list[Path]:
 def compute_fingerprint(
     project_path: Path,
     files: Iterable[Path] | None = None,
+    *,
+    mdl_path: Path | None = None,
 ) -> str:
     """Compute a content fingerprint over the watched sources.
 
@@ -64,7 +65,7 @@ def compute_fingerprint(
     project (no watched files) yields the digest of the empty input.
     """
     if files is None:
-        files = _iter_watched_files(project_path)
+        files = _iter_watched_files(project_path, mdl_path)
     hasher = hashlib.sha256()
     for path in sorted(files):
         try:
@@ -103,6 +104,7 @@ def poll_once(
     state: WatchState,
     reindex: Callable[[], object],
     *,
+    mdl_path: Path | None = None,
     on_event: Callable[[str], None] | None = None,
     on_error: Callable[[str, BaseException], None] | None = None,
 ) -> bool:
@@ -122,7 +124,7 @@ def poll_once(
     re-raised, so a caller that owns the loop keeps its retry behaviour.
     """
     state.polls += 1
-    current = compute_fingerprint(project_path)
+    current = compute_fingerprint(project_path, mdl_path=mdl_path)
     if current == state.fingerprint:
         return False
 
@@ -151,6 +153,7 @@ def watch_loop(
     project_path: Path,
     reindex: Callable[[], object],
     *,
+    mdl_path: Path | None = None,
     interval: float = 5.0,
     max_polls: int | None = None,
     reindex_on_start: bool = False,
@@ -162,6 +165,9 @@ def watch_loop(
 
     Parameters
     ----------
+    mdl_path:
+        Manifest read by the reindex callback. Defaults to the project's
+        ``target/mdl.json``.
     interval:
         Seconds between polls. Clamped to :data:`MIN_INTERVAL_SECONDS`.
     max_polls:
@@ -179,7 +185,9 @@ def watch_loop(
         Injectable sleep, so tests can drive the loop without real delays.
     """
     interval = max(float(interval), MIN_INTERVAL_SECONDS)
-    baseline = "" if reindex_on_start else compute_fingerprint(project_path)
+    baseline = (
+        "" if reindex_on_start else compute_fingerprint(project_path, mdl_path=mdl_path)
+    )
     state = WatchState(fingerprint=baseline)
 
     try:
@@ -189,6 +197,7 @@ def watch_loop(
                     project_path,
                     state,
                     reindex,
+                    mdl_path=mdl_path,
                     on_event=on_event,
                     on_error=on_error,
                 )

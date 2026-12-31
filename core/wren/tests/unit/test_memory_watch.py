@@ -9,6 +9,8 @@ feature's core behaviour is guarded in every CI run, not skipped.
 from __future__ import annotations
 
 import time
+from functools import partial
+from unittest.mock import Mock
 
 import pytest
 from typer.testing import CliRunner
@@ -316,6 +318,37 @@ def test_cli_watch_grep_backend_exits(tmp_path, monkeypatch):
     result = runner.invoke(app, ["memory", "watch", "--max-polls", "1"])
     assert result.exit_code == 1
     assert "grep backend" in result.output
+
+
+def test_cli_watch_tracks_explicit_mdl_instead_of_default(tmp_path, monkeypatch):
+    monkeypatch.setenv("WREN_PROJECT_HOME", str(tmp_path))
+    monkeypatch.setattr("wren.memory.index_backend.resolve_backend", lambda: "lancedb")
+    store = Mock()
+    store.index_schema.return_value = {"schema_items": 1}
+    store.sync_markdown_queries.return_value = {
+        "loaded": 0,
+        "updated": 0,
+        "forgotten": 0,
+    }
+    monkeypatch.setattr("wren.memory.cli._get_store", lambda path: store)
+
+    _touch_mdl(tmp_path)
+    selected = tmp_path / "variants" / "custom.json"
+    selected.parent.mkdir()
+    monkeypatch.chdir(selected.parent)
+    selected.write_text("{}", encoding="utf-8")
+    edits = iter([tmp_path / "target" / "mdl.json", selected])
+
+    def edit(_interval):
+        path = next(edits)
+        path.write_text(f'{{"schema": "{path.stem}"}}', encoding="utf-8")
+
+    monkeypatch.setattr("wren.memory.watch.watch_loop", partial(watch_loop, sleep=edit))
+    result = runner.invoke(
+        app, ["memory", "watch", "--mdl", "custom.json", "--max-polls", "3"]
+    )
+    assert result.exit_code == 0, result.output
+    store.index_schema.assert_called_once_with({"schema": "custom"}, seed_queries=True)
 
 
 def test_cli_watch_truncated_mdl_reports_reason_without_exit_code(

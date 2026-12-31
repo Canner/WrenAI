@@ -232,8 +232,8 @@ wren memory index --mdl /path/to/mdl.json  # explicit MDL file
 ### `wren memory watch`
 
 Watch project sources and auto-reindex on change, so semantic recall never serves a
-stale schema while you are actively modelling. Polls `target/mdl.json` and
-`knowledge/sql/*.md` on an interval; when their content fingerprint changes it runs the
+stale schema while you are actively modelling. Polls the selected manifest (default
+`target/mdl.json`) and `knowledge/sql/*.md`. When their fingerprint changes it runs the
 equivalent of `wren memory index`. A reindex that fails leaves the change pending and is
 retried on the next poll — an update is never silently dropped. Runs until `Ctrl+C`.
 
