@@ -228,13 +228,13 @@ def test_decimal_as_string(connector: MSSqlConnector, types_table: str) -> None:
 
 def test_datetime_columns(connector: MSSqlConnector, types_table: str) -> None:
     result = connector.query(f"SELECT c_datetime, c_datetime2 FROM {types_table}")
-    assert str(result.schema.field("c_datetime").type) == "timestamp[ns]"
-    assert str(result.schema.field("c_datetime2").type) == "timestamp[ns]"
+    assert str(result.schema.field("c_datetime").type) == "timestamp[us]"
+    assert str(result.schema.field("c_datetime2").type) == "timestamp[us]"
 
 
 def test_datetimeoffset_non_utc(connector: MSSqlConnector, types_table: str) -> None:
     result = connector.query(f"SELECT c_dto FROM {types_table}")
-    assert str(result.schema.field("c_dto").type) == "timestamp[ns, tz=+05:30]"
+    assert str(result.schema.field("c_dto").type) == "timestamp[us, tz=+05:30]"
     value = result["c_dto"][0].as_py()
     assert isinstance(value, dtlib.datetime)
     assert value.utcoffset() == dtlib.timedelta(hours=5, minutes=30)
@@ -242,7 +242,7 @@ def test_datetimeoffset_non_utc(connector: MSSqlConnector, types_table: str) -> 
 
 def test_datetimeoffset_utc(connector: MSSqlConnector, types_table: str) -> None:
     result = connector.query(f"SELECT c_dto_utc FROM {types_table}")
-    assert str(result.schema.field("c_dto_utc").type) == "timestamp[ns, tz=UTC]"
+    assert str(result.schema.field("c_dto_utc").type) == "timestamp[us, tz=UTC]"
     value = result["c_dto_utc"][0].as_py()
     assert value.utcoffset() == dtlib.timedelta(0)
 
