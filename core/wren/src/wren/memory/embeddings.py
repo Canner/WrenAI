@@ -337,13 +337,22 @@ class OnnxEmbeddings:
                 return _onnx_runtime_cache[1]
 
             import onnxruntime  # noqa: PLC0415
-            from tokenizers import Tokenizer  # noqa: PLC0415
+            import tokenizers  # noqa: PLC0415
 
             _require_mean_pooling(self._repo_id)
 
-            tokenizer = Tokenizer.from_file(_hf_file(self._repo_id, "tokenizer.json"))
-            tokenizer.enable_truncation(max_length=_max_seq_length(self._repo_id))
-            tokenizer.enable_padding()
+            tokenizer = tokenizers.Tokenizer.from_file(
+                _hf_file(self._repo_id, "tokenizer.json")
+            )
+            max_length = _max_seq_length(self._repo_id)
+            if hasattr(tokenizer, "compile"):
+                # Tokenizers 1.x separates configuration from the batch encoder.
+                tokenizer.truncation = tokenizers.Truncation(max_length=max_length)
+                tokenizer.padding = tokenizers.Padding()
+                tokenizer = tokenizer.compile()
+            else:
+                tokenizer.enable_truncation(max_length=max_length)
+                tokenizer.enable_padding()
 
             try:
                 onnx_path = _hf_file(self._repo_id, onnx_file)

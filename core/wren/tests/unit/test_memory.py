@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
+from wren.memory import embeddings
 from wren.memory.schema_indexer import (
     describe_schema,
     extract_schema_items,
@@ -2303,6 +2306,30 @@ class TestEmbeddingBackendResolution:
 
 @pytest.mark.unit
 class TestOnnxEmbeddings:
+    def test_runtime_tokenizer_truncates_and_pads_a_batch(self, tmp_path, monkeypatch):
+        runtime = pytest.importorskip("onnxruntime")
+        tokenizers = pytest.importorskip("tokenizers")
+        tokenizer = tokenizers.Tokenizer(
+            tokenizers.models.WordLevel({"a": 1, "b": 2, "[UNK]": 0}, unk_token="[UNK]")
+        )
+        tokenizer.pre_tokenizer = tokenizers.pre_tokenizers.WhitespaceSplit()
+        tokenizer.save(str(tmp_path / "tokenizer.json"))
+        monkeypatch.setattr(embeddings, "_onnx_runtime_cache", None)
+        monkeypatch.setattr(
+            embeddings, "_hf_file", lambda _, name: str(tmp_path / name)
+        )
+        monkeypatch.setattr(embeddings, "_require_mean_pooling", lambda _: None)
+        monkeypatch.setattr(embeddings, "_max_seq_length", lambda _: 2)
+        session = SimpleNamespace(get_inputs=lambda: [])
+        monkeypatch.setattr(runtime, "InferenceSession", lambda *a, **kw: session)
+
+        _, encoder, _ = embeddings.OnnxEmbeddings("local/model")._runtime()
+        short, long = encoder.encode_batch(["a", "a b a"])
+        assert list(short.ids) == [1, 0]
+        assert list(short.attention_mask) == [1, 0]
+        assert list(long.ids) == [1, 2]
+        assert list(long.attention_mask) == [1, 1]
+
     def _embedder(self, monkeypatch, hidden, encodings, input_names):
         import numpy as np  # noqa: PLC0415
 
