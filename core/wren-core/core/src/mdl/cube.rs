@@ -2,10 +2,14 @@
 //!
 //! This is a Rust port of the reference Python `cube.py` implementation.
 //! Output strings should match the Python implementation 1:1 so existing
-//! integration tests can be re-used.
+//! integration tests can be re-used. One deliberate exception: filters
+//! parenthesize dimension expressions that are not plain column references
+//! (see `filter_operand`).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::{ControlFlow, Range};
+use std::sync::LazyLock;
 
 use datafusion::common::{plan_err, Result};
 use datafusion::sql::sqlparser::ast::{visit_expressions, Expr};
@@ -468,7 +472,7 @@ fn build_sql(
     }
     for f in &query.filters {
         let col_expr = resolve_dim_expr(&f.dimension, dimension_map, time_dim_map);
-        where_parts.push(filter_to_sql(f, &col_expr)?);
+        where_parts.push(filter_to_sql(f, &filter_operand(&col_expr))?);
     }
     if !where_parts.is_empty() {
         sql.push_str(&format!(" WHERE {}", where_parts.join(" AND ")));
@@ -515,6 +519,32 @@ fn resolve_dim_expr(
     } else {
         time_dim_map[dim_name].expression.clone()
     }
+}
+
+/// A column reference: identifiers, optionally quoted, separated by dots.
+static COLUMN_REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
+    let identifier = r#"(?:[\p{L}_][\p{L}\p{N}_$]*|"(?:[^"]|"")*"|`[^`]*`|\[[^\]]*\])"#;
+    Regex::new(&format!(r"^\s*{identifier}(?:\.{identifier})*\s*$")).unwrap()
+});
+
+/// Render a dimension expression as the left operand of a filter operator.
+///
+/// Anything but a column reference is parenthesized. Otherwise
+/// `health < 50 OR usage_drop` filtered with `eq true` would read as
+/// `health < 50 OR (usage_drop = TRUE)`, and its `OR` would also escape the
+/// `AND` that joins it to the other filters and date ranges.
+fn filter_operand(expr: &str) -> Cow<'_, str> {
+    if COLUMN_REFERENCE.is_match(expr) {
+        return Cow::Borrowed(expr);
+    }
+    // A trailing line comment must not swallow the closing parenthesis. An
+    // unneeded newline (e.g. for `'--'` inside a literal) is harmless.
+    let end = if expr.contains("--") || expr.contains('#') {
+        "\n"
+    } else {
+        ""
+    };
+    Cow::Owned(format!("({expr}{end})"))
 }
 
 fn filter_to_sql(f: &CubeFilter, col_expr: &str) -> Result<String> {
@@ -1361,6 +1391,213 @@ mod tests {
         ];
         let sql = cube_query_to_sql(&q, &orders_manifest()).unwrap();
         assert!(sql.contains(" AND "), "sql={sql}");
+    }
+
+    // ── Filters on compound dimension expressions ────────────────────────────
+
+    /// Total ARR per output row for `filters`, executed on four accounts:
+    ///
+    /// | id | region | health | usage_drop | arr | snap       |
+    /// |----|--------|--------|------------|-----|------------|
+    /// | 1  | EMEA   | 30     | false      | 100 | 2026-01-31 |
+    /// | 2  | EMEA   | 90     | true       | 200 | 2026-02-28 |
+    /// | 3  | AMER   | 20     | false      | 400 | 2026-03-31 |
+    /// | 4  | AMER   | 95     | false      | 800 | 2026-03-31 |
+    ///
+    /// Accounts 1, 2 and 3 are `at_risk`; account 4 is not.
+    async fn account_totals(
+        filters: Vec<CubeFilter>,
+        month_range: Option<(&str, &str)>,
+    ) -> Vec<Option<i64>> {
+        let sql = accounts_sql(filters, month_range);
+        let ctx = datafusion::prelude::SessionContext::new();
+        ctx.sql(
+            "CREATE TABLE accounts AS \
+             SELECT 'EMEA' AS region, 30 AS health, false AS usage_drop, \
+                    100 AS arr, DATE '2026-01-31' AS snap \
+             UNION ALL SELECT 'EMEA', 90, true, 200, DATE '2026-02-28' \
+             UNION ALL SELECT 'AMER', 20, false, 400, DATE '2026-03-31' \
+             UNION ALL SELECT 'AMER', 95, false, 800, DATE '2026-03-31'",
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+        let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+        batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column_by_name("total")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                    .unwrap()
+                    .iter()
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn accounts_sql(
+        filters: Vec<CubeFilter>,
+        month_range: Option<(&str, &str)>,
+    ) -> String {
+        let mut cube = CubeBuilder::new("accounts_cube", "accounts")
+            .measure(MeasureBuilder::new("total", "SUM(arr)", "bigint").build())
+            .time_dimension(TimeDimensionBuilder::new("snap", "snap", "date").build());
+        for (name, expression) in [
+            ("region", "region"),
+            ("at_risk", "health < 50 OR usage_drop"),
+            ("at_risk_split", "(health < 50) OR (usage_drop)"),
+            ("low_health", "health < 50"),
+            ("low_health_noted", "health < 50 -- red band"),
+            ("low_health_hash", "health < 50 # red band"),
+            ("qualified", "accounts.region"),
+            ("quoted", "\"accounts\".\"re\"\"gion\""),
+            ("backticked", "`accounts`.`region`"),
+            ("bracketed", "[accounts].[region]"),
+            ("region_noted", "region -- sales region"),
+        ] {
+            cube = cube.dimension(
+                CubeDimensionBuilder::new(name, expression, "varchar").build(),
+            );
+        }
+        let manifest = ManifestBuilder::new().cube(cube.build()).build();
+        let mut q = query("accounts_cube");
+        q.measures = vec!["total".to_string()];
+        q.filters = filters;
+        if let Some((start, end)) = month_range {
+            q.time_dimensions = vec![TimeDimensionFilter {
+                dimension: "snap".to_string(),
+                granularity: Granularity::Month,
+                date_range: Some((start.to_string(), end.to_string())),
+            }];
+        }
+        cube_query_to_sql(&q, &manifest).unwrap()
+    }
+
+    fn eq_bool(dim: &str, value: bool) -> CubeFilter {
+        filter(dim, FilterOperator::Eq, Some(FilterValue::Bool(value)))
+    }
+
+    #[tokio::test]
+    async fn test_or_dimension_filter_keeps_other_filters() {
+        // Account 3 is the only AMER account at risk.
+        for dim in ["at_risk", "at_risk_split"] {
+            let filters = vec![
+                filter("region", FilterOperator::Eq, s("AMER")),
+                eq_bool(dim, true),
+            ];
+            assert_eq!(account_totals(filters, None).await, [Some(400)], "{dim}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_or_dimension_filter_keeps_date_range() {
+        // One row, for March: account 2 is at risk too, but in February.
+        let totals = account_totals(
+            vec![eq_bool("at_risk", true)],
+            Some(("2026-03-01", "2026-04-01")),
+        )
+        .await;
+        assert_eq!(totals, [Some(400)]);
+    }
+
+    #[tokio::test]
+    async fn test_or_dimension_filter_eq_false() {
+        // Only account 4 is not at risk.
+        let totals = account_totals(vec![eq_bool("at_risk", false)], None).await;
+        assert_eq!(totals, [Some(800)]);
+    }
+
+    #[tokio::test]
+    async fn test_comparison_dimension_filter_eq_false() {
+        // Accounts 2 and 4. DuckDB rejects the chained `health < 50 = FALSE`,
+        // so check the SQL as well as the DataFusion result.
+        let filters = vec![eq_bool("low_health", false)];
+        assert_eq!(
+            accounts_sql(filters.clone(), None),
+            "SELECT SUM(arr) AS total FROM accounts WHERE (health < 50) = FALSE"
+        );
+        assert_eq!(account_totals(filters, None).await, [Some(1000)]);
+    }
+
+    #[tokio::test]
+    async fn test_filter_on_expression_ending_in_line_comment() {
+        // AMER accounts with health >= 50: account 4. The comment must swallow
+        // neither the operator nor the filter that follows.
+        let filters = vec![
+            eq_bool("low_health_noted", false),
+            filter("region_noted", FilterOperator::Eq, s("AMER")),
+        ];
+        assert_eq!(account_totals(filters, None).await, [Some(800)]);
+        // DataFusion has no `#` comments (MySQL does), so check the SQL only.
+        assert_eq!(
+            accounts_sql(vec![eq_bool("low_health_hash", false)], None),
+            "SELECT SUM(arr) AS total FROM accounts \
+             WHERE (health < 50 # red band\n) = FALSE"
+        );
+    }
+
+    #[test]
+    fn test_every_filter_operator_groups_compound_expression() {
+        let one = || Some(FilterValue::Bool(true));
+        for (operator, value, expected) in [
+            (FilterOperator::Eq, one(), "= TRUE"),
+            (FilterOperator::Neq, one(), "<> TRUE"),
+            (FilterOperator::Gt, one(), "> TRUE"),
+            (FilterOperator::Gte, one(), ">= TRUE"),
+            (FilterOperator::Lt, one(), "< TRUE"),
+            (FilterOperator::Lte, one(), "<= TRUE"),
+            (
+                FilterOperator::In,
+                list(vec![FilterValue::Bool(true)]),
+                "IN (TRUE)",
+            ),
+            (
+                FilterOperator::NotIn,
+                list(vec![FilterValue::Bool(true)]),
+                "NOT IN (TRUE)",
+            ),
+            (FilterOperator::Contains, s("x"), "LIKE '%x%'"),
+            (FilterOperator::StartsWith, s("x"), "LIKE 'x%'"),
+            (FilterOperator::IsNull, None, "IS NULL"),
+            (FilterOperator::IsNotNull, None, "IS NOT NULL"),
+        ] {
+            assert_eq!(
+                accounts_sql(vec![filter("at_risk", operator, value)], None),
+                format!(
+                    "SELECT SUM(arr) AS total FROM accounts \
+                     WHERE (health < 50 OR usage_drop) {expected}"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn test_filter_on_column_reference_is_not_parenthesized() {
+        for (dim, column) in [
+            ("region", "region"),
+            ("qualified", "accounts.region"),
+            ("quoted", "\"accounts\".\"re\"\"gion\""),
+            ("backticked", "`accounts`.`region`"),
+            ("bracketed", "[accounts].[region]"),
+        ] {
+            assert_eq!(
+                accounts_sql(
+                    vec![filter(dim, FilterOperator::Eq, s("AMER"))],
+                    Some(("2026-03-01", "2026-04-01")),
+                ),
+                format!(
+                    "SELECT DATE_TRUNC('month', snap) AS snap__month, \
+                     SUM(arr) AS total FROM accounts \
+                     WHERE snap >= '2026-03-01' AND snap < '2026-04-01' \
+                     AND {column} = 'AMER' GROUP BY 1 ORDER BY 1"
+                )
+            );
+        }
     }
 
     // ── TIME DIMENSION NAME IN dto.dimensions ────────────────────────────────
