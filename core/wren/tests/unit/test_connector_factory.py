@@ -35,7 +35,7 @@ def test_get_connector_passes_starrocks_to_create_connector(monkeypatch) -> None
 def test_connector_import_error_has_quoted_wrenai_extra_hint(monkeypatch) -> None:
     def _fake_import_module(name: str):
         if name == "wren.connector.mysql":
-            raise ImportError("No module named 'mysqlclient'")
+            raise ImportError("No module named 'pymysql'")
         raise AssertionError(f"Unexpected import: {name}")
 
     monkeypatch.setattr(factory.importlib, "import_module", _fake_import_module)

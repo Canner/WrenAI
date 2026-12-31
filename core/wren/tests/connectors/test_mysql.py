@@ -7,6 +7,7 @@ TPCH data is generated via DuckDB's built-in extension and loaded via pymysql.
 from __future__ import annotations
 
 import base64
+import os
 from urllib.parse import urlparse
 
 import duckdb
@@ -86,6 +87,7 @@ class TestMySQL(WrenQueryTestSuite):
                 "database": parsed.path.lstrip("/"),
                 "user": parsed.username,
                 "password": parsed.password or "",
+                "driver": os.getenv("WREN_TEST_MYSQL_DRIVER", "pymysql"),
             }
             manifest_str = base64.b64encode(orjson.dumps(self.manifest)).decode()
             with WrenEngine(manifest_str, DataSource.mysql, conn_info) as e:

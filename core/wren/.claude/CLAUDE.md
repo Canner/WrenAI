@@ -7,7 +7,7 @@ Python SDK and CLI for Wren Engine. Wraps `wren-core-py` (PyO3 bindings) + nativ
 ```bash
 cd wren
 just install          # uv sync — prebuilt wren-core-py wheel from PyPI (no Rust build)
-just install-all      # with all optional extras (including memory)
+just install-all      # all optional extras (including memory) except mysqlclient
 just install-extra <extra>   # e.g. just install-extra postgres
 just install-memory   # install memory extra (lancedb + sentence-transformers)
 just install-local    # engine dev: uv sync + build local wheel + overlay (needs Rust)
@@ -75,11 +75,6 @@ Uses `uv` (not Poetry). `pyproject.toml` uses `hatchling` as build backend.
 ## Optional Extras
 
 Install per data-source extras: `postgres`, `mysql`, `bigquery`, `snowflake`, `clickhouse`, `trino`, `mssql`, `databricks`, `redshift`, `spark`, `athena`, `oracle`, `memory`, `all`.
-
-On macOS, `mysql` extra needs:
-```bash
-PKG_CONFIG_PATH="$(brew --prefix mysql-client)/lib/pkgconfig" just install-extra mysql
-```
 
 ## Dependency on wren-core-py
 

@@ -50,7 +50,11 @@ dependencies = [
 
 [project.optional-dependencies]
 postgres = ["psycopg[binary]>=3"]
-mysql = ["mysqlclient>=2.2"]
+# >=1.2: TLS is preferred by default from this release on.
+mysql = ["pymysql>=1.2.0"]
+# Optional second driver for MySQL, Doris and StarRocks. GPL-licensed and built
+# against the MySQL client library, so it is deliberately excluded from `all`.
+mysqlclient = ["wrenai[mysql]", "mysqlclient>=2.2"]
 bigquery = ["google-cloud-bigquery>=3.40,<4", "google-auth"]
 snowflake = ["snowflake-connector-python[pandas]>=3.10"]
 clickhouse = ["clickhouse-connect>=0.8"]
