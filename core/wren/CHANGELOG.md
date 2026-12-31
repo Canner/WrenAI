@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.20.0](https://github.com/Canner/WrenAI/compare/wren-v0.19.0...wren-v0.20.0) (2026-12-31)
+
+
+### Features
+
+* **wren:** support per-call MCP project selection over stdio ([#2969](https://github.com/Canner/WrenAI/issues/2969)) ([2a8473f](https://github.com/Canner/WrenAI/commit/2a8473f018b3a33595794824aa334a13876d2b8e))
+
+
+### Bug Fixes
+
+* **genbi:** pin a wren-core-wasm version that can load composite primary keys ([#2957](https://github.com/Canner/WrenAI/issues/2957)) ([704dd6e](https://github.com/Canner/WrenAI/commit/704dd6e5491bf404e2e9962dd37b29d2fe10d48f))
+* **wren:** keep the time in MySQL hour, minute and second DATE_TRUNC ([#2966](https://github.com/Canner/WrenAI/issues/2966)) ([93af5d6](https://github.com/Canner/WrenAI/commit/93af5d643d6e0c53c38e93969c0f9d7244d5b570))
+* **wren:** preserve the live schema index during replacement ([#2931](https://github.com/Canner/WrenAI/issues/2931)) ([c24e194](https://github.com/Canner/WrenAI/commit/c24e194d7416a34fb2cae52cb3b17b0e04e4b406))
+* **wren:** read set-operation scopes under their sqlglot 30.19 name ([#2975](https://github.com/Canner/WrenAI/issues/2975)) ([fcff3ac](https://github.com/Canner/WrenAI/commit/fcff3ac7a76900916cd3766f31520f1b05049962))
+* **wren:** render EXTRACT, not date_part, in Trino model CTEs ([#2925](https://github.com/Canner/WrenAI/issues/2925)) ([76f4f4e](https://github.com/Canner/WrenAI/commit/76f4f4ee4e71a24c3563eed1de8ccca49bc3daed))
+* **wren:** require lancedb 0.26 or newer for the memory extras ([#2972](https://github.com/Canner/WrenAI/issues/2972)) ([f985275](https://github.com/Canner/WrenAI/commit/f985275294323796f0d34c0213f91e2d24b3710f))
+* **wren:** skip Nullable wrapper for non-nullable types in ClickHouse CAST(NULL AS T) ([#2918](https://github.com/Canner/WrenAI/issues/2918)) ([3aa3405](https://github.com/Canner/WrenAI/commit/3aa34050e3429cd041b61d37d896c0e49cdf79f4))
+* **wren:** use UTF-8 for CLI stdio so piped commands stop crashing on Windows ([#2841](https://github.com/Canner/WrenAI/issues/2841)) ([44c88c3](https://github.com/Canner/WrenAI/commit/44c88c32241422d37855cd579bad8ff1f2b189d9))
+* **wren:** wrap MySQL/Doris/StarRocks queries that already have a LIMIT ([#2960](https://github.com/Canner/WrenAI/issues/2960)) ([d07d3a9](https://github.com/Canner/WrenAI/commit/d07d3a9301252685ae3c5eeddf837841e2017093))
+
 ## [0.19.0](https://github.com/Canner/WrenAI/compare/wren-v0.18.1...wren-v0.19.0) (2026-12-18)
 
 
