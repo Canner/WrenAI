@@ -30,7 +30,8 @@ Wren AI Commercial is the same engine built for a team. It runs as a hosted clou
 | Agentic and interactive answer modes (web UI, sandboxed) | ❌ | ✅ |
 | Accounts, roles, multi-user | ❌ | ✅ |
 | SSO, LDAP, SCIM provisioning | ❌ | ✅ |
-| RLS/CLS per user, session properties, audit log | ❌ | ✅ |
+| Session properties set at startup, one identity per server | ✅ | ✅ |
+| RLS/CLS per user, audit log | ❌ | ✅ |
 | Evaluation, AI Advisor, feedback tracing | ❌ | ✅ |
 | Vendor support | ❌ | ✅ |
 

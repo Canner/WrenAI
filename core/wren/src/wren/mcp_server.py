@@ -11,7 +11,7 @@ from __future__ import annotations
 import base64
 import inspect
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import wraps
 from pathlib import Path
 from typing import Annotated, Any, Callable
@@ -23,6 +23,7 @@ from pydantic import Field
 
 from wren._json_values import normalize_value, unique_column_names
 from wren.model.data_source import DataSource
+from wren.session_properties import engine_kwargs
 
 DEFAULT_ROW_LIMIT = 1000
 MAX_ROW_LIMIT = 10000
@@ -36,6 +37,13 @@ class ServeContext:
     engine: Any  # wren.engine.WrenEngine
     allow_write: bool
     no_connect: bool
+    # Fixed at startup by the operator. No tool takes them as an argument, so an
+    # agent cannot choose whose access rules apply to it.
+    session_properties: dict[str, str] = field(default_factory=dict)
+
+    def engine_kwargs(self) -> dict:
+        """Arguments every engine call must pass for the access rules to apply."""
+        return engine_kwargs(self.session_properties)
 
 
 def _memory_path(ctx: ServeContext) -> str:
@@ -69,7 +77,7 @@ def _query_with_limit_probe(ctx: ServeContext, sql: str, limit: int | None) -> d
         raise ValueError(f"run_sql limit must be non-negative, got {limit}.")
     effective_limit = DEFAULT_ROW_LIMIT if limit is None else limit
     effective_limit = min(effective_limit, MAX_ROW_LIMIT)
-    table = ctx.engine.query(sql, effective_limit + 1)
+    table = ctx.engine.query(sql, effective_limit + 1, **ctx.engine_kwargs())
     truncated = table.num_rows > effective_limit
     if truncated:
         table = table.slice(0, effective_limit)
@@ -89,7 +97,7 @@ def _query_cube_with_limit_probe(
     effective_limit = DEFAULT_ROW_LIMIT if limit is None else limit
     effective_limit = min(effective_limit, MAX_ROW_LIMIT)
     sql = build_sql(effective_limit + 1)
-    table = ctx.engine.query(sql, None)
+    table = ctx.engine.query(sql, None, **ctx.engine_kwargs())
     truncated = table.num_rows > effective_limit
     if truncated:
         table = table.slice(0, effective_limit)
@@ -206,7 +214,7 @@ def _register_query_tools(mcp: FastMCP, registry: ProjectRegistry) -> None:
             Cheap way to check a query is valid before calling ``run_sql``.
             Raises on failure with the engine's error message.
             """
-            ctx.engine.dry_run(sql)
+            ctx.engine.dry_run(sql, **ctx.engine_kwargs())
             return {"ok": True}
 
         @registry.tool(
@@ -284,7 +292,7 @@ def _register_query_tools(mcp: FastMCP, registry: ProjectRegistry) -> None:
 
         No database connection is used — this only shows what would run.
         """
-        return ctx.engine.dry_plan(sql)
+        return ctx.engine.dry_plan(sql, **ctx.engine_kwargs())
 
 
 def _register_context_tools(mcp: FastMCP, registry: ProjectRegistry) -> None:

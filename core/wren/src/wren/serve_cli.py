@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import base64
 import json
 import os
 import shlex
@@ -13,6 +14,12 @@ from pathlib import Path
 from typing import Annotated, Optional
 
 import typer
+
+from wren.session_properties import (
+    SessionPropertyOpt,
+    parse_session_properties,
+    rule_property_names,
+)
 
 serve_app = typer.Typer(
     name="serve",
@@ -49,6 +56,7 @@ def _serve_args(
     allow_write: bool,
     no_connect: bool,
     strict: bool = False,
+    session_properties: dict[str, str] | None = None,
 ) -> list[str]:
     """Reconstruct the stdio `serve mcp` args for a client config."""
     args = ["serve", "mcp"]
@@ -66,6 +74,8 @@ def _serve_args(
         args.append("--no-connect")
     if strict:
         args.append("--strict")
+    for name, value in (session_properties or {}).items():
+        args += ["--session-property", f"{name}={value}"]
     return args
 
 
@@ -79,6 +89,7 @@ def _print_connection_help(
     allow_write: bool,
     no_connect: bool,
     strict: bool = False,
+    session_properties: dict[str, str] | None = None,
 ) -> None:
     """Print client-registration guidance.
 
@@ -110,7 +121,9 @@ def _print_connection_help(
         echo("")
         echo(" Press Ctrl+C to stop.")
     else:
-        args = _serve_args(project, profile, allow_write, no_connect, strict)
+        args = _serve_args(
+            project, profile, allow_write, no_connect, strict, session_properties
+        )
         # Shell-quote every token so paths with spaces stay copy-pasteable.
         cmd = " ".join(shlex.quote(t) for t in [wren_cmd, *args])
         env_flag = f" -e {shlex.quote('WREN_HOME=' + wren_home)}" if wren_home else ""
@@ -173,6 +186,7 @@ def serve_mcp(
             help="Reject queries that name a table outside the MDL.",
         ),
     ] = False,
+    session_property: SessionPropertyOpt = None,
     service_config: Annotated[
         Optional[Path],
         typer.Option(
@@ -204,6 +218,7 @@ def serve_mcp(
 
     Backed by an in-process WrenEngine — no ibis-server, no HTTP engine.
     """
+    session_properties = parse_session_properties(session_property)
     paths = {}
     project = None
     if projects and len(projects) == 1:
@@ -232,11 +247,12 @@ def serve_mcp(
             or allow_write
             or no_connect
             or strict
+            or session_properties
             or agent_profile is None
             or runtime is None
         ):
             typer.echo(
-                "Governed mode requires stdio, --agent-profile and --runtime; writes, no-connect and --strict are unsupported.",
+                "Governed mode requires stdio, --agent-profile and --runtime; writes, no-connect, --strict and --session-property are unsupported.",
                 err=True,
             )
             raise typer.Exit(1)
@@ -287,6 +303,7 @@ def serve_mcp(
             name: _load_mcp_context(path, profiles[name], False, False, strict)
             for name, path in paths.items()
         }
+        _apply_session_properties(list(contexts.values()), session_properties)
         try:
             ctx = ProjectRegistry(contexts)
             banner_project = paths
@@ -294,6 +311,7 @@ def serve_mcp(
             raise typer.BadParameter(str(exc)) from exc
     else:
         ctx = _load_mcp_context(project, profile, allow_write, no_connect, strict)
+        _apply_session_properties([ctx], session_properties)
         banner_project = ctx.project
 
     if not quiet:
@@ -306,8 +324,27 @@ def serve_mcp(
             allow_write=allow_write,
             no_connect=no_connect,
             strict=strict,
+            session_properties=session_properties,
         )
     run_server(ctx, transport=transport, host=host, port=port)
+
+
+def _apply_session_properties(contexts: list, properties: dict[str, str]) -> None:
+    """Give every served project the same identity, and report unused names.
+
+    A misspelled name matches no rule, and a rule whose optional property is
+    absent is skipped, so the operator has to hear about it.
+    """
+    from loguru import logger  # noqa: PLC0415
+
+    used: set[str] = set()
+    for ctx in contexts:
+        ctx.session_properties = properties
+        if properties:
+            manifest = json.loads(base64.b64decode(ctx.engine.manifest_str))
+            used |= rule_property_names(manifest)
+    for name in sorted(properties.keys() - used):
+        logger.warning("No access rule uses the session property '{}'", name)
 
 
 def _required_project_profile(path: Path) -> str:
