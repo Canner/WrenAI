@@ -198,6 +198,7 @@ def test_value_may_contain_an_equals_sign():
         (["region='EMEA"], "needs a SQL literal"),
         (["region=[EMEA]"], "needs a SQL literal"),
         (["level=[-1, 2]"], "no negative numbers in a list"),
+        (["level=\u0663"], "needs a SQL literal"),  # the Arabic digit 3
         (["region='EMEA'", "REGION='APAC'"], "'region' is given twice"),
     ],
 )

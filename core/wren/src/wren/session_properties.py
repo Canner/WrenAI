@@ -23,7 +23,7 @@ _SCALAR = r"(?:'(?:[^']|'')*'|\d+(?:\.\d+)?|true|false)"
 # Only row-level rules take a list, and the engine refuses a negative number there.
 _LITERAL = re.compile(
     rf"-?\d+(?:\.\d+)?|{_SCALAR}|(?:array\s*)?\[\s*{_SCALAR}(?:\s*,\s*{_SCALAR})*\s*\]",
-    re.IGNORECASE,
+    re.IGNORECASE | re.ASCII,
 )
 
 
