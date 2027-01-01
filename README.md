@@ -6,6 +6,11 @@
   </picture>
 </a>
 
+<p>
+  <a href="README.md"><strong>English</strong></a> ·
+  <a href="README.ru.md">Русский</a>
+</p>
+
 ### Open-source GenBI for AI agents
 
 **Your agents generate governed SQL, deploy dashboards, and keep business definitions in Git, across 22+ data sources.**
