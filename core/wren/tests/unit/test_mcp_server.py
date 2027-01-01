@@ -586,6 +586,15 @@ def _orders_manifest():
 
 def _serve_tool(tmp_path, monkeypatch, name: str, *flags: str):
     """Run ``wren serve mcp`` up to the transport and return one tool handler."""
+    return _get_tool(
+        build_server(_serve_context(tmp_path, monkeypatch, *flags)[0]), name
+    )
+
+
+def _serve_context(
+    tmp_path, monkeypatch, *flags: str, manifest: dict | None = None, ddl=()
+):
+    """Run ``wren serve mcp`` up to the transport; return its context and output."""
     duckdb = pytest.importorskip("duckdb")
     import json  # noqa: PLC0415
 
@@ -604,8 +613,10 @@ def _serve_tool(tmp_path, monkeypatch, name: str, *flags: str):
     con.execute("CREATE TABLE raw_events AS SELECT 'outside-mdl' AS note")
     con.execute("CREATE SCHEMA other")
     con.execute("CREATE TABLE other.orders AS SELECT 999 AS o_orderkey")
+    for statement in ddl:
+        con.execute(statement)
     con.close()
-    manifest = _orders_manifest()
+    manifest = manifest or _orders_manifest()
     (project / "target" / "mdl.json").write_text(json.dumps(manifest))
     home = tmp_path / "home"
     home.mkdir()
@@ -627,7 +638,7 @@ def _serve_tool(tmp_path, monkeypatch, name: str, *flags: str):
         app, ["serve", "mcp", "--project", str(project), "--quiet", *flags]
     )
     assert result.exit_code == 0, result.output
-    return _get_tool(build_server(captured["ctx"]), name)
+    return captured["ctx"], result
 
 
 _FILE_READS = [
@@ -675,6 +686,187 @@ def test_serve_mcp_strict_refuses_tables_outside_the_mdl(tmp_path, monkeypatch):
     with pytest.raises(Exception, match="Qualified table name"):
         run_sql("SELECT * FROM t.other.orders")
     assert run_sql("SELECT * FROM orders")["rows"] == [{"o_orderkey": 1}]
+
+
+# ── --session-property reaches every query tool ─────────────────────────────
+
+_DEALS_MANIFEST = {
+    "catalog": "wren",
+    "schema": "public",
+    "dataSource": "DUCKDB",
+    "models": [
+        {
+            "name": "deals",
+            "tableReference": {"catalog": "t", "schema": "main", "table": "deals"},
+            "columns": [
+                {"name": "id", "type": "integer"},
+                {"name": "region", "type": "varchar"},
+                {"name": "amount", "type": "integer"},
+            ],
+            "primaryKey": "id",
+            "rowLevelAccessControls": [
+                {
+                    "name": "region_access",
+                    "requiredProperties": [
+                        {"name": "session_region", "required": True}
+                    ],
+                    "condition": "region = @session_region",
+                }
+            ],
+        }
+    ],
+    "cubes": [
+        {
+            "name": "pipeline",
+            "baseObject": "deals",
+            "measures": [
+                {"name": "total", "expression": "SUM(amount)", "type": "BIGINT"}
+            ],
+            "dimensions": [],
+        }
+    ],
+}
+_DEALS_DDL = [
+    "CREATE TABLE deals AS SELECT * FROM (VALUES "
+    "(1, 'EMEA', 100), (2, 'APAC', 900), (3, 'EMEA', 50)) AS d(id, region, amount)"
+]
+_EMEA = ("--session-property", "session_region='EMEA'")
+_RAW_DEALS = "SELECT d.id FROM t.main.deals d ORDER BY d.id"
+
+
+def _serve_deals(tmp_path, monkeypatch, *flags: str):
+    ctx, _ = _serve_context(
+        tmp_path, monkeypatch, *flags, manifest=_DEALS_MANIFEST, ddl=_DEALS_DDL
+    )
+    monkeypatch.setattr("wren.context.build_json", lambda project: _DEALS_MANIFEST)
+    server = build_server(ctx)
+    return lambda name, *args, **kwargs: _get_tool(server, name)(*args, **kwargs)
+
+
+def _call_every_query_tool(call) -> dict:
+    sql = "SELECT id FROM deals ORDER BY id"
+    return {
+        "run_sql": lambda: call("run_sql", sql)["rows"],
+        "dry_run": lambda: call("dry_run", sql),
+        "dry_plan": lambda: "'EMEA'" in call("dry_plan", sql),
+        "query_cube": lambda: call("query_cube", cube="pipeline", measures=["total"])[
+            "rows"
+        ],
+    }
+
+
+def test_session_property_applies_to_every_query_tool(tmp_path, monkeypatch):
+    call = _serve_deals(tmp_path, monkeypatch, *_EMEA)
+    assert {name: run() for name, run in _call_every_query_tool(call).items()} == {
+        "run_sql": [{"id": 1}, {"id": 3}],
+        "dry_run": {"ok": True},
+        "dry_plan": True,
+        "query_cube": [{"total": 150}],
+    }
+
+
+def test_every_query_tool_fails_without_a_required_property(tmp_path, monkeypatch):
+    call = _serve_deals(tmp_path, monkeypatch)
+    for run in _call_every_query_tool(call).values():
+        with pytest.raises(Exception, match="session_region is required"):
+            run()
+
+
+def test_session_property_applies_to_dry_plan_without_a_connection(
+    tmp_path, monkeypatch
+):
+    call = _serve_deals(tmp_path, monkeypatch, "--no-connect", *_EMEA)
+    assert "'EMEA'" in call("dry_plan", "SELECT id FROM deals")
+
+
+def test_no_tool_lets_the_client_choose_the_session_properties(tmp_path):
+    import asyncio  # noqa: PLC0415
+
+    ctx = _make_ctx(tmp_path, session_properties={"session_region": "'EMEA'"})
+    for tool in asyncio.run(build_server(ctx).list_tools()):
+        assert not [arg for arg in tool.inputSchema["properties"] if "propert" in arg]
+
+
+def test_access_rules_need_strict_to_cover_the_database_tables(tmp_path, monkeypatch):
+    """The rules belong to the model. Only --strict closes the way around it."""
+    call = _serve_deals(tmp_path / "default", monkeypatch, *_EMEA)
+    assert [row["id"] for row in call("run_sql", _RAW_DEALS)["rows"]] == [1, 2, 3]
+
+    call = _serve_deals(tmp_path / "strict", monkeypatch, "--strict", *_EMEA)
+    with pytest.raises(Exception, match="Qualified table name"):
+        call("run_sql", _RAW_DEALS)
+    assert call("run_sql", "SELECT id FROM deals")["row_count"] == 2
+
+
+def test_unused_session_property_is_reported_at_startup(tmp_path, monkeypatch):
+    from loguru import logger  # noqa: PLC0415
+
+    messages = []
+    sink = logger.add(messages.append, format="{message}")
+    try:
+        _serve_context(
+            tmp_path,
+            monkeypatch,
+            *_EMEA,
+            "--session-property",
+            "sesion_level=3",
+            manifest=_DEALS_MANIFEST,
+            ddl=_DEALS_DDL,
+        )
+    finally:
+        logger.remove(sink)
+    assert [m.strip() for m in messages if "session property" in m] == [
+        "No access rule uses the session property 'sesion_level'"
+    ]
+
+
+def test_registration_command_keeps_the_session_properties():
+    from wren.serve_cli import _serve_args  # noqa: PLC0415
+
+    args = _serve_args(
+        Path("p"), None, False, False, session_properties={"session_region": "'EMEA'"}
+    )
+    assert args[-2:] == list(_EMEA)
+
+
+def test_startup_banner_prints_the_session_properties(tmp_path, monkeypatch):
+    from typer.testing import CliRunner  # noqa: PLC0415
+
+    from wren import mcp_server, serve_cli  # noqa: PLC0415
+
+    contexts = [_make_ctx(tmp_path), _make_ctx(tmp_path / "other")]
+    for ctx in contexts:
+        ctx.engine.manifest_str = "e30="  # {}
+    monkeypatch.setattr(serve_cli, "_load_mcp_context", Mock(side_effect=contexts))
+    monkeypatch.setattr(serve_cli, "_required_project_profile", lambda path: "pinned")
+    monkeypatch.setattr(mcp_server, "run_server", Mock())
+    args = ["mcp", "--project", "finance=main", "--project", "sales=other", *_EMEA]
+    result = CliRunner().invoke(serve_cli.serve_app, args)
+
+    assert result.exit_code == 0, result.output
+    assert '"--session-property"' in result.output
+    assert "\"session_region='EMEA'\"" in result.output
+    for ctx in contexts:
+        assert ctx.session_properties == {"session_region": "'EMEA'"}
+
+
+def test_governed_mode_refuses_session_properties(tmp_path, monkeypatch):
+    from typer.testing import CliRunner  # noqa: PLC0415
+
+    from wren import agent_service, serve_cli  # noqa: PLC0415
+
+    launch = Mock()
+    monkeypatch.setattr(agent_service, "launch", launch)
+    governed = ["mcp"]
+    for flag in ("--service-config", "--agent-profile", "--runtime"):
+        governed += [flag, str(tmp_path)]
+    runner = CliRunner()
+    assert runner.invoke(serve_cli.serve_app, governed).exit_code == 0
+    launch.assert_called_once()
+    refused = runner.invoke(serve_cli.serve_app, [*governed, *_EMEA])
+    assert refused.exit_code == 1
+    assert "--session-property are unsupported" in refused.output
+    launch.assert_called_once()
 
 
 def test_project_routing_schema_and_dispatch(tmp_path):

@@ -9,6 +9,12 @@ from typing import Annotated, Optional
 
 import typer
 
+from wren.session_properties import (
+    SessionPropertyOpt,
+    engine_kwargs,
+    parse_session_properties,
+)
+
 cube_app = typer.Typer(
     name="cube",
     help="Query and inspect cubes — structured measure/dimension queries over the semantic layer.",
@@ -382,6 +388,7 @@ def query(
     output: Annotated[
         str, typer.Option("--output", "-o", help="Output format: json|csv|table")
     ] = "table",
+    session_property: SessionPropertyOpt = None,
 ) -> None:
     """Execute a structured cube query.
 
@@ -390,6 +397,7 @@ def query(
     SQL by wren-core, then executed through WrenEngine just like a regular
     ``wren query``.
     """
+    properties = parse_session_properties(session_property)
     if from_json:
         cube_query = _load_cube_query_from(from_json)
     else:
@@ -428,7 +436,7 @@ def query(
 
     with _build_engine(mdl, connection_info, connection_file) as engine:
         try:
-            result = engine.query(sql)
+            result = engine.query(sql, **engine_kwargs(properties))
         except Exception as e:
             typer.echo(f"Error: {e}", err=True)
             raise typer.Exit(1) from e

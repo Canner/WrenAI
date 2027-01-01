@@ -15,6 +15,11 @@ from typer.core import TyperGroup
 
 from wren._json_values import normalize_value, unique_column_names
 from wren.context_cli import context_app
+from wren.session_properties import (
+    SessionPropertyOpt,
+    engine_kwargs,
+    parse_session_properties,
+)
 
 app = typer.Typer(name="wren", help="Wren Engine CLI", no_args_is_help=False)
 
@@ -427,6 +432,7 @@ def main(
     output: OutputOpt = "table",
     quiet: QuietOpt = False,
     read_only: ReadOnlyOpt = False,
+    session_property: SessionPropertyOpt = None,
     version: Annotated[
         Optional[bool],
         typer.Option(
@@ -474,14 +480,24 @@ def main(
                 err=True,
             )
             raise typer.Exit(2)
+        if session_property:
+            typer.echo(
+                "Error: place --session-property after the subcommand, e.g. 'wren query --session-property ...'.",
+                err=True,
+            )
+            raise typer.Exit(2)
         return
     if sql is None:
         typer.echo(ctx.get_help())
         return
+    properties = parse_session_properties(session_property)
     with _build_engine(mdl, connection_info, connection_file) as engine:
         try:
             result = engine.query(
-                sql, limit=limit, **({"read_only": True} if read_only else {})
+                sql,
+                limit=limit,
+                **engine_kwargs(properties),
+                **({"read_only": True} if read_only else {}),
             )
         except Exception as e:
             typer.echo(f"Error: {e}", err=True)
@@ -528,12 +544,17 @@ def query(
     output: OutputOpt = "table",
     quiet: QuietOpt = False,
     read_only: ReadOnlyOpt = False,
+    session_property: SessionPropertyOpt = None,
 ):
     """Execute a SQL query through the Wren semantic layer."""
+    properties = parse_session_properties(session_property)
     with _build_engine(mdl, connection_info, connection_file) as engine:
         try:
             result = engine.query(
-                sql, limit=limit, **({"read_only": True} if read_only else {})
+                sql,
+                limit=limit,
+                **engine_kwargs(properties),
+                **({"read_only": True} if read_only else {}),
             )
         except Exception as e:
             typer.echo(f"Error: {e}", err=True)
@@ -555,6 +576,7 @@ def dry_plan(
     ] = None,
     mdl: MdlOpt = None,
     connection_file: ConnFileOpt = None,
+    session_property: SessionPropertyOpt = None,
 ):
     """Plan SQL through MDL and print the expanded SQL (no DB required)."""
     from wren.config import load_config  # noqa: PLC0415
@@ -562,6 +584,7 @@ def dry_plan(
     from wren.model.data_source import DataSource  # noqa: PLC0415
     from wren.model.error import WrenError  # noqa: PLC0415
 
+    properties = parse_session_properties(session_property)
     manifest_str = _load_manifest(_require_mdl(mdl))
 
     # Try project-pinned profile (or fall back to active) when no explicit
@@ -594,7 +617,7 @@ def dry_plan(
                 config=config,
             ) as engine:
                 try:
-                    result = engine.dry_plan(sql)
+                    result = engine.dry_plan(sql, **engine_kwargs(properties))
                     typer.echo(result)
                 except Exception as e:
                     typer.echo(f"Error: {e}", err=True)
@@ -622,7 +645,7 @@ def dry_plan(
         manifest_str=manifest_str, data_source=ds, connection_info={}, config=config
     ) as engine:
         try:
-            result = engine.dry_plan(sql)
+            result = engine.dry_plan(sql, **engine_kwargs(properties))
             typer.echo(result)
         except Exception as e:
             typer.echo(f"Error: {e}", err=True)
@@ -635,11 +658,13 @@ def dry_run(
     mdl: MdlOpt = None,
     connection_info: ConnInfoOpt = None,
     connection_file: ConnFileOpt = None,
+    session_property: SessionPropertyOpt = None,
 ):
     """Dry-run SQL against the data source (parse + validate, no results returned)."""
+    properties = parse_session_properties(session_property)
     with _build_engine(mdl, connection_info, connection_file) as engine:
         try:
-            engine.dry_run(sql)
+            engine.dry_run(sql, **engine_kwargs(properties))
             typer.echo("OK")
         except Exception as e:
             typer.echo(f"Error: {e}", err=True)

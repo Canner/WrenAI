@@ -32,6 +32,23 @@ else's behalf, not a replacement for database permissions.
 wren query --read-only --sql 'SELECT COUNT(*) FROM "orders"'
 ```
 
+### Session properties
+
+Row- and column-level access rules in the MDL can depend on session properties, such as
+`region = @session_region`. Pass them with `--session-property NAME=VALUE`, once per property:
+
+```bash
+wren query --session-property "session_region='EMEA'" --sql 'SELECT COUNT(*) FROM "orders"'
+```
+
+The value is a SQL literal: text in single quotes, a number, `true`, `false`, or a list such as
+`['EMEA', 'APAC']`. Names are matched in any case. `wren query`, `wren dry-plan`, `wren dry-run`,
+`wren cube query` and the default `wren --sql` command accept the option.
+
+On these commands it is a convenience, not a security boundary: whoever runs the command chooses
+the value. To fix it for an agent, set it on
+[`wren serve mcp`](../guides/mcp.md#apply-access-rules-with-session-properties).
+
 ## `wren dry-plan`
 
 Translate MDL SQL to the native dialect SQL for your data source. No database connection required.
@@ -459,13 +476,14 @@ Requires the `mcp` extra: `pip install 'wrenai[mcp]'`.
 | `--allow-write` | off | Enable the `store_query` write tool |
 | `--no-connect` | off | Transpile-only mode: disable `run_sql`, `dry_run`, `query_cube` |
 | `--strict` | off | Reject queries that name a table outside the MDL. File and network readers are refused with or without it — see [What a query may read](../guides/mcp.md#what-a-query-may-read) |
+| `--session-property` | none | Repeatable `NAME=VALUE` used by the access rules in the MDL, fixed for the life of the server. See [Apply access rules with session properties](../guides/mcp.md#apply-access-rules-with-session-properties) |
 | `--quiet` / `-q` | off | Suppress the client-registration help banner |
 
 On startup the server prints (to stderr) ready-to-copy registration commands for
 the running invocation — a `claude mcp add` / `codex mcp add` command for
 `--transport http`, and those plus a JSON `mcpServers` config block for stdio
-(reflecting `--project`, `--profile`, `--allow-write`, `--strict`, and `WREN_HOME`). Pass
-`--quiet` to suppress it.
+(reflecting `--project`, `--profile`, `--allow-write`, `--strict`, `--session-property`,
+and `WREN_HOME`). Pass `--quiet` to suppress it.
 
 Requires `target/mdl.json` to exist (`wren context build` first) — errors with
 a hint otherwise. If project source files (`models/`, `views/`, `cubes/`,
