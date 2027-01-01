@@ -9,6 +9,10 @@ A referenced view is handled differently: its ``statement`` is native SQL
 that references models, so it is injected as a CTE **verbatim** (never sent
 to wren-core), and the models it references are emitted as model CTEs before
 it. This keeps the view as the executable SQL it was authored as.
+
+A model's ``ref_sql`` is native SQL as well. wren-core plans around a
+placeholder for it (``mask_ref_sql``), which is replaced with the ``ref_sql``
+parsed in the model's own dialect.
 """
 
 from __future__ import annotations
@@ -29,6 +33,7 @@ from sqlglot.schema import MappingSchema
 # Ensure the Wren dialect is registered with sqlglot on import.
 import wren.mdl.pinot_dialect as _pinot_dialect  # noqa: F401
 import wren.mdl.wren_dialect as _wren_dialect  # noqa: F401
+from wren.connector.base import strip_trailing_semicolon
 from wren.mdl import clickhouse_compat, mysql_compat
 from wren.model.data_source import DataSource
 from wren.model.error import ErrorCode, ErrorPhase, WrenError
@@ -48,6 +53,29 @@ _SQLGLOT_DIALECT_MAP: dict[DataSource, str] = {
 def get_sqlglot_dialect(data_source: DataSource) -> str:
     """Map a DataSource to a valid sqlglot dialect name."""
     return _SQLGLOT_DIALECT_MAP.get(data_source, data_source.name)
+
+
+_REF_SQL_SCHEMA = "__wren_ref_sql__"
+
+
+def mask_ref_sql(manifest_str: str) -> str:
+    """Replace every model's ``ref_sql`` with a placeholder query.
+
+    wren-core parses ``ref_sql`` with a generic SQL dialect and prints it back,
+    which fails on native syntax (BigQuery backticks, DuckDB ``//``). Plan with
+    the masked manifest and pass the original one to ``CTERewriter``, which puts
+    the native SQL back.
+    """
+    manifest = json.loads(base64.b64decode(manifest_str))
+    masked = False
+    for model in manifest.get("models", []):
+        if model.get("refSql"):
+            source = exp.table_(model["name"], db=_REF_SQL_SCHEMA, quoted=True)
+            model["refSql"] = exp.select("*").from_(source).sql()
+            masked = True
+    if not masked:
+        return manifest_str
+    return base64.b64encode(json.dumps(manifest).encode()).decode()
 
 
 # wren-core unparses ``EXTRACT(part FROM x)`` as ``date_part('PART', x)`` for
@@ -1264,6 +1292,7 @@ class CTERewriter:
             expanded = self.session_context.transform_sql(model_sql)
 
             expanded_ast = parse_one(expanded, dialect="wren")
+            self._restore_ref_sql(expanded_ast)
             if self.dialect == "trino":
                 _rewrite_date_part_for_trino(expanded_ast)
             # wren-core emits ``SELECT "<m>".col FROM (...) AS "<m>"`` using
@@ -1300,6 +1329,29 @@ class CTERewriter:
             )
             ctes.append(cte)
         return ctes
+
+    def _restore_ref_sql(self, ast: exp.Expression) -> None:
+        """Replace the ``mask_ref_sql`` placeholders in *ast* with native SQL.
+
+        ``ref_sql`` is written in the model's ``dialect``, or in the data
+        source's when the model has none.
+        """
+        for table in list(ast.find_all(exp.Table)):
+            if table.db != _REF_SQL_SCHEMA:
+                continue
+            model = self.model_dict[table.name]
+            dialect = self.dialect
+            if model.get("dialect"):
+                dialect = get_sqlglot_dialect(DataSource(model["dialect"].lower()))
+            ref_sql = parse_one(
+                strip_trailing_semicolon(model["refSql"], dialect), dialect=dialect
+            )
+            # wren-core checks this for a ``ref_sql`` it is given.
+            if not isinstance(ref_sql, (exp.Query, exp.Values)):
+                raise ValueError(
+                    f"ref_sql for model '{table.name}' must be a single SELECT statement"
+                )
+            table.parent_select.replace(ref_sql)
 
     def _collect_view_model_usage(
         self,
