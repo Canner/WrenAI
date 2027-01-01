@@ -70,7 +70,9 @@ wren serve mcp --strict --session-property "session_region='EMEA'"
 
 `run_sql`, `dry_run`, `dry_plan` and `query_cube` then all apply the rules with that value. No tool
 takes it as an argument, so the agent cannot choose or change it. The value is a SQL literal, so
-text keeps its single quotes.
+text keeps its single quotes. A negative number works in a column-level rule; a row-level rule
+refuses it. With `sql_only`, `query_cube` returns SQL on your models without the rules in it. They
+apply when that SQL runs through Wren.
 
 - **One identity per server.** Everyone who uses the server gets the same rows. Start one server
   per identity. With several projects, each project gets the same properties.

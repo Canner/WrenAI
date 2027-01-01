@@ -19,9 +19,10 @@ SessionPropertyOpt = Annotated[
     ),
 ]
 
-_SCALAR = r"(?:'(?:[^']|'')*'|-?\d+(?:\.\d+)?|true|false)"
+_SCALAR = r"(?:'(?:[^']|'')*'|\d+(?:\.\d+)?|true|false)"
+# Only row-level rules take a list, and the engine refuses a negative number there.
 _LITERAL = re.compile(
-    rf"{_SCALAR}|(?:array\s*)?\[\s*{_SCALAR}(?:\s*,\s*{_SCALAR})*\s*\]",
+    rf"-?\d+(?:\.\d+)?|{_SCALAR}|(?:array\s*)?\[\s*{_SCALAR}(?:\s*,\s*{_SCALAR})*\s*\]",
     re.IGNORECASE,
 )
 
@@ -47,7 +48,8 @@ def parse_session_properties(entries: list[str] | None) -> dict[str, str]:
         if not _LITERAL.fullmatch(value):
             raise typer.BadParameter(
                 f"Session property '{name}' needs a SQL literal: quoted text, a "
-                "number, true, false or a list of these. Text keeps its single "
+                "number, true, false or a list of these (no negative numbers in a "
+                "list). Text keeps its single "
                 f"quotes: --session-property \"{name}='EMEA'\""
             )
         properties[name] = value

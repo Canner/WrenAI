@@ -147,6 +147,17 @@ def test_name_matches_the_rule_in_any_case(project):
     assert _run(*query, "--session-property", "SESSION_level=2").exit_code == 1
 
 
+def test_negative_number_works_in_a_column_rule_only(project):
+    margin = ["--sql", "SELECT margin FROM deals ORDER BY id", *JSON, *project]
+    denied = _run("query", *margin, *EMEA, "--session-property", "session_level=-1")
+    assert 'Access denied to column "deals"."margin"' in denied.output
+
+    row = ["--session-property", "session_region=-1"]
+    refused = _run("query", *SQL, *JSON, *project, *row)
+    assert refused.exit_code == 1
+    assert "allow only literal value" in refused.output
+
+
 def test_option_before_a_subcommand_is_refused(project):
     result = _run(*EMEA, "query", *SQL, *project)
     assert result.exit_code == 2
@@ -186,6 +197,7 @@ def test_value_may_contain_an_equals_sign():
         (["region='EMEA' OR 1=1"], "needs a SQL literal"),
         (["region='EMEA"], "needs a SQL literal"),
         (["region=[EMEA]"], "needs a SQL literal"),
+        (["level=[-1, 2]"], "no negative numbers in a list"),
         (["region='EMEA'", "REGION='APAC'"], "'region' is given twice"),
     ],
 )

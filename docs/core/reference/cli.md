@@ -42,8 +42,9 @@ wren query --session-property "session_region='EMEA'" --sql 'SELECT COUNT(*) FRO
 ```
 
 The value is a SQL literal: text in single quotes, a number, `true`, `false`, or a list such as
-`['EMEA', 'APAC']`. Names are matched in any case. `wren query`, `wren dry-plan`, `wren dry-run`,
-`wren cube query` and the default `wren --sql` command accept the option.
+`['EMEA', 'APAC']`. A negative number works in a column-level rule only. Names are matched in any
+case. `wren query`, `wren dry-plan`, `wren dry-run`, `wren cube query` and the default `wren --sql`
+command accept the option.
 
 On these commands it is a convenience, not a security boundary: whoever runs the command chooses
 the value. To fix it for an agent, set it on
