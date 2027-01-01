@@ -32,7 +32,7 @@ from wren.config import WrenConfig
 from wren.connector.base import strip_trailing_semicolon
 from wren.connector.factory import get_connector
 from wren.mdl import get_manifest_extractor, get_session_context, to_json_base64
-from wren.mdl.cte_rewriter import CTERewriter, get_sqlglot_dialect
+from wren.mdl.cte_rewriter import CTERewriter, get_sqlglot_dialect, mask_ref_sql
 from wren.model.data_source import DataSource
 from wren.model.error import (
     DIALECT_SQL,
@@ -276,7 +276,7 @@ class WrenEngine:
 
         try:
             session = get_session_context(
-                effective_manifest,
+                mask_ref_sql(effective_manifest),
                 self.function_path,
                 processed,
                 self.data_source.name,
