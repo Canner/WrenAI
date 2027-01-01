@@ -1,8 +1,8 @@
 <div align="center" id="top">
 <a href="https://getwren.ai">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./misc/wrenai_logo_white.png">
-    <img src="./misc/wrenai_logo.png" width="300px" alt="WrenAI">
+    <source media="(prefers-color-scheme: dark)" srcset="./misc/wren-ai-banner-dark.png">
+    <img src="./misc/wren-ai-banner.png" width="100%" alt="WrenAI — GenBI с открытым исходным кодом для ИИ-агентов">
   </picture>
 </a>
 
@@ -11,200 +11,295 @@
   <a href="README.ru.md"><strong>Русский</strong></a>
 </p>
 
-### Open-source GenBI: generative BI для AI-агентов
+### GenBI с открытым исходным кодом для ИИ-агентов
 
-*Ваши агенты генерируют, деплоят и управляют дашбордами из любой базы данных — на context layer, которому можно доверять.*
+**Ваши агенты составляют SQL-запросы по заданным правилам, публикуют дашборды и хранят определения бизнес-показателей в Git. WrenAI работает с 22+ источниками данных.**
 
-**Wren AI — open-source generative BI (GenBI) engine: governed text-to-SQL и semantic-layer платформа на open AI context layer, 22+ источников данных.**
+<br/>
 
-[Документация](https://docs.getwren.ai) · [Discord](https://discord.gg/5DvshJqG8Z) · [Vision](https://www.getwren.ai/post/the-missing-context-layer-for-ai-agents-over-business-data) · [Blog](https://www.getwren.ai/blog)
+**[Быстрый старт за три команды ↓](#быстрый-старт)** &nbsp;·&nbsp; **[Читать документацию →](https://docs.getwren.ai)** &nbsp;·&nbsp; **[Присоединиться к Discord →](https://discord.gg/5DvshJqG8Z)**
 
-[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/Canner/WrenAI/blob/main/LICENSE)
+<br/>
+
+[![Лицензия Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/Canner/WrenAI/blob/main/LICENSE)
 [![PyPI](https://img.shields.io/pypi/v/wrenai?label=wrenai)](https://pypi.org/project/wrenai/)
-[![GitHub Release](https://img.shields.io/github/v/release/Canner/WrenAI?logo=github&label=release)](https://github.com/Canner/WrenAI/releases)
+[![Релиз на GitHub](https://img.shields.io/github/v/release/Canner/WrenAI?logo=github&label=release)](https://github.com/Canner/WrenAI/releases)
 [![Discord](https://img.shields.io/discord/1227143286951514152?logo=discord&label=Discord)](https://discord.gg/5DvshJqG8Z)
-[![Last commit](https://img.shields.io/github/last-commit/Canner/WrenAI)](https://github.com/Canner/WrenAI/commits/main)
-[![Follow on X](https://img.shields.io/badge/follow-@getwrenai-blue?logo=x&logoColor=white)](https://x.com/getwrenai)
-[![Made by Canner](https://img.shields.io/badge/made_by-Canner-blue)](https://cannerdata.com)
-![Stars](https://img.shields.io/github/stars/Canner/WrenAI?style=social)
+[![Подписаться в X](https://img.shields.io/badge/follow-@getwrenai-blue?logo=x&logoColor=white)](https://x.com/getwrenai)
+![Звёзды на GitHub](https://img.shields.io/github/stars/Canner/WrenAI?style=social)
 
 <a href="https://trendshift.io/repositories/9263" target="_blank"><img src="https://trendshift.io/api/badge/repositories/9263" alt="Canner/WrenAI | Trendshift" width="250" height="55" /></a>
 
 </div>
 
-> **2026-05-07**: Wren Engine вошёл в этот репозиторий в [`core/`](./core). Старый `Canner/wren-engine` архивирован. Прежний GenBI app (Docker chat-first) — ветка [`legacy/v1`](https://github.com/Canner/WrenAI/tree/legacy/v1) (tag `v1-final`), теперь **Wren GenBI Classic**. См. [заметку про имя «GenBI»](#заметка-про-имя-genbi). [Announcement →](https://github.com/Canner/WrenAI/discussions/2205)
-
 ---
 
 ## Что такое WrenAI
 
-WrenAI — **open-source generative BI (GenBI) engine**: AI-агенты **генерируют, деплоят и управляют** business intelligence — от governed **text-to-SQL** до shareable dashboard, на 22+ источниках данных.
+WrenAI — движок **генеративной бизнес-аналитики (GenBI)** с открытым исходным кодом. Он добавляет **семантический слой с заданными правилами** и **слой контекста для ИИ** в инструменты, которыми вы уже пользуетесь (Claude Code, Cursor, MCP-клиенты, LangChain). С их помощью агенты превращают вопросы о бизнесе в корректные SQL-запросы и публикуют результаты в виде дашбордов, которыми можно поделиться. При этом агенты соблюдают установленные вами ограничения.
 
-Доверие даёт слой снизу: open **AI context layer** плюс governed **semantic layer (MDL)** — business semantics, approved definitions, examples, memory, governance и company knowledge из docs, wikis и chat. Generative BI ровно настолько хорош, насколько хорош context; Wren — этот context, reviewable и reusable для любого агента.
+Схема показывает агенту, где хранятся данные. Wren объясняет, что они *означают*. Здесь можно зафиксировать утверждённые определения метрик, допустимые значения, единицы измерения и правила соединения таблиц. Добавьте примеры с разбором и соберите в одном месте знания команды, разбросанные по документам и чатам. Всё хранится в вашем репозитории в файлах YAML и Markdown, поэтому каждое изменение можно проверить.
 
-![Wren AI generative BI architecture](./misc/wren-ai-architecture.png)
-
-## GenBI в трёх тактах: Generate · Deploy · Know
-
-- **Generate.** Агент превращает бизнес-вопрос в *governed* text-to-SQL и charts. Schema-aware retrieval, MDL planning, dry-plan validation и structured errors держат ответ корректным, а не «уверенно неверным».
-- **Deploy.** Любой ответ → shareable browser-side dashboard на [`wren-core-wasm`](https://docs.getwren.ai/oss/sdk/wasm); ship на ваш Vercel или Cloudflare Pages одной командой.
-- **Know.** Знание живёт в versionable, evidence-linked files: semantic models (MDL), company definitions (`instructions.md`), memory. Reviewable. Git-friendly. Не залочено в чужом UI.
-
-## Почему agent builders выбирают WrenAI
-
-- **Generative BI end to end.** Governed text-to-SQL и дальше: answer → dashboard → URL, через агентов, которые у вас уже есть.
-- **Knowledge management встроено.** Business meaning и approved definitions — reviewable **semantic layer (MDL)**, а не «всё в prompt».
-- **Open by default.** Core, SDK и skills — Apache-2.0.
-- **Correctness as primitives.** Rich schema retrieval, dry-plan, structured errors, value profiling, eval runner.
-- **Governed execution.** Dry-plan, row limits, structured errors; definitions и examples в Git — reviewable, versioned, diff-able.
-- **На вашем stack.** Warehouse, pipelines, existing semantic layer — не ещё один tool «вместо всего».
-
-## Как Wren сравнивается
-
-|  | «Сырой» LLM-агент | Классический BI | «Голый» semantic layer | **WrenAI** |
-|---|:---:|:---:|:---:|:---:|
-| Пишет SQL за вас | ✅ (часто неверно) | ❌ | ❌ | ✅ governed |
-| Знает business definitions | ❌ | частично, в tool | ✅ (только schema) | ✅ + non-schema knowledge |
-| Генерирует и деплоит dashboards | ❌ | ✅ (вручную) | ❌ | ✅ agent-driven |
-| Работает через *ваших* агентов (Claude Code, Cursor, MCP…) | ✅ | ❌ | ❌ | ✅ |
-| Open, reviewable, Git-friendly context | ❌ | ❌ | partial | ✅ |
-| Governed execution на 22+ sources | ❌ | per-connector | ✅ (только definitions) | ✅ |
-
-## Wren для вас, если…
-
-- Нужны **trustworthy BI**: answers *и* dashboards, не просто «правдоподобный SQL».
-- Business logic (definitions, enums, units, joins) живёт **вне БД**, и агенты ошибаются.
-- Нужен **AI context layer** и **semantic layer**, которые **open, reviewable, version-controlled**.
-
-**Пропустите Wren**, если нужен one-off chart из одного CSV или вас устраивает SQL без governance.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./misc/wren-ai-architecture-dark.png">
+  <img src="./misc/wren-ai-architecture.png" width="100%" alt="Архитектура генеративной бизнес-аналитики Wren AI — семантический слой и слой контекста для ИИ-агентов">
+</picture>
 
 ## Быстрый старт
 
-WrenAI **agent-driven by design**: CLI + discovery stub, дальше ведёт AI-агент. Workflow guides внутри CLI, on demand.
+Три команды, а дальше всё сделает агент. Подойдут Claude Code, Cursor, Cline, Codex и [ещё более 50 агентов](https://docs.getwren.ai/oss/get_started/quickstart).
 
-### 1. Установите CLI
-
-```bash
-pip install wrenai                      # core (DuckDB included)
-pip install "wrenai[postgres,memory]"   # add per-datasource and memory extras as needed
-```
-
-> **Совет для пользователей в mainland China:** если `pip install` медленный или падает, используйте зеркало Tsinghua:
-> ```bash
-> pip install wrenai -i https://pypi.tuna.tsinghua.edu.cn/simple
-> ```
-> Если HuggingFace model downloads time out: `export HF_ENDPOINT=https://hf-mirror.com` перед CLI.
-
-### 2. Discovery stub для AI-клиента
+**1. Установите утилиту командной строки Wren (CLI)**
 
 ```bash
-npx skills add Canner/WrenAI            # auto-detects Claude Code, Cursor, Cline, Codex, …
+pip install wrenai
 ```
 
-Stub ~50 строк: учит агента `wren skills get <name>` и `wren ask "<question>" --guided|--direct`.
+При необходимости установите дополнительные компоненты. Например, команда `pip install "wrenai[postgres,memory]"` добавит поддержку PostgreSQL и модуль памяти.
 
-### 3. Попросите агента настроить
-
-> "Use Wren to set up my Postgres database."
-
-Агент: `wren skills get onboarding` → connection profile, project scaffold, first query.
-
-### 4. (Опционально) Enrich — такт *Know*
-
-> "Enrich my Wren project with the business context in `raw/`."
-
-`wren skills get enrich-context` — grill или auto-pilot; пишет MDL, instructions, queries, memory.
-
-### 5. Вопросы — такт *Generate*
-
-> "Who are our top 10 customers by sales this quarter?"
-
-### 6. Dashboard — такт *Deploy*
-
-> "Turn that into an interactive dashboard I can filter and share, and deploy it to Vercel."
-
-[Build & deploy a GenBI app](https://docs.getwren.ai/oss/guides/genbi). Без своей БД: sample `jaffle_shop`.
-
-## Два такта сначала, потом третий
+**2. Научите агента работать с Wren**
 
 ```bash
-# Day 1 (agent-driven)
-wren skills get onboarding         # setup + first query  (Generate)
-wren skills get enrich-context     # business context       (Know)
-wren skills get genbi              # build & deploy dashboard (Deploy)
-
-# Day-to-day
-wren query --sql '...'             # query through MDL
-wren ask "<question>" --guided
-wren ask "<question>" --direct
+npx skills add Canner/WrenAI
 ```
 
-## Semantic layer (MDL)
+Команда устанавливает навык для агента — короткую инструкцию примерно на 50 строк. Следуя ей, агент по мере необходимости запрашивает у CLI подробные руководства. Они всегда соответствуют установленной версии Wren.
 
-Wren **и есть** governed semantic layer в **Modeling Definition Language (MDL)** — Git-friendly определение, что данные *значат*, а не только где лежат.
+**3. Запустите агента в папке проекта и попросите его подключить базу данных**
 
-MDL покрывает:
+> «Настрой подключение к моей базе Postgres с помощью Wren».
 
-- **Models, columns, relationships, views**
-- **Cubes and metrics** — approved reusable definitions
-- **Business context beyond schema** — enums, units, joins в `instructions.md` и `queries.yml`
+Агент проверит окружение, создаст профиль подключения и структуру проекта, а затем выполнит первый запрос.
 
-Плюс **AI context layer** — memory, examples, unstructured knowledge — и governed execution engine.
+**Нет базы данных под рукой?** Запрос «Используй встроенный в Wren пример `jaffle_shop`» позволит пройти те же шаги на учебном хранилище данных.
 
-## Что входит
+<details>
+<summary>Медленно работает <code>pip install</code> в материковом Китае?</summary>
 
-- **MDL — semantic layer**
-- **Engine**: Apache DataFusion, 22+ sources (BigQuery, Snowflake, PostgreSQL, ClickHouse, Redshift, Databricks, DuckDB, …)
-- **GenBI dashboards**: [`wren-core-wasm`](https://docs.getwren.ai/oss/sdk/wasm), Vercel / Cloudflare Pages
-- **Knowledge & memory — AI context layer**: `instructions.md`, `queries.yml`, local LanceDB
-- **Agent SDK**: `wren-langchain`, `wren-pydantic`
-- **Governed execution primitives**: dry-plan, row limits, structured errors
+```bash
+pip install wrenai -i https://pypi.tuna.tsinghua.edu.cn/simple
+```
 
-## Что дальше
+Если при загрузке моделей с Hugging Face истекает время ожидания, перед запуском CLI выполните `export HF_ENDPOINT=https://hf-mirror.com`.
 
-- End-to-end correctness primitives
-- Agent-native distribution / SDKs — [Discussions](https://github.com/Canner/WrenAI/discussions)
+</details>
 
-Roadmap: [introduction](https://docs.getwren.ai/oss/introduction).
+### Что делать дальше
 
-## FAQ
+После подключения попробуйте эти три запроса к агенту. Вместе они охватывают весь цикл работы с GenBI.
 
-### Что такое generative BI (GenBI)?
+| Этап | Что сказать агенту | Что сделает агент |
+|---|---|---|
+| **Подготовка контекста** | «Добавь в мой проект Wren сведения о бизнесе из папки `raw/`». | Выполнит `wren skills get enrich-context`. Запишет определения, примеры и содержимое памяти в файлы, которые можно проверить. |
+| **Генерация** | «На каких 10 клиентов приходится наибольший объём продаж в этом квартале?» | Найдёт нужные сведения в MDL и прошлых запросах, составит SQL-запрос с учётом заданных правил и выполнит его через `wren query`. |
+| **Публикация** | «Собери из этих данных дашборд с фильтрами, опубликуй его на Vercel и дай ссылку, которой можно поделиться». | Выполнит `wren skills get genbi`. Создаст приложение, которое работает в браузере, опубликует его в вашем аккаунте Vercel или Cloudflare Pages и вернёт ссылку. |
 
-BI, который производят AI-агенты: governed SQL, dashboard, share — на AI context layer, чтобы output был trustworthy.
+<div align="center">
 
-### Делает ли Wren AI text-to-SQL?
+**[Полное руководство по быстрому старту →](https://docs.getwren.ai/oss/get_started/quickstart)** &nbsp;·&nbsp; [Как создать и опубликовать приложение GenBI →](https://docs.getwren.ai/oss/guides/genbi)
 
-Да — **governed** text-to-SQL против MDL + dry-plan, и дальше dashboards.
+</div>
 
-### Wren AI — это semantic layer?
+## Почему разработчики агентов выбирают WrenAI
 
-Да (MDL) + AI context layer (memory, examples, unstructured knowledge).
+- **Ответы *и* дашборды.** Агент берёт на себя весь процесс. Он находит ответ с учётом заданных правил, публикует дашборд и даёт ссылку, которой можно поделиться.
+- **Проверка корректности запросов.** Агент ищет данные с учётом схемы и планирует запросы на основе MDL. Wren проверяет план до выполнения, ограничивает число строк, анализирует значения в столбцах и возвращает структурированные ошибки с подсказками.
+- **Бизнес-логика хранится в Git.** Определения метрик, списки допустимых значений, согласованные правила соединения таблиц и проверенные примеры записаны в файлах под контролем версий. Их можно обсуждать в пул-реквестах, сравнивать и переносить в другие проекты.
+- **Привычные агенты.** Wren работает с Claude Code, Cursor, Cline, Codex, MCP-клиентами и LangChain. Осваивать ещё один чат не придётся.
+- **Совместимость с вашей инфраструктурой.** Wren вписывается в ваши процессы преобразования данных и работает с вашим хранилищем и семантическими моделями. Единый движок на базе Apache DataFusion обеспечивает доступ к 22+ источникам данных.
+- **Открытый исходный код.** Движок, SDK и навыки для агентов доступны по лицензии Apache-2.0. Всё можно запустить без участия команды WrenAI.
 
-### Что такое AI context layer?
+### Сравнение с другими инструментами
 
-Reviewable, version-controlled knowledge, которого нет в schema: semantics, definitions, examples, memory, governance. [Vision](https://www.getwren.ai/post/the-missing-context-layer-for-ai-agents-over-business-data).
+|  | Базовый LLM-агент | Традиционная BI-система | Отдельный семантический слой | **WrenAI** |
+|---|:---:|:---:|:---:|:---:|
+| Пишет SQL-запросы за вас | ✅ (часто с ошибками) | ❌ | ❌ | ✅ по заданным правилам |
+| Учитывает принятые в компании определения | ❌ | частично, внутри системы | ✅ (только схема) | ✅ включая знания за пределами схемы |
+| Создаёт и публикует дашборды | ❌ | ✅ (вручную, внутри системы) | ❌ | ✅ с помощью агента |
+| Работает с *вашими* агентами (Claude Code, Cursor, MCP и др.) | ✅ | ❌ | ❌ | ✅ |
+| Контекст открыт, его удобно проверять и хранить в Git | ❌ | ❌ | частично | ✅ |
+| Контролирует выполнение запросов к 22+ источникам | ❌ | зависит от коннектора | ✅ (только определения) | ✅ |
 
-### OSS vs Wren AI Cloud / self-hosted?
+### Кому подойдёт Wren
 
-OSS в этом репо — free forever, Apache-2.0, self-hostable. RLS/CLS, GenBI UI, GenBI Apps, agentic mode, support/SLA — commercial (Cloud / Enterprise Plus). [Open core boundary](https://www.getwren.ai/en/open-core).
+- Вы хотите получать от ИИ-агентов **ответы и дашборды, которым можно доверять**.
+- Ваша бизнес-логика (определения, допустимые значения, единицы измерения, правила соединения таблиц) описана **за пределами базы данных**, и агенты часто ошибаются в её трактовке.
+- Вам нужен **открытый слой контекста с контролем версий и проверкой изменений**, доступный любому агенту и пользователю без привязки к интерфейсу одного поставщика.
 
-### Какие data sources?
+**Можно обойтись без Wren**, если вам нужен разовый график по одному CSV-файлу или вы готовы доверить агенту составление SQL-запросов без проверок и ограничений.
 
-22+ через DataFusion: BigQuery, Snowflake, PostgreSQL, ClickHouse, Redshift, Databricks, DuckDB, … [Connect a database](https://docs.getwren.ai/oss/guides/connect).
+## Разверните GenBI для всей команды с помощью `git push`
 
-## Open core: OSS vs Cloud / self-hosted
+Локально Wren записывает данные проекта в обычные файлы YAML и Markdown в вашем репозитории. **Git Sync** позволяет развернуть GenBI из этого же репозитория для всей команды и задать единые правила работы с данными. Подойдут и Wren Cloud, и собственная инфраструктура, в том числе изолированная от внешних сетей. Ничего не нужно экспортировать или моделировать заново.
 
-**Open core.** Context engine (MDL, governed text-to-SQL, MCP, CLI, 22+ connectors) — OSS. Commercial: RLS/CLS, GenBI UI, Scenario AI harnesses, advanced security, support/SLA. [Подробности →](https://www.getwren.ai/en/open-core).
+- **Привычные команды Git.** Один раз привяжите каталог к проекту командой `wren cloud create` или `wren cloud link`. Дальше достаточно `git push` и `git pull`.
+- **Проверяйте метрики так же, как код.** Изменения в определении `net_revenue` сразу видны в пул-реквесте на GitHub, GitLab, Bitbucket или на вашем сервере. Проверяйте изменения в CI, затем переносите их из тестовой среды в рабочую.
+- **Репозиторий всегда остаётся у вас.** Вы можете в любой момент клонировать его, сделать резервную копию, подключить другой инструмент или перенести проект на новую платформу.
+- **Отдельный токен для каждой отправки изменений.** Git получает новый токен, который действует 600 секунд и не сохраняется на диске. Долгосрочный ключ остаётся в `~/.wren/cloud.yml` (права доступа `0600`) и никогда не передаётся Git.
 
-## Заметка про имя «GenBI»
+```bash
+$ git push
+To cloud.getwren.ai/acme/wren-analytics.git
+   9f2c1a4..b71e0d3  main -> main
+✔ deploy queued · model queryable in Wren Cloud
+```
 
-«GenBI» теперь — open-source generative-BI capability. Ранний **Wren AI GenBI** Docker app — **Wren GenBI Classic** на [`legacy/v1`](https://github.com/Canner/WrenAI/tree/legacy/v1).
+<div align="center">
+
+**[Как работает Git Sync →](https://www.getwren.ai/git-sync)** &nbsp;·&nbsp; [Справочник CLI по команде `wren cloud`](./docs/core/reference/cli.md#wren-cloud--connect-a-project-to-wren-cloud)
+
+</div>
+
+### Открытое ядро и коммерческие возможности
+
+Движок из этого репозитория доступен по лицензии Apache-2.0. Он включает семантический слой MDL, преобразование текста в SQL с проверкой запросов, MCP-сервер, CLI и набор из 22+ коннекторов. Движок можно развернуть самостоятельно, и он всегда будет бесплатным. Дополнительные возможности доступны в двух коммерческих версиях — **Wren AI Cloud** и **Enterprise Plus** (для развёртывания в собственной инфраструктуре).
+
+- **Защита данных на уровне строк и столбцов** и настройка прав доступа для пользователей и групп
+- **Интерфейс GenBI, дашборды, встраивание в приложения и API**
+- **Инструменты для сценариев с ИИ** (GenBI Apps, Agentic Mode и подготовка контекста с помощью ИИ)
+- **Расширенные функции безопасности и аудита, поддержка и соглашения об уровне обслуживания (SLA)**, а также развёртывание в публичном облаке, виртуальном частном облаке (VPC) или изолированной среде
+
+Во всех версиях используется один и тот же движок. Модели MDL остаются в вашем Git-репозитории. **[Сравнить возможности версий →](https://www.getwren.ai/en/open-core)**
+
+## Как устроен Wren
+
+### Семантический слой (MDL)
+
+Wren — **семантический слой** с заданными правилами. На языке **Modeling Definition Language (MDL)** вы описываете, где хранятся данные и что они *означают*. Эти описания удобно хранить в Git. Wren опирается на них при подготовке каждого ответа и дашборда.
+
+- **Модели, столбцы, связи и представления** описывают структуру данных без привязки к конкретному хранилищу.
+- **Кубы и метрики** позволяют повторно использовать утверждённые определения, чтобы, например, «выручка» везде означала одно и то же.
+- **Контекст за пределами схемы** включает допустимые значения, единицы измерения, согласованные правила соединения таблиц и определения в файлах `instructions.md` и `queries.yml`.
+
+### Что входит в WrenAI
+
+- **Движок** на базе Apache DataFusion работает с BigQuery, Snowflake, PostgreSQL, ClickHouse, Amazon Redshift, Databricks, DuckDB и другими источниками. [Подключить базу данных →](https://docs.getwren.ai/oss/guides/connect)
+- **Дашборды GenBI** — это приложения на базе [`wren-core-wasm`](https://docs.getwren.ai/oss/sdk/wasm), которые создаёт агент. Они работают в браузере, а опубликовать их можно на Vercel или Cloudflare Pages.
+- **База знаний и память.** Файлы `instructions.md` и `queries.yml` хранятся под контролем версий. Локальный индекс памяти в LanceDB поддерживает гибридный поиск.
+- **SDK для агентов.** Доступны `wren-langchain` (LangChain / LangGraph), `wren-pydantic` и пример интеграции на Python для других платформ. [Обзор SDK →](https://docs.getwren.ai/oss/sdk/overview)
+- **Контроль выполнения запросов.** Движок поддерживает функции, предварительную проверку плана запроса, ограничение числа строк и структурированные ошибки.
+
+### Команды на каждый день
+
+```bash
+wren skills get onboarding         # руководство по настройке проекта и первому запросу
+wren skills get enrich-context     # руководство по добавлению бизнес-контекста
+wren skills get genbi              # руководство по созданию и публикации дашборда
+
+wren query --sql '...'             # выполнить запрос через семантический слой MDL
+wren ask "<question>" --guided     # добавить пошаговые инструкции для менее мощной модели
+wren ask "<question>" --direct     # добавить краткие инструкции для более мощной модели
+```
+
+Подробнее см. в справочниках по [CLI](./docs/core/reference/cli.md), [MDL](./docs/core/reference/mdl.md) и [архитектуре](./docs/core/reference/architecture.md).
+
+### Планы развития
+
+- **Проверка корректности на всех этапах.** Анализ распределения значений, расширенный поиск, структурированные ошибки и автоматическая проверка на эталонных примерах.
+- **Интеграция с агентами.** Полноценные SDK для основных фреймворков разработки агентов.
+
+[Проголосуйте в GitHub Discussions](https://github.com/Canner/WrenAI/discussions) за функции, которые хотите увидеть в ближайших версиях.
+
+## Частые вопросы
+
+<details>
+<summary><b>Что такое генеративная бизнес-аналитика (GenBI)?</b></summary>
+
+Это аналитика, которую готовят ИИ-агенты. Агент составляет SQL-запрос по заданным правилам, публикует дашборд и делится ссылкой. Вам не приходится строить графики вручную. Благодаря слою контекста для ИИ агент опирается на проверенные сведения. Wren AI — движок GenBI с открытым исходным кодом.
+
+</details>
+
+<details>
+<summary><b>Умеет ли Wren AI преобразовывать текст в SQL?</b></summary>
+
+Да. Wren превращает вопрос в SQL-запрос с учётом вашего семантического слоя (MDL) и проверяет план запроса до его выполнения. Кроме того, Wren публикует дашборды и управляет контекстом, от которого зависит точность ответов.
+
+</details>
+
+<details>
+<summary><b>Wren AI — это семантический слой?</b></summary>
+
+Да. В Wren семантический слой описан на языке MDL и задаёт модели, метрики и связи. Его дополняют слой контекста для ИИ (память, примеры и неструктурированные знания) и движок, который применяет эти определения и контролирует выполнение запросов к 22+ источникам данных.
+
+</details>
+
+<details>
+<summary><b>Что такое слой контекста для ИИ?</b></summary>
+
+Слой контекста объединяет знания, которые нужны агентам, но отсутствуют в схеме данных. В него входят описания бизнес-показателей, утверждённые определения, примеры, память агента и правила работы с данными. Все изменения можно проверять и отслеживать в системе контроля версий. Подробнее об этом рассказываем в статье [«Какого слоя контекста не хватает ИИ-агентам для работы с бизнес-данными»](https://www.getwren.ai/post/the-missing-context-layer-for-ai-agents-over-business-data).
+
+</details>
+
+<details id="заметка-про-имя-genbi">
+<summary><b>Что стало с приложением Wren AI GenBI на базе Docker?</b></summary>
+
+7 мая 2026 года Wren Engine перенесли в каталог [`core/`](./core) этого репозитория, а репозиторий `Canner/wren-engine` отправили в архив. Приложение для бизнес-аналитики с интерфейсом в виде чата теперь называется **Wren GenBI Classic**. Его код доступен в ветке [`legacy/v1`](https://github.com/Canner/WrenAI/tree/legacy/v1) (тег `v1-final`). Новые функции и обновления безопасности для этой версии больше не выходят. Если вам нужна облачная версия с поддержкой, выберите [Wren AI Commercial](https://getwren.ai). [Читать анонс →](https://github.com/Canner/WrenAI/discussions/2205)
+
+</details>
+
+## Документация
+
+- [Быстрый старт](https://docs.getwren.ai/oss/get_started/quickstart) — от установки навыка до первого ответа
+- [Создание и публикация приложения GenBI](https://docs.getwren.ai/oss/guides/genbi) — как создать дашборд и открыть к нему доступ
+- [Основные понятия](https://docs.getwren.ai/oss/concepts/what_is_context) — что такое контекст и MDL, как работает память
+- [Подключение базы данных](https://docs.getwren.ai/oss/guides/connect) — Postgres, BigQuery, Snowflake, DuckDB и другие источники
+- [SDK для агентов](https://docs.getwren.ai/oss/sdk/overview) — что уже доступно и что в планах
+- [Git Sync](https://www.getwren.ai/git-sync) — как с помощью `git push` развернуть проект с открытым кодом для всей команды и задать единые правила работы с данными
+
+## Сообщество
+
+- 💬 [Discord](https://discord.gg/5DvshJqG8Z) — быстрая помощь, общение с командой и другими разработчиками
+- 🐙 [GitHub Discussions](https://github.com/Canner/WrenAI/discussions) — обсуждение технических решений и предложений (RFC), голосование за приоритеты разработки
+- 🐦 [Twitter / X](https://x.com/getwrenai) — заметки к релизам и короткие новости
+- 🗞 [Блог](https://www.getwren.ai/blog) — видение проекта, разборы инцидентов и подробные технические статьи
+
+## Как внести вклад
+
+Мы разрабатываем WrenAI открыто. Будем рады сообщениям о проблемах, пул-реквестам, новым коннекторам, интеграциям с SDK и исправлениям в документации.
+
+- **Впервые в проекте?** Выберите [задачу с меткой `good first issue`](https://github.com/Canner/WrenAI/labels/good%20first%20issue).
+- [Руководство для участников](./CONTRIBUTING.md) — настройка окружения, соглашения и требования к изменениям
+- [Карта архитектуры](./docs/core/reference/architecture.md) — где искать код, который вы хотите изменить
+
+<details>
+<summary><b>Структура проекта (нажмите, чтобы развернуть)</b></summary>
+
+```
+core/
+  wren-core/         Семантический движок на Rust (Apache DataFusion)
+  wren-core-base/    Общие типы манифеста и конструктор MDL
+  wren-core-py/      Привязки для Python (PyPI: wren-core)
+  wren-core-wasm/    Сборка WebAssembly (npm: wren-core-wasm)
+  wren/              SDK для Python и CLI (PyPI: wrenai)
+  wren-mdl/          JSON-схема MDL
+sdk/
+  wren-langchain/    Интеграция с LangChain и LangGraph
+  wren-pydantic/     Интеграция с Pydantic AI
+skills/              Навыки, с помощью которых агенты готовят контекст
+docs/                Документация по модулям
+examples/            Примеры проектов
+```
+
+</details>
+
+## Участники проекта
+
+<a href="https://github.com/Canner/WrenAI/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=Canner/WrenAI" alt="Участники проекта WrenAI" />
+</a>
 
 ## Лицензия
 
-Apache-2.0 — см. [LICENSE](./LICENSE).
+Apache 2.0. См. [LICENSE](./LICENSE).
 
 ---
 
-<p align="center"><a href="#top">⬆ наверх</a></p>
+<div align="center">
+
+**Если WrenAI сэкономил вам время, [поставьте звезду репозиторию](https://github.com/Canner/WrenAI) ⭐. Так другие разработчики агентов быстрее узнают о проекте.**
+
+**[Быстрый старт ↑](#быстрый-старт)** &nbsp;·&nbsp; **[Присоединиться к Discord →](https://discord.gg/5DvshJqG8Z)** &nbsp;·&nbsp; **[Узнать о Git Sync →](https://www.getwren.ai/git-sync)**
+
+<p><a href="#top">⬆️ Наверх</a></p>
+
+</div>
